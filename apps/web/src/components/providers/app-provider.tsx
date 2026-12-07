@@ -11,16 +11,25 @@ import React, {
 import {
   addGitHubRepo,
   approveGitHubRepoPatch,
+  createRoleProfileApi,
   disconnectVaultCredential,
+  discoverOpportunitiesApi,
   enableAllGitHubRepos,
   fetchGatewayHealth,
   fetchGitHubRepos,
+  fetchOpportunitiesApi,
+  fetchRoleProfiles,
   fetchVaultCredentials,
   loginWithGateway,
   registerWithGateway,
   saveVaultCredential,
   scanGitHubRepos,
+  sendBatchMailApi,
+  sendSingleMailApi,
+  toggleRoleProfileApi,
   updateGitHubRepo,
+  updateOpportunityApi,
+  uploadRoleResumeApi,
 } from "@/lib/api-client";
 import {
   DEFAULT_USER_SESSION,
@@ -87,16 +96,18 @@ interface AppContextValue {
     roleName: string,
     keywords: string[],
     resumeFileName: string,
-    resumeSizeKb: number
+    resumeSizeKb: number,
+    pdfBase64?: string
   ) => void;
   updateRoleResumeFile: (
     roleId: string,
     resumeFileName: string,
-    resumeSizeKb: number
+    resumeSizeKb: number,
+    pdfBase64?: string
   ) => void;
   toggleRoleProfile: (roleId: string) => void;
   assignJobResume: (jobId: string, roleId: string) => void;
-  discoverInternships: () => void;
+  discoverInternships: (careerUrl?: string) => void;
   updateEmailDraft: (jobId: string, subject: string, body: string) => void;
   sendTailoredMail: (jobId: string) => void;
   sendAllQueuedMails: () => void;
@@ -302,15 +313,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        const [vaultRes, ghRes] = await Promise.all([
+        const [vaultRes, ghRes, rolesRes, oppsRes] = await Promise.all([
           fetchVaultCredentials(token),
           fetchGitHubRepos(token),
+          fetchRoleProfiles(token),
+          fetchOpportunitiesApi(token),
         ]);
         if (vaultRes.ok && vaultRes.data?.credentials) {
           setCredentials(vaultRes.data.credentials);
         }
         if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
           setRepos(ghRes.data.repos);
+        }
+        if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
+          setRoleProfiles(rolesRes.data.roles);
+        }
+        if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
+          setInternships(oppsRes.data.opportunities);
         }
         appendActivity({
           module: "auth",
@@ -578,12 +597,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addRoleProfile = useCallback(
-    (
+    async (
       roleName: string,
       keywords: string[],
       resumeFileName: string,
-      resumeSizeKb: number
+      resumeSizeKb: number,
+      pdfBase64?: string
     ) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await createRoleProfileApi(session.accessToken, {
+          roleName,
+          keywords,
+          resumeFileName,
+          pdfBase64,
+        });
+        if (res.ok && res.data?.role) {
+          setRoleProfiles((prev) => [...prev, res.data!.role]);
+          appendActivity({
+            module: "mail",
+            message: `Uploaded role PDF to jobs-resume-mailer:8003`,
+            detail: `${roleName} → ${resumeFileName}`,
+            status: "success",
+          });
+          pushToast({
+            title: "Role PDF Saved (:8003)",
+            detail: `${roleName} → ${resumeFileName}`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       const id = `role-${Date.now()}`;
       setRoleProfiles((prev) => [
         ...prev,
@@ -609,11 +653,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "success",
       });
     },
-    [appendActivity, pushToast]
+    [appendActivity, envMode, pushToast, session]
   );
 
   const updateRoleResumeFile = useCallback(
-    (roleId: string, resumeFileName: string, resumeSizeKb: number) => {
+    async (
+      roleId: string,
+      resumeFileName: string,
+      resumeSizeKb: number,
+      pdfBase64?: string
+    ) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await uploadRoleResumeApi(session.accessToken, roleId, {
+          resumeFileName,
+          pdfBase64,
+        });
+        if (res.ok && res.data?.role) {
+          setRoleProfiles((prev) =>
+            prev.map((rp) => (rp.id === roleId ? res.data!.role : rp))
+          );
+          setInternships((prev) =>
+            prev.map((j) =>
+              j.matchedRoleId === roleId
+                ? { ...j, attachedResumeName: res.data!.role.resumeFileName }
+                : j
+            )
+          );
+          pushToast({
+            title: "PDF Uploaded to Vault (:8003)",
+            detail: `${resumeFileName} saved for matching roles`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       setRoleProfiles((prev) =>
         prev.map((rp) =>
           rp.id === roleId
@@ -639,17 +713,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "success",
       });
     },
-    [pushToast]
+    [envMode, pushToast, session]
   );
 
-  const toggleRoleProfile = useCallback((roleId: string) => {
-    setRoleProfiles((prev) =>
-      prev.map((rp) => (rp.id === roleId ? { ...rp, enabled: !rp.enabled } : rp))
-    );
-  }, []);
+  const toggleRoleProfile = useCallback(
+    async (roleId: string) => {
+      const target = roleProfiles.find((r) => r.id === roleId);
+      setRoleProfiles((prev) =>
+        prev.map((rp) => (rp.id === roleId ? { ...rp, enabled: !rp.enabled } : rp))
+      );
+      if (envMode === "gateway" && session?.accessToken && target) {
+        await toggleRoleProfileApi(session.accessToken, roleId, !target.enabled);
+      }
+    },
+    [envMode, roleProfiles, session]
+  );
 
   const assignJobResume = useCallback(
-    (jobId: string, roleId: string) => {
+    async (jobId: string, roleId: string) => {
       const targetRole = roleProfiles.find((r) => r.id === roleId);
       if (!targetRole) return;
       setInternships((prev) =>
@@ -663,60 +744,90 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : j
         )
       );
+      if (envMode === "gateway" && session?.accessToken) {
+        await updateOpportunityApi(session.accessToken, jobId, {
+          matchedRoleId: roleId,
+        });
+      }
       pushToast({
         title: "Attachment Updated",
         detail: `Switched resume to ${targetRole.resumeFileName}`,
         tone: "info",
       });
     },
-    [pushToast, roleProfiles]
+    [envMode, pushToast, roleProfiles, session]
   );
 
-  const discoverInternships = useCallback(() => {
-    const activeRoles = roleProfiles.filter((r) => r.enabled);
-    const chosenRole =
-      activeRoles[Math.floor(Math.random() * activeRoles.length)] ??
-      roleProfiles[0];
-    const newJob: InternshipOpportunity = {
-      id: `job-${Date.now()}`,
-      role: `${chosenRole?.roleName || "Software Engineering Intern"}`,
-      company: "Arcadia Infra",
-      location: "Bengaluru · Startup Career",
-      stipend: "INR 40,000 / mo",
-      source: "Startup Career",
-      sourceUrl: "https://arcadiainfra.dev/careers/intern",
-      matchedRoleId: chosenRole?.id || "role-fullstack",
-      attachedResumeName:
-        chosenRole?.resumeFileName || "Om_Maurya_FullStack_Resume.pdf",
-      matchScore: 95,
-      postedAgo: "Just now",
-      techStack: chosenRole?.keywords.slice(0, 5) ?? [
-        "TypeScript",
-        "Next.js",
-        "Python",
-      ],
-      recipientEmail: "eng-hiring@arcadiainfra.dev",
-      mailStatus: "queued",
-      jdSummary:
-        "Discovered from startup career portal & official site crawler. Looking for an intern matching your configured role skills.",
-      tailoredResume: {
-        headline: `${chosenRole?.roleName || "Software Intern"} · ${chosenRole?.keywords.slice(0, 3).join(", ")}`,
-        targetSummary:
-          "Engineering student matching startup requirements with verified project work and role-specific resume attachment.",
-        highlightedSkills: chosenRole?.keywords ?? ["TypeScript", "Next.js"],
-        featuredProjects: [
-          {
-            name: "Cadence Career & Repo Ops",
-            impact:
-              "Unified microservices platform with JWT gateway, AST GitHub maintainer, and multi-role mail automation.",
-            stack: ["Next.js", "TypeScript", "FastAPI", "Redis"],
-          },
+  const discoverInternships = useCallback(
+    async (careerUrl?: string) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await discoverOpportunitiesApi(
+          session.accessToken,
+          careerUrl
+        );
+        if (res.ok && Array.isArray(res.data?.opportunities)) {
+          setInternships(res.data.opportunities);
+          appendActivity({
+            module: "mail",
+            message: `Crawler discovered ${res.data.discoveredCount} new role(s) via :8003`,
+            detail: careerUrl
+              ? `Scanned official site: ${careerUrl}`
+              : "Crawled startup feeds & matched uploaded role PDFs",
+            status: "info",
+          });
+          pushToast({
+            title: `Discovered ${res.data.discoveredCount} Role(s) (:8003)`,
+            detail: "Auto-matched PDF resumes & generated SLM pitches",
+            tone: "success",
+          });
+          return;
+        }
+      }
+
+      const activeRoles = roleProfiles.filter((r) => r.enabled);
+      const chosenRole =
+        activeRoles[Math.floor(Math.random() * activeRoles.length)] ??
+        roleProfiles[0];
+      const newJob: InternshipOpportunity = {
+        id: `job-${Date.now()}`,
+        role: `${chosenRole?.roleName || "Software Engineering Intern"}`,
+        company: "Arcadia Infra",
+        location: "Bengaluru · Startup Career",
+        stipend: "INR 40,000 / mo",
+        source: "Startup Career",
+        sourceUrl: careerUrl || "https://arcadiainfra.dev/careers/intern",
+        matchedRoleId: chosenRole?.id || "role-fullstack",
+        attachedResumeName:
+          chosenRole?.resumeFileName || "Om_Maurya_FullStack_Resume.pdf",
+        matchScore: 95,
+        postedAgo: "Just now",
+        techStack: chosenRole?.keywords.slice(0, 5) ?? [
+          "TypeScript",
+          "Next.js",
+          "Python",
         ],
-        atsScore: 95,
-      },
-      emailDraft: {
-        subject: `Application: ${chosenRole?.roleName || "Software Intern"} — Om Maurya`,
-        body: `Hi Arcadia Infra Team,
+        recipientEmail: "eng-hiring@arcadiainfra.dev",
+        mailStatus: "queued",
+        jdSummary:
+          "Discovered from startup career portal & official site crawler. Looking for an intern matching your configured role skills.",
+        tailoredResume: {
+          headline: `${chosenRole?.roleName || "Software Intern"} · ${chosenRole?.keywords.slice(0, 3).join(", ")}`,
+          targetSummary:
+            "Engineering student matching startup requirements with verified project work and role-specific resume attachment.",
+          highlightedSkills: chosenRole?.keywords ?? ["TypeScript", "Next.js"],
+          featuredProjects: [
+            {
+              name: "Cadence Career & Repo Ops",
+              impact:
+                "Unified microservices platform with JWT gateway, AST GitHub maintainer, and multi-role mail automation.",
+              stack: ["Next.js", "TypeScript", "FastAPI", "Redis"],
+            },
+          ],
+          atsScore: 95,
+        },
+        emailDraft: {
+          subject: `Application: ${chosenRole?.roleName || "Software Intern"} — Om Maurya`,
+          body: `Hi Arcadia Infra Team,
 
 I found your opening on your official careers page for the ${chosenRole?.roleName || "Software Intern"} role.
 
@@ -725,21 +836,23 @@ Based on your stack requirements (${(chosenRole?.keywords ?? ["TypeScript"]).sli
 Best,
 Om Maurya
 github.com/om-maurya`,
-      },
-    };
-    setInternships((prev) => [newJob, ...prev]);
-    appendActivity({
-      module: "mail",
-      message: `Crawled startup & official sites → matched ${newJob.company}`,
-      detail: `Auto-attached ${newJob.attachedResumeName} + drafted role-specific mail`,
-      status: "info",
-    });
-    pushToast({
-      title: "New Startup Role Discovered (95%)",
-      detail: `${newJob.company} → Attached ${newJob.attachedResumeName}`,
-      tone: "success",
-    });
-  }, [appendActivity, pushToast, roleProfiles]);
+        },
+      };
+      setInternships((prev) => [newJob, ...prev]);
+      appendActivity({
+        module: "mail",
+        message: `Crawled startup & official sites → matched ${newJob.company}`,
+        detail: `Auto-attached ${newJob.attachedResumeName} + drafted role-specific mail`,
+        status: "info",
+      });
+      pushToast({
+        title: "New Startup Role Discovered (95%)",
+        detail: `${newJob.company} → Attached ${newJob.attachedResumeName}`,
+        tone: "success",
+      });
+    },
+    [appendActivity, envMode, pushToast, roleProfiles, session]
+  );
 
   const updateEmailDraft = useCallback(
     (jobId: string, subject: string, body: string) => {
@@ -753,9 +866,35 @@ github.com/om-maurya`,
   );
 
   const sendTailoredMail = useCallback(
-    (jobId: string) => {
+    async (jobId: string) => {
       const job = internships.find((j) => j.id === jobId);
       if (!job) return;
+
+      if (envMode === "gateway" && session?.accessToken) {
+        await updateOpportunityApi(session.accessToken, jobId, {
+          subject: job.emailDraft.subject,
+          body: job.emailDraft.body,
+        });
+        const res = await sendSingleMailApi(session.accessToken, jobId);
+        if (res.ok && res.data?.opportunity) {
+          setInternships((prev) =>
+            prev.map((j) => (j.id === jobId ? res.data!.opportunity : j))
+          );
+          appendActivity({
+            module: "mail",
+            message: `Dispatched ${res.data.delivery.attachedFile} (${res.data.delivery.attachmentBytes}B) to ${job.company}`,
+            detail: `Mode: ${res.data.delivery.deliveryMode} · ${job.recipientEmail}`,
+            status: "success",
+          });
+          pushToast({
+            title: "Role Email Dispatched (:8003)",
+            detail: `Attached ${res.data.delivery.attachedFile} → ${job.recipientEmail}`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       setInternships((prev) =>
         prev.map((j) => (j.id === jobId ? { ...j, mailStatus: "sent" } : j))
       );
@@ -771,10 +910,37 @@ github.com/om-maurya`,
         tone: "success",
       });
     },
-    [appendActivity, internships, pushToast]
+    [appendActivity, envMode, internships, pushToast, session]
   );
 
-  const sendAllQueuedMails = useCallback(() => {
+  const sendAllQueuedMails = useCallback(async () => {
+    if (envMode === "gateway" && session?.accessToken) {
+      const res = await sendBatchMailApi(session.accessToken, dailyMailCap);
+      if (res.ok && Array.isArray(res.data?.opportunities)) {
+        setInternships(res.data.opportunities);
+        if (res.data.dispatchedCount > 0) {
+          appendActivity({
+            module: "mail",
+            message: `Daily auto-mail batch sent ${res.data.dispatchedCount} role PDFs (:8003)`,
+            detail: "Nodemailer attached per-role resumes cleanly",
+            status: "success",
+          });
+          pushToast({
+            title: "Daily Mail Batch Sent (:8003)",
+            detail: `${res.data.dispatchedCount} application(s) dispatched with PDFs`,
+            tone: "success",
+          });
+        } else {
+          pushToast({
+            title: "No Pending Mails or Cap Reached",
+            detail: `Daily cap: ${dailyMailCap}`,
+            tone: "warning",
+          });
+        }
+        return;
+      }
+    }
+
     const alreadySent = internships.filter((j) => j.mailStatus === "sent").length;
     const remainingCap = Math.max(0, dailyMailCap - alreadySent);
     let dispatched = 0;
@@ -808,7 +974,7 @@ github.com/om-maurya`,
         tone: "warning",
       });
     }
-  }, [appendActivity, dailyMailCap, internships, pushToast]);
+  }, [appendActivity, dailyMailCap, envMode, internships, pushToast, session]);
 
   const runCopilotBatch = useCallback(() => {
     let submittedCount = 0;

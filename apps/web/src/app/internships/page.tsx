@@ -61,6 +61,16 @@ export default function InternshipsStudioPage() {
   const [newRoleKeywords, setNewRoleKeywords] = useState("");
   const [newResumeName, setNewResumeName] = useState("");
   const [newResumeSizeKb, setNewResumeSizeKb] = useState(140);
+  const [newResumeBase64, setNewResumeBase64] = useState<string | undefined>(undefined);
+  const [customCareerUrl, setCustomCareerUrl] = useState("");
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Failed to read PDF"));
+      reader.readAsDataURL(file);
+    });
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -105,11 +115,13 @@ export default function InternshipsStudioPage() {
       newRoleName.trim(),
       keywords.length > 0 ? keywords : ["Internship", "Engineering"],
       fileName,
-      newResumeSizeKb
+      newResumeSizeKb,
+      newResumeBase64
     );
     setNewRoleName("");
     setNewRoleKeywords("");
     setNewResumeName("");
+    setNewResumeBase64(undefined);
     setShowAddRole(false);
   };
 
@@ -121,7 +133,7 @@ export default function InternshipsStudioPage() {
         actions={
           <>
             <button
-              onClick={discoverInternships}
+              onClick={() => discoverInternships()}
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -197,11 +209,13 @@ export default function InternshipsStudioPage() {
                     type="file"
                     accept=".pdf"
                     className="hidden"
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (file) {
                         setNewResumeName(file.name);
                         setNewResumeSizeKb(Math.max(12, Math.round(file.size / 1024)));
+                        const b64 = await readFileAsBase64(file);
+                        setNewResumeBase64(b64);
                       }
                     }}
                   />
@@ -253,13 +267,15 @@ export default function InternshipsStudioPage() {
                     type="file"
                     accept=".pdf"
                     className="hidden"
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (file) {
+                        const b64 = await readFileAsBase64(file);
                         updateRoleResumeFile(
                           rp.id,
                           file.name,
-                          Math.max(12, Math.round(file.size / 1024))
+                          Math.max(12, Math.round(file.size / 1024)),
+                          b64
                         );
                       }
                     }}
@@ -275,51 +291,78 @@ export default function InternshipsStudioPage() {
         </div>
       </Panel>
 
-      {/* Step 2: Daily Crawler Sources & Send Cap Strip */}
-      <Panel className="no-print flex flex-col gap-3 p-3.5 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink">
-            <Globe className="h-3.5 w-3.5 text-emerald-500" />
-            Daily Crawler Scope:
-          </span>
-          {CRAWLER_SOURCES.map((src) => (
-            <span
-              key={src}
-              className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[10px] text-muted"
-            >
-              {src}
+      {/* Step 2: Daily Crawler Sources & Custom Official Site Scan */}
+      <Panel className="no-print p-3.5 space-y-3">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink">
+              <Globe className="h-3.5 w-3.5 text-emerald-500" />
+              Daily Crawler Scope:
             </span>
-          ))}
+            {CRAWLER_SOURCES.map((src) => (
+              <span
+                key={src}
+                className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[10px] text-muted"
+              >
+                {src}
+              </span>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-[12px] shrink-0">
+            <div className="flex items-center gap-2">
+              <ToggleSwitch
+                checked={autoSendDailyMail}
+                onChange={() => setAutoSendDailyMail(!autoSendDailyMail)}
+                label="Auto-Send Daily Mail"
+              />
+              <span className="font-medium text-ink">
+                {autoSendDailyMail ? "Auto-Send (09:30 IST)" : "Approval Queue"}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-muted">Cap:</span>
+              <select
+                value={dailyMailCap}
+                onChange={(e) => setDailyMailCap(Number(e.target.value))}
+                className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink outline-none"
+              >
+                <option value={10}>10 / day</option>
+                <option value={15}>15 / day</option>
+                <option value={20}>20 / day</option>
+                <option value={25}>25 / day</option>
+              </select>
+            </div>
+            <span className="font-mono text-[11px] tabular-nums text-muted">
+              Sent: <strong className="text-ink">{sentCount}/{dailyMailCap}</strong>
+            </span>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 text-[12px] shrink-0">
-          <div className="flex items-center gap-2">
-            <ToggleSwitch
-              checked={autoSendDailyMail}
-              onChange={() => setAutoSendDailyMail(!autoSendDailyMail)}
-              label="Auto-Send Daily Mail"
-            />
-            <span className="font-medium text-ink">
-              {autoSendDailyMail ? "Auto-Send (09:30 IST)" : "Approval Queue"}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted">Cap:</span>
-            <select
-              value={dailyMailCap}
-              onChange={(e) => setDailyMailCap(Number(e.target.value))}
-              className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink outline-none"
-            >
-              <option value={10}>10 / day</option>
-              <option value={15}>15 / day</option>
-              <option value={20}>20 / day</option>
-              <option value={25}>25 / day</option>
-            </select>
-          </div>
-          <span className="font-mono text-[11px] tabular-nums text-muted">
-            Sent: <strong className="text-ink">{sentCount}/{dailyMailCap}</strong>
-          </span>
-        </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (customCareerUrl.trim()) {
+              discoverInternships(customCareerUrl.trim());
+              setCustomCareerUrl("");
+            }
+          }}
+          className="flex flex-col gap-2 border-t border-line pt-2.5 sm:flex-row sm:items-center"
+        >
+          <input
+            type="url"
+            value={customCareerUrl}
+            onChange={(e) => setCustomCareerUrl(e.target.value)}
+            placeholder="Paste any official startup /careers URL to crawl & auto-match role..."
+            className="flex-1 rounded-md border border-line bg-canvas px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+          />
+          <button
+            type="submit"
+            className="shrink-0 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
+          >
+            Crawl Career URL
+          </button>
+        </form>
       </Panel>
 
       {/* Step 3: Daily Discovered List + Role Mail Workbench */}

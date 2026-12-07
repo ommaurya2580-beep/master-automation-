@@ -195,7 +195,7 @@ export function buildGatewayApp(): FastifyInstance {
         "svc-mail",
         "jobs-resume-mailer",
         8003,
-        "Python / Crawler + Mail",
+        "Node / Crawler + Mail",
         `${GATEWAY_CONFIG.services.jobsMail}/health`
       ),
       probeService(

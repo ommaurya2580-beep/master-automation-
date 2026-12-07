@@ -1,4 +1,10 @@
-import { ManagedRepo, ServiceHealth, VaultCredential } from "./types";
+import {
+  InternshipOpportunity,
+  ManagedRepo,
+  RoleResumeProfile,
+  ServiceHealth,
+  VaultCredential,
+} from "./types";
 
 const GATEWAY_URL =
   process.env.NEXT_PUBLIC_GATEWAY_URL || "http://localhost:8000";
@@ -201,5 +207,115 @@ export function approveGitHubRepoPatch(token: string, id: string) {
   }>(`/api/v1/github/repos/${encodeURIComponent(id)}/approve`, {
     method: "POST",
     token,
+  });
+}
+
+export function fetchRoleProfiles(token: string) {
+  return gatewayRequest<{ roles: RoleResumeProfile[] }>("/api/v1/jobs/roles", {
+    token,
+  });
+}
+
+export function createRoleProfileApi(
+  token: string,
+  payload: {
+    roleName: string;
+    keywords: string[];
+    resumeFileName: string;
+    pdfBase64?: string;
+  }
+) {
+  return gatewayRequest<{ role: RoleResumeProfile }>("/api/v1/jobs/roles", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function uploadRoleResumeApi(
+  token: string,
+  roleId: string,
+  payload: { resumeFileName: string; pdfBase64?: string }
+) {
+  return gatewayRequest<{ role: RoleResumeProfile }>(
+    `/api/v1/jobs/roles/${encodeURIComponent(roleId)}/resume`,
+    {
+      method: "POST",
+      token,
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function toggleRoleProfileApi(
+  token: string,
+  roleId: string,
+  enabled: boolean
+) {
+  return gatewayRequest<{ role: RoleResumeProfile }>(
+    `/api/v1/jobs/roles/${encodeURIComponent(roleId)}`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify({ enabled }),
+    }
+  );
+}
+
+export function fetchOpportunitiesApi(token: string) {
+  return gatewayRequest<{ opportunities: InternshipOpportunity[] }>(
+    "/api/v1/jobs/opportunities",
+    { token }
+  );
+}
+
+export function discoverOpportunitiesApi(token: string, careerUrl?: string) {
+  return gatewayRequest<{
+    discoveredCount: number;
+    opportunities: InternshipOpportunity[];
+  }>("/api/v1/jobs/discover", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ careerUrl }),
+  });
+}
+
+export function updateOpportunityApi(
+  token: string,
+  jobId: string,
+  patch: { matchedRoleId?: string; subject?: string; body?: string }
+) {
+  return gatewayRequest<{ opportunity: InternshipOpportunity }>(
+    `/api/v1/jobs/opportunities/${encodeURIComponent(jobId)}`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function sendSingleMailApi(token: string, jobId: string) {
+  return gatewayRequest<{
+    delivery: {
+      deliveryMode: string;
+      attachedFile: string;
+      attachmentBytes: number;
+    };
+    opportunity: InternshipOpportunity;
+  }>(`/api/v1/mail/send/${encodeURIComponent(jobId)}`, {
+    method: "POST",
+    token,
+  });
+}
+
+export function sendBatchMailApi(token: string, dailyCap: number) {
+  return gatewayRequest<{
+    dispatchedCount: number;
+    opportunities: InternshipOpportunity[];
+  }>("/api/v1/mail/send-batch", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ dailyCap }),
   });
 }

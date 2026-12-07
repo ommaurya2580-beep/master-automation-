@@ -51,19 +51,35 @@ services:
     volumes:
       - github_data:/app/data
 
+  jobs-resume-mailer:
+    build: ./services/jobs-resume-mailer
+    depends_on:
+      - auth-vault
+      - ai-slm-router
+    environment:
+      JOBS_MAIL_PORT: 8003
+      AUTH_VAULT_URL: http://auth-vault:8001
+      SLM_ROUTER_URL: http://ai-slm-router:8005
+      INTERNAL_MESH_SECRET: ${INTERNAL_MESH_SECRET:-cadence_internal_mesh_secret_v1}
+    ports:
+      - "8003:8003"
+    volumes:
+      - jobs_data:/app/data
+
   api-gateway:
     build: ./gateway
     depends_on:
       - auth-vault
       - ai-slm-router
       - github-maintainer
+      - jobs-resume-mailer
     environment:
       GATEWAY_PORT: 8000
       CORS_ORIGIN: http://localhost:3000
       JWT_SECRET: ${JWT_SECRET:-cadence_dev_jwt_secret_change_in_prod_32b}
       AUTH_VAULT_URL: http://auth-vault:8001
       GITHUB_SERVICE_URL: http://github-maintainer:8002
-      JOBS_MAIL_URL: http://host.docker.internal:8003
+      JOBS_MAIL_URL: http://jobs-resume-mailer:8003
       COPILOT_URL: http://host.docker.internal:8004
       SLM_URL: http://ai-slm-router:8005
     ports:
@@ -73,3 +89,4 @@ volumes:
   pg_data:
   vault_data:
   github_data:
+  jobs_data:
