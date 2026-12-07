@@ -1,0 +1,227 @@
+import crypto from "node:crypto";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import { AUTH_CONFIG } from "./config.ts";
+import {
+  decryptSecret,
+  encryptSecret,
+  hashPassword,
+  maskSecret,
+  signAccessToken,
+  signRefreshToken,
+  verifyAccessToken,
+  verifyPassword,
+  verifyRefreshToken,
+} from "./crypto.ts";
+import { VaultStore } from "./store.ts";
+
+async function resolveUserId(req: FastifyRequest): Promise<string | null> {
+  const forwardedUserId = req.headers["x-user-id"];
+  if (typeof forwardedUserId === "string" && forwardedUserId.trim()) {
+    return forwardedUserId.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    try {
+      const claims = await verifyAccessToken(authHeader.slice(7));
+      return claims.sub;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
+  const app = Fastify({ logger: false });
+  const store = new VaultStore(dataFile || AUTH_CONFIG.dataFile);
+
+  app.get("/health", async () => ({
+    service: "auth-vault-service",
+    status: "healthy",
+    port: AUTH_CONFIG.port,
+    crypto: "HS256 + AES-256-GCM",
+    timestamp: new Date().toISOString(),
+  }));
+
+  app.post<{
+    Body: { email?: string; password?: string; name?: string };
+  }>("/auth/register", async (req, reply) => {
+    const email = (req.body?.email || "").trim().toLowerCase();
+    const password = req.body?.password || "";
+    const name = (req.body?.name || email.split("@")[0] || "Developer").trim();
+
+    if (!email || password.length < 6) {
+      return reply.code(400).send({
+        error: "Valid email and password (min 6 chars) are required",
+      });
+    }
+
+    if (store.findUserByEmail(email)) {
+      return reply.code(409).send({ error: "User already registered" });
+    }
+
+    const user = store.createUser({
+      id: `usr_${crypto.randomBytes(6).toString("hex")}`,
+      email,
+      name,
+      role: "user",
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+    });
+
+    const accessToken = await signAccessToken({
+      sub: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+    });
+    const refreshToken = await signRefreshToken(user.id);
+
+    return reply.code(201).send({
+      user: { id: user.id, email: user.email, name: user.name, role: user.role },
+      accessToken,
+      refreshToken,
+      expiresIn: AUTH_CONFIG.accessTtl,
+    });
+  });
+
+  app.post<{
+    Body: { email?: string; password?: string };
+  }>("/auth/login", async (req, reply) => {
+    const email = (req.body?.email || "").trim().toLowerCase();
+    const password = req.body?.password || "";
+    const user = store.findUserByEmail(email);
+
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      return reply.code(401).send({ error: "Invalid email or password" });
+    }
+
+    const accessToken = await signAccessToken({
+      sub: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+    });
+    const refreshToken = await signRefreshToken(user.id);
+
+    return {
+      user: { id: user.id, email: user.email, name: user.name, role: user.role },
+      accessToken,
+      refreshToken,
+      expiresIn: AUTH_CONFIG.accessTtl,
+    };
+  });
+
+  app.post<{ Body: { refreshToken?: string } }>(
+    "/auth/refresh",
+    async (req, reply) => {
+      const token = req.body?.refreshToken || "";
+      try {
+        const sub = await verifyRefreshToken(token);
+        const user = store.findUserById(sub);
+        if (!user) {
+          return reply.code(401).send({ error: "User no longer exists" });
+        }
+        const accessToken = await signAccessToken({
+          sub: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+        });
+        return { accessToken, expiresIn: AUTH_CONFIG.accessTtl };
+      } catch {
+        return reply.code(401).send({ error: "Invalid or expired refresh token" });
+      }
+    }
+  );
+
+  app.get("/auth/verify", async (req, reply) => {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+      return reply.code(401).send({ valid: false, error: "Missing Bearer token" });
+    }
+    try {
+      const claims = await verifyAccessToken(authHeader.slice(7));
+      return { valid: true, claims };
+    } catch {
+      return reply.code(401).send({ valid: false, error: "Invalid JWT" });
+    }
+  });
+
+  app.get("/vault/credentials", async (req, reply) => {
+    const userId = await resolveUserId(req);
+    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    return { credentials: store.listCredentials(userId) };
+  });
+
+  app.post<{
+    Body: {
+      id?: string;
+      provider?: string;
+      label?: string;
+      secret?: string;
+      scopes?: string[];
+    };
+  }>("/vault/credentials", async (req, reply) => {
+    const userId = await resolveUserId(req);
+    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+
+    const { id, provider, label, secret, scopes } = req.body || {};
+    if (!id || !provider || !secret) {
+      return reply
+        .code(400)
+        .send({ error: "id, provider, and secret are required" });
+    }
+
+    const updated = store.upsertCredential({
+      id,
+      userId,
+      provider,
+      label: label || provider,
+      connected: true,
+      maskedValue: maskSecret(secret),
+      lastVerified: `Verified at ${new Date().toISOString().slice(11, 19)} UTC`,
+      scopes: Array.isArray(scopes) ? scopes : ["default"],
+      encryptedSecret: encryptSecret(secret),
+    });
+
+    return reply.code(200).send({ credential: updated });
+  });
+
+  app.delete<{ Params: { id: string } }>(
+    "/vault/credentials/:id",
+    async (req, reply) => {
+      const userId = await resolveUserId(req);
+      if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+      const ok = store.disconnectCredential(userId, req.params.id);
+      if (!ok) return reply.code(404).send({ error: "Credential not found" });
+      return { disconnected: true, id: req.params.id };
+    }
+  );
+
+  // Internal mesh-only endpoint for downstream microservices
+  app.post<{ Body: { userId?: string; credId?: string } }>(
+    "/vault/internal/decrypt",
+    async (req, reply) => {
+      const secretHeader = req.headers["x-internal-secret"];
+      if (secretHeader !== AUTH_CONFIG.internalSecret) {
+        return reply.code(403).send({ error: "Forbidden internal call" });
+      }
+      const { userId, credId } = req.body || {};
+      if (!userId || !credId) {
+        return reply.code(400).send({ error: "userId and credId required" });
+      }
+      const record = store.findRawCredential(userId, credId);
+      if (!record || !record.connected) {
+        return reply.code(404).send({ error: "Connected credential not found" });
+      }
+      return {
+        id: record.id,
+        provider: record.provider,
+        plaintext: decryptSecret(record.encryptedSecret),
+      };
+    }
+  );
+
+  return app;
+}

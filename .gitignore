@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Build & runtime outputs
+.next/
+out/
+dist/
+*.tsbuildinfo
+*.log
+
+# Local secrets & persistent dev databases
+.env
+.env.*
+!.env.example
+services/*/data/
+*.db
+*.sqlite

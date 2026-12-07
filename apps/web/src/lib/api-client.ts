@@ -1,0 +1,127 @@
+import { ServiceHealth, VaultCredential } from "./types";
+
+const GATEWAY_URL =
+  process.env.NEXT_PUBLIC_GATEWAY_URL || "http://localhost:8000";
+
+export interface GatewayRequestOptions extends RequestInit {
+  token?: string;
+}
+
+export async function gatewayRequest<T>(
+  path: string,
+  options: GatewayRequestOptions = {}
+): Promise<{ ok: boolean; status?: number; data?: T; error?: string }> {
+  const { token, headers, ...rest } = options;
+  try {
+    const res = await fetch(`${GATEWAY_URL}${path}`, {
+      ...rest,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(headers || {}),
+      },
+    });
+    const text = await res.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    if (!res.ok) {
+      const errMsg =
+        (parsed as { error?: string } | undefined)?.error ||
+        `Gateway responded ${res.status}`;
+      return { ok: false, status: res.status, error: errMsg };
+    }
+    return { ok: true, status: res.status, data: parsed as T };
+  } catch {
+    return {
+      ok: false,
+      error: "Gateway unreachable (running in UI sandbox mode)",
+    };
+  }
+}
+
+export interface AuthResponse {
+  user: { id: string; email: string; name: string; role: string };
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: string;
+}
+
+export const GATEWAY_ENDPOINTS = {
+  authLogin: "/api/v1/auth/login",
+  authRegister: "/api/v1/auth/register",
+  authVerify: "/api/v1/auth/verify",
+  vaultCredentials: "/api/v1/vault/credentials",
+  githubScan: "/api/v1/github/scan",
+  githubCommit: "/api/v1/github/commit",
+  jobsDiscover: "/api/v1/jobs/discover",
+  mailSend: "/api/v1/mail/send",
+  copilotRun: "/api/v1/copilot/run",
+  slmModels: "/api/v1/slm/models",
+  healthMatrix: "/api/v1/gateway/health",
+} as const;
+
+export function loginWithGateway(email: string, password: string) {
+  return gatewayRequest<AuthResponse>(GATEWAY_ENDPOINTS.authLogin, {
+    method: "POST",
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export function registerWithGateway(
+  email: string,
+  password: string,
+  name: string
+) {
+  return gatewayRequest<AuthResponse>(GATEWAY_ENDPOINTS.authRegister, {
+    method: "POST",
+    body: JSON.stringify({ email, password, name }),
+  });
+}
+
+export function fetchGatewayHealth() {
+  return gatewayRequest<{
+    gateway: ServiceHealth;
+    services: ServiceHealth[];
+  }>(GATEWAY_ENDPOINTS.healthMatrix);
+}
+
+export function fetchVaultCredentials(token: string) {
+  return gatewayRequest<{ credentials: VaultCredential[] }>(
+    GATEWAY_ENDPOINTS.vaultCredentials,
+    { token }
+  );
+}
+
+export function saveVaultCredential(
+  token: string,
+  payload: {
+    id: string;
+    provider: string;
+    label: string;
+    secret: string;
+    scopes: string[];
+  }
+) {
+  return gatewayRequest<{ credential: VaultCredential }>(
+    GATEWAY_ENDPOINTS.vaultCredentials,
+    {
+      method: "POST",
+      token,
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function disconnectVaultCredential(token: string, id: string) {
+  return gatewayRequest<{ disconnected: boolean; id: string }>(
+    `${GATEWAY_ENDPOINTS.vaultCredentials}/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      token,
+    }
+  );
+}

@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cadence
+      POSTGRES_USER: cadence
+      POSTGRES_PASSWORD: cadence_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  auth-vault:
+    build: ./services/auth-vault
+    environment:
+      AUTH_VAULT_PORT: 8001
+      JWT_SECRET: ${JWT_SECRET:-cadence_dev_jwt_secret_change_in_prod_32b}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-cadence_dev_refresh_secret_change_in_prod}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:-cadence_dev_aes256_master_key_change_in_prod}
+      INTERNAL_MESH_SECRET: ${INTERNAL_MESH_SECRET:-cadence_internal_mesh_secret_v1}
+    ports:
+      - "8001:8001"
+    volumes:
+      - vault_data:/app/data
+
+  api-gateway:
+    build: ./gateway
+    depends_on:
+      - auth-vault
+    environment:
+      GATEWAY_PORT: 8000
+      CORS_ORIGIN: http://localhost:3000
+      JWT_SECRET: ${JWT_SECRET:-cadence_dev_jwt_secret_change_in_prod_32b}
+      AUTH_VAULT_URL: http://auth-vault:8001
+      GITHUB_SERVICE_URL: http://host.docker.internal:8002
+      JOBS_MAIL_URL: http://host.docker.internal:8003
+      COPILOT_URL: http://host.docker.internal:8004
+      SLM_URL: http://host.docker.internal:11434
+    ports:
+      - "8000:8000"
+
+volumes:
+  pg_data:
+  vault_data:
