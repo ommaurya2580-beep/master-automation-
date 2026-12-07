@@ -9,7 +9,9 @@ export const JOBS_CONFIG = {
     process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
   dataDir:
     process.env.JOBS_DATA_DIR ||
-    (process.env.VERCEL
+    (process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME
       ? "/tmp/cadence-jobs"
       : path.join(process.cwd(), "data")),
 };

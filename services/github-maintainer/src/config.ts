@@ -10,7 +10,11 @@ export const GITHUB_CONFIG = {
   dataFile:
     process.env.GITHUB_DATA_FILE ||
     path.join(
-      process.env.VERCEL ? "/tmp/cadence-github" : path.join(process.cwd(), "data"),
+      process.env.VERCEL ||
+        process.env.VERCEL_ENV ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME
+        ? "/tmp/cadence-github"
+        : path.join(process.cwd(), "data"),
       "repos.json"
     ),
 };

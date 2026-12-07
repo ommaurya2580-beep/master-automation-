@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
-import { AUTH_CONFIG } from "./config.ts";
+import { AUTH_CONFIG } from "./config.js";
 
 export interface EncryptedBlob {
   iv: string;

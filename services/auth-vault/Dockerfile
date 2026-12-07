@@ -1,9 +1,10 @@
 FROM node:24-alpine
 
 WORKDIR /app
-COPY package*.json ./
-RUN npm ci --omit=dev
+COPY package*.json tsconfig.json ./
+RUN npm ci
 COPY src ./src
+RUN npm run build && npm prune --omit=dev
 
 EXPOSE 8001
-CMD ["node", "src/server.ts"]
+CMD ["node", "dist/server.js"]

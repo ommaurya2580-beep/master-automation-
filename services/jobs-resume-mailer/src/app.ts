@@ -1,12 +1,12 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import { JOBS_CONFIG } from "./config.ts";
+import { JOBS_CONFIG } from "./config.js";
 import {
   crawlOfficialCareerUrl,
   crawlPublicStartupFeeds,
   matchBestRoleProfile,
-} from "./crawler.ts";
-import { dispatchOpportunityMail, generateEmailWithSlm } from "./mailer.ts";
-import { JobsMailStore, type OpportunityRecord } from "./store.ts";
+} from "./crawler.js";
+import { dispatchOpportunityMail, generateEmailWithSlm } from "./mailer.js";
+import { JobsMailStore, type OpportunityRecord } from "./store.js";
 
 function stripRole(r: ReturnType<JobsMailStore["listRoles"]>[number]) {
   const { resumePath: _p, userId: _u, ...rest } = r;

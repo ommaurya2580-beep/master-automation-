@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:services": "npm --prefix gateway run build && npm --prefix services/auth-vault run build && npm --prefix services/ai-slm-router run build && npm --prefix services/github-maintainer run build && npm --prefix services/jobs-resume-mailer run build && npm --prefix services/apply-copilot-runner run build",
     "start": "node scripts/start-all.mjs",
+    "pretest": "npm run build:services",
     "test": "node --test scripts/test-phase2.mjs scripts/test-phase3.mjs scripts/test-phase4.mjs scripts/test-phase5.mjs",
     "build:web": "npm --prefix apps/web run build",
     "lint:web": "npm --prefix apps/web run lint"

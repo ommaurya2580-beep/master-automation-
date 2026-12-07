@@ -5,7 +5,7 @@ import {
   encryptSecret,
   hashPassword,
   maskSecret,
-} from "./crypto.ts";
+} from "./crypto.js";
 
 export interface StoredUser {
   id: string;

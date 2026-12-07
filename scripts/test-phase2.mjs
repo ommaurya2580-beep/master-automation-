@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { buildAuthVaultApp } from "../services/auth-vault/src/app.ts";
-import { buildGatewayApp } from "../gateway/src/app.ts";
-import { AUTH_CONFIG } from "../services/auth-vault/src/config.ts";
+import { buildAuthVaultApp } from "../services/auth-vault/dist/app.js";
+import { buildGatewayApp } from "../gateway/dist/app.js";
+import { AUTH_CONFIG } from "../services/auth-vault/dist/config.js";
 
 test("Phase 2: API Gateway + Auth JWT + AES-256 Vault End-to-End", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-p2-"));
@@ -18,7 +18,7 @@ test("Phase 2: API Gateway + Auth JWT + AES-256 Vault End-to-End", async (t) => 
   const authPort = typeof authAddr === "object" && authAddr ? authAddr.port : 8001;
 
   // Point gateway config dynamically to ephemeral test auth-vault port
-  const { GATEWAY_CONFIG } = await import("../gateway/src/config.ts");
+  const { GATEWAY_CONFIG } = await import("../gateway/dist/config.js");
   GATEWAY_CONFIG.services.authVault = `http://127.0.0.1:${authPort}`;
 
   const gwApp = buildGatewayApp();

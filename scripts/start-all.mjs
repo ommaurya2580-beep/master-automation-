@@ -4,12 +4,12 @@ import path from "node:path";
 const rootDir = process.cwd();
 
 const SERVICES = [
-  { name: "auth-vault", cwd: "services/auth-vault", cmd: ["src/server.ts"] },
-  { name: "ai-slm", cwd: "services/ai-slm-router", cmd: ["src/server.ts"] },
-  { name: "github", cwd: "services/github-maintainer", cmd: ["src/server.ts"] },
-  { name: "jobs-mail", cwd: "services/jobs-resume-mailer", cmd: ["src/server.ts"] },
-  { name: "copilot", cwd: "services/apply-copilot-runner", cmd: ["src/server.ts"] },
-  { name: "gateway", cwd: "gateway", cmd: ["src/server.ts"] },
+  { name: "auth-vault", cwd: "services/auth-vault", cmd: ["dist/server.js"] },
+  { name: "ai-slm", cwd: "services/ai-slm-router", cmd: ["dist/server.js"] },
+  { name: "github", cwd: "services/github-maintainer", cmd: ["dist/server.js"] },
+  { name: "jobs-mail", cwd: "services/jobs-resume-mailer", cmd: ["dist/server.js"] },
+  { name: "copilot", cwd: "services/apply-copilot-runner", cmd: ["dist/server.js"] },
+  { name: "gateway", cwd: "gateway", cmd: ["dist/server.js"] },
   { name: "web", cwd: "apps/web", cmd: ["scripts/next-run.mjs", "start"] },
 ];
 

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { SLM_CONFIG } from "./config.ts";
-import { buildSlmRouterApp } from "./app.ts";
+import { SLM_CONFIG } from "./config.js";
+import { buildSlmRouterApp } from "./app.js";
 
 const app = buildSlmRouterApp();
 

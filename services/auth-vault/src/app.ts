@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
-import { AUTH_CONFIG } from "./config.ts";
+import { AUTH_CONFIG } from "./config.js";
 import {
   decryptSecret,
   encryptSecret,
@@ -11,8 +11,8 @@ import {
   verifyAccessToken,
   verifyPassword,
   verifyRefreshToken,
-} from "./crypto.ts";
-import { VaultStore } from "./store.ts";
+} from "./crypto.js";
+import { VaultStore } from "./store.js";
 
 async function resolveUserId(req: FastifyRequest): Promise<string | null> {
   const forwardedUserId = req.headers["x-user-id"];

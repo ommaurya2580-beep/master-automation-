@@ -4,10 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { buildAuthVaultApp } from "../services/auth-vault/src/app.ts";
-import { buildCopilotApp } from "../services/apply-copilot-runner/src/app.ts";
-import { buildGatewayApp } from "../gateway/src/app.ts";
-import { GATEWAY_CONFIG } from "../gateway/src/config.ts";
+import { buildAuthVaultApp } from "../services/auth-vault/dist/app.js";
+import { buildCopilotApp } from "../services/apply-copilot-runner/dist/app.js";
+import { buildGatewayApp } from "../gateway/dist/app.js";
+import { GATEWAY_CONFIG } from "../gateway/dist/config.js";
 
 test("Phase 5: Apply Copilot Runner (LinkedIn & Unstop) via API Gateway", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-p5-"));

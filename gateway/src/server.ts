@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { GATEWAY_CONFIG } from "./config.ts";
-import { buildGatewayApp } from "./app.ts";
+import { GATEWAY_CONFIG } from "./config.js";
+import { buildGatewayApp } from "./app.js";
 
 const app = buildGatewayApp();
 

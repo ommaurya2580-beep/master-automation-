@@ -9,7 +9,11 @@ export const COPILOT_CONFIG = {
   dataFile:
     process.env.COPILOT_DATA_FILE ||
     path.join(
-      process.env.VERCEL ? "/tmp/cadence-copilot" : path.join(process.cwd(), "data"),
+      process.env.VERCEL ||
+        process.env.VERCEL_ENV ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME
+        ? "/tmp/cadence-copilot"
+        : path.join(process.cwd(), "data"),
       "copilot.json"
     ),
 };

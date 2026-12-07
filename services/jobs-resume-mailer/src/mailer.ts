@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import nodemailer from "nodemailer";
-import { JOBS_CONFIG } from "./config.ts";
-import type { OpportunityRecord, RoleResumeRecord } from "./store.ts";
+import { JOBS_CONFIG } from "./config.js";
+import type { OpportunityRecord, RoleResumeRecord } from "./store.js";
 
 export async function generateEmailWithSlm(params: {
   roleName: string;

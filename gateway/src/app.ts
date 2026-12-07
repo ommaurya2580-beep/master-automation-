@@ -5,7 +5,7 @@ import Fastify, {
 } from "fastify";
 import cors from "@fastify/cors";
 import { jwtVerify } from "jose";
-import { GATEWAY_CONFIG } from "./config.ts";
+import { GATEWAY_CONFIG } from "./config.js";
 
 interface VerifiedUser {
   sub: string;
@@ -168,6 +168,12 @@ export function buildGatewayApp(): FastifyInstance {
       return reply.code(401).send({ error: "Invalid or expired JWT token" });
     }
   });
+
+  app.get("/", async () => ({
+    service: "api-gateway",
+    status: "healthy",
+    endpoints: ["/health", "/api/v1/gateway/health"],
+  }));
 
   app.get("/health", async () => ({
     service: "api-gateway",

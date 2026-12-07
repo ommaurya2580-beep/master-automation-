@@ -4,12 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { buildAuthVaultApp } from "../services/auth-vault/src/app.ts";
-import { buildSlmRouterApp } from "../services/ai-slm-router/src/app.ts";
-import { buildGitHubMaintainerApp } from "../services/github-maintainer/src/app.ts";
-import { buildGatewayApp } from "../gateway/src/app.ts";
-import { GITHUB_CONFIG } from "../services/github-maintainer/src/config.ts";
-import { GATEWAY_CONFIG } from "../gateway/src/config.ts";
+import { buildAuthVaultApp } from "../services/auth-vault/dist/app.js";
+import { buildSlmRouterApp } from "../services/ai-slm-router/dist/app.js";
+import { buildGitHubMaintainerApp } from "../services/github-maintainer/dist/app.js";
+import { buildGatewayApp } from "../gateway/dist/app.js";
+import { GITHUB_CONFIG } from "../services/github-maintainer/dist/config.js";
+import { GATEWAY_CONFIG } from "../gateway/dist/config.js";
 
 test("Phase 3: AI SLM Router + GitHub Maintainer via API Gateway", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-p3-"));
@@ -142,4 +142,39 @@ test("Phase 3: AI SLM Router + GitHub Maintainer via API Gateway", async (t) => 
     const svc = healthData.services.find((s) => s.id === svcId);
     assert.equal(svc.status, "healthy", `Expected ${svcId} to be healthy`);
   }
+});
+
+test("Vercel Serverless Handler: github-maintainer root & repos", async (t) => {
+  const http = await import("node:http");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-vercel-"));
+  process.env.VERCEL = "1";
+  process.env.GITHUB_DATA_FILE = path.join(tempDir, "repos.json");
+
+  const { default: handler } = await import(
+    "../services/github-maintainer/dist/server.js"
+  );
+
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  t.after(async () => {
+    delete process.env.VERCEL;
+    delete process.env.GITHUB_DATA_FILE;
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const rootRes = await fetch(`http://127.0.0.1:${port}/`);
+  assert.equal(rootRes.status, 200);
+  const rootJson = await rootRes.json();
+  assert.equal(rootJson.service, "github-maintainer");
+  assert.equal(rootJson.status, "healthy");
+
+  const reposRes = await fetch(`http://127.0.0.1:${port}/repos`);
+  assert.equal(reposRes.status, 200);
+  const reposJson = await reposRes.json();
+  assert.ok(Array.isArray(reposJson.repos) && reposJson.repos.length >= 4);
 });

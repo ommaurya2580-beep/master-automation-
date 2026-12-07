@@ -1,11 +1,11 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import { GITHUB_CONFIG } from "./config.ts";
+import { GITHUB_CONFIG } from "./config.js";
 import {
   commitOrOpenPrOnGitHub,
   fetchRepoCandidateFile,
   fetchUserGitHubPat,
-} from "./github-client.ts";
-import { type ManagedRepoRecord, RepoStore } from "./store.ts";
+} from "./github-client.js";
+import { type ManagedRepoRecord, RepoStore } from "./store.js";
 
 function stripInternal(repo: ManagedRepoRecord) {
   const { sampleSource: _s, userId: _u, ...publicFields } = repo;
@@ -27,6 +27,12 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     const hdr = headers["x-user-id"];
     return typeof hdr === "string" && hdr.trim() ? hdr.trim() : "usr_01_om_maurya";
   };
+
+  app.get("/", async () => ({
+    service: "github-maintainer",
+    status: "healthy",
+    endpoints: ["/health", "/repos", "/repos/scan", "/repos/enable-all"],
+  }));
 
   app.get("/health", async () => ({
     service: "github-maintainer",

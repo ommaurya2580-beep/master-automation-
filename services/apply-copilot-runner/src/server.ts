@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { COPILOT_CONFIG } from "./config.ts";
-import { buildCopilotApp } from "./app.ts";
+import { COPILOT_CONFIG } from "./config.js";
+import { buildCopilotApp } from "./app.js";
 
 const app = buildCopilotApp();
 

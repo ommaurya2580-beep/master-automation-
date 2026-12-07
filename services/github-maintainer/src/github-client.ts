@@ -1,4 +1,4 @@
-import { GITHUB_CONFIG } from "./config.ts";
+import { GITHUB_CONFIG } from "./config.js";
 
 export async function fetchUserGitHubPat(userId: string): Promise<string | null> {
   try {

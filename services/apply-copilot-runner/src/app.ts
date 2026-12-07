@@ -1,6 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import { COPILOT_CONFIG } from "./config.ts";
-import { type CopilotPlatform, type CopilotRecord, CopilotStore } from "./store.ts";
+import { COPILOT_CONFIG } from "./config.js";
+import { type CopilotPlatform, type CopilotRecord, CopilotStore } from "./store.js";
 
 function stripInternal(r: CopilotRecord) {
   const { userId: _u, ...rest } = r;

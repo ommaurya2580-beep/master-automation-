@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { AUTH_CONFIG } from "./config.ts";
-import { buildAuthVaultApp } from "./app.ts";
+import { AUTH_CONFIG } from "./config.js";
+import { buildAuthVaultApp } from "./app.js";
 
 const app = buildAuthVaultApp();
 

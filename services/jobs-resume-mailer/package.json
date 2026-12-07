@@ -3,9 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "dist/server.js",
   "scripts": {
+    "build": "tsc",
     "dev": "node --watch src/server.ts",
-    "start": "node src/server.ts"
+    "start": "node dist/server.js"
   },
   "dependencies": {
     "fastify": "^5.2.1",

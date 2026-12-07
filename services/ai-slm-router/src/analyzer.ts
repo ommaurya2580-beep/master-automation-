@@ -1,4 +1,4 @@
-import { SLM_CONFIG } from "./config.ts";
+import { SLM_CONFIG } from "./config.js";
 
 export interface DiffLine {
   type: "context" | "removed" | "added";

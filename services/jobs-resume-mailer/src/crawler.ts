@@ -1,4 +1,4 @@
-import type { JobSource, RoleResumeRecord } from "./store.ts";
+import type { JobSource, RoleResumeRecord } from "./store.js";
 
 export interface RawDiscoveredRole {
   role: string;

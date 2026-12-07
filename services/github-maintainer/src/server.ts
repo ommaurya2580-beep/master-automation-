@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { GITHUB_CONFIG } from "./config.ts";
-import { buildGitHubMaintainerApp } from "./app.ts";
+import { GITHUB_CONFIG } from "./config.js";
+import { buildGitHubMaintainerApp } from "./app.js";
 
 const app = buildGitHubMaintainerApp();
 

@@ -4,12 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { buildAuthVaultApp } from "../services/auth-vault/src/app.ts";
-import { buildSlmRouterApp } from "../services/ai-slm-router/src/app.ts";
-import { buildJobsMailerApp } from "../services/jobs-resume-mailer/src/app.ts";
-import { buildGatewayApp } from "../gateway/src/app.ts";
-import { JOBS_CONFIG } from "../services/jobs-resume-mailer/src/config.ts";
-import { GATEWAY_CONFIG } from "../gateway/src/config.ts";
+import { buildAuthVaultApp } from "../services/auth-vault/dist/app.js";
+import { buildSlmRouterApp } from "../services/ai-slm-router/dist/app.js";
+import { buildJobsMailerApp } from "../services/jobs-resume-mailer/dist/app.js";
+import { buildGatewayApp } from "../gateway/dist/app.js";
+import { JOBS_CONFIG } from "../services/jobs-resume-mailer/dist/config.js";
+import { GATEWAY_CONFIG } from "../gateway/dist/config.js";
 
 test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gateway", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-p4-"));

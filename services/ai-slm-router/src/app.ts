@@ -1,6 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import { analyzeCodeWithRouter } from "./analyzer.ts";
-import { SLM_CONFIG } from "./config.ts";
+import { analyzeCodeWithRouter } from "./analyzer.js";
+import { SLM_CONFIG } from "./config.js";
 
 export function buildSlmRouterApp(): FastifyInstance {
   const app = Fastify({ logger: false });

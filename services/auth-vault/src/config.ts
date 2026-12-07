@@ -23,7 +23,11 @@ export const AUTH_CONFIG = {
   dataFile:
     process.env.VAULT_DATA_FILE ||
     path.join(
-      process.env.VERCEL ? "/tmp/cadence-vault" : path.join(process.cwd(), "data"),
+      process.env.VERCEL ||
+        process.env.VERCEL_ENV ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME
+        ? "/tmp/cadence-vault"
+        : path.join(process.cwd(), "data"),
       "auth-vault.json"
     ),
 };

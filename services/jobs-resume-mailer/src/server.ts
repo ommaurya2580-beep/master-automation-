@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { JOBS_CONFIG } from "./config.ts";
-import { buildJobsMailerApp } from "./app.ts";
+import { JOBS_CONFIG } from "./config.js";
+import { buildJobsMailerApp } from "./app.js";
 
 const app = buildJobsMailerApp();
 
