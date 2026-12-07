@@ -7,6 +7,7 @@ import {
   GitBranch,
   GitPullRequest,
   Play,
+  Plus,
   RefreshCw,
   Terminal,
 } from "lucide-react";
@@ -18,7 +19,7 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from "@/components/ui/primitives";
-import { RepoCategory } from "@/lib/types";
+import { CommitPolicy, RepoCategory } from "@/lib/types";
 
 const CATEGORIES: { value: "all" | RepoCategory; label: string }[] = [
   { value: "all", label: "All Repos" },
@@ -31,15 +32,21 @@ const CATEGORIES: { value: "all" | RepoCategory; label: string }[] = [
 export default function GitHubStudioPage() {
   const {
     repos,
+    addManagedRepo,
+    enableAllRepos,
     toggleRepoEnabled,
     updateRepoPolicy,
     runRepoScan,
     approveRepoPatch,
-    pushToast,
   } = useApp();
 
   const [categoryFilter, setCategoryFilter] = useState<"all" | RepoCategory>("all");
   const [selectedId, setSelectedId] = useState<string>(repos[0]?.id ?? "");
+  const [showAddRepo, setShowAddRepo] = useState(false);
+  const [newRepoName, setNewRepoName] = useState("");
+  const [newRepoCat, setNewRepoCat] = useState<RepoCategory>("fullstack");
+  const [newRepoBranch, setNewRepoBranch] = useState("main");
+  const [newRepoPolicy, setNewRepoPolicy] = useState<CommitPolicy>("pr-review");
 
   const filteredRepos = useMemo(() => {
     if (categoryFilter === "all") return repos;
@@ -51,15 +58,17 @@ export default function GitHubStudioPage() {
     [filteredRepos, repos, selectedId]
   );
 
-  const enableAllSweep = () => {
-    repos.forEach((r) => {
-      if (!r.enabled) toggleRepoEnabled(r.id);
-    });
-    pushToast({
-      title: "All-Repo Daily Sweep Enabled",
-      detail: `${repos.length} repositories scheduled for daily maintenance`,
-      tone: "success",
-    });
+  const handleAddRepo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRepoName.includes("/")) return;
+    await addManagedRepo(
+      newRepoName.trim(),
+      newRepoCat,
+      newRepoBranch.trim() || "main",
+      newRepoPolicy
+    );
+    setNewRepoName("");
+    setShowAddRepo(false);
   };
 
   return (
@@ -70,7 +79,14 @@ export default function GitHubStudioPage() {
         actions={
           <>
             <button
-              onClick={enableAllSweep}
+              onClick={() => setShowAddRepo((p) => !p)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Repo
+            </button>
+            <button
+              onClick={enableAllRepos}
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -86,6 +102,69 @@ export default function GitHubStudioPage() {
           </>
         }
       />
+
+      {showAddRepo && (
+        <Panel className="p-4">
+          <form
+            onSubmit={handleAddRepo}
+            className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end"
+          >
+            <div className="sm:col-span-4">
+              <label className="block text-[11px] font-medium text-muted">
+                Repository (owner/name)
+              </label>
+              <input
+                value={newRepoName}
+                onChange={(e) => setNewRepoName(e.target.value)}
+                placeholder="ommaurya2580-beep/master-automation-"
+                required
+                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-[11px] font-medium text-muted">
+                Category
+              </label>
+              <select
+                value={newRepoCat}
+                onChange={(e) => setNewRepoCat(e.target.value as RepoCategory)}
+                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
+              >
+                <option value="leetcode">LeetCode DSA</option>
+                <option value="javascript">JavaScript</option>
+                <option value="react">React</option>
+                <option value="fullstack">Fullstack Sweep</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-medium text-muted">
+                Branch
+              </label>
+              <input
+                value={newRepoBranch}
+                onChange={(e) => setNewRepoBranch(e.target.value)}
+                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-3 flex items-center gap-2">
+              <select
+                value={newRepoPolicy}
+                onChange={(e) => setNewRepoPolicy(e.target.value as CommitPolicy)}
+                className="flex-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
+              >
+                <option value="pr-review">Open PR</option>
+                <option value="direct-commit">Direct Commit</option>
+              </select>
+              <button
+                type="submit"
+                className="shrink-0 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </Panel>
+      )}
 
       {/* Category Filter Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">

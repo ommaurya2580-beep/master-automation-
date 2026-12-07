@@ -1,4 +1,4 @@
-import { ServiceHealth, VaultCredential } from "./types";
+import { ManagedRepo, ServiceHealth, VaultCredential } from "./types";
 
 const GATEWAY_URL =
   process.env.NEXT_PUBLIC_GATEWAY_URL || "http://localhost:8000";
@@ -16,7 +16,7 @@ export async function gatewayRequest<T>(
     const res = await fetch(`${GATEWAY_URL}${path}`, {
       ...rest,
       headers: {
-        "Content-Type": "application/json",
+        ...(rest.body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(headers || {}),
       },
@@ -124,4 +124,82 @@ export function disconnectVaultCredential(token: string, id: string) {
       token,
     }
   );
+}
+
+export function fetchGitHubRepos(token: string) {
+  return gatewayRequest<{ repos: ManagedRepo[] }>("/api/v1/github/repos", {
+    token,
+  });
+}
+
+export function addGitHubRepo(
+  token: string,
+  payload: {
+    fullName: string;
+    category: "leetcode" | "javascript" | "react" | "fullstack";
+    branch?: string;
+    commitPolicy?: "pr-review" | "direct-commit";
+  }
+) {
+  return gatewayRequest<{ repo: ManagedRepo }>("/api/v1/github/repos", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateGitHubRepo(
+  token: string,
+  id: string,
+  patch: {
+    enabled?: boolean;
+    commitPolicy?: "pr-review" | "direct-commit";
+    scheduleCron?: string;
+  }
+) {
+  return gatewayRequest<{ repo: ManagedRepo }>(
+    `/api/v1/github/repos/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function enableAllGitHubRepos(token: string) {
+  return gatewayRequest<{ repos: ManagedRepo[] }>(
+    "/api/v1/github/repos/enable-all",
+    {
+      method: "POST",
+      token,
+    }
+  );
+}
+
+export function scanGitHubRepos(
+  token: string,
+  repoId?: string,
+  model?: string
+) {
+  return gatewayRequest<{
+    scannedCount: number;
+    usedGitHubApi: boolean;
+    repos: ManagedRepo[];
+  }>("/api/v1/github/repos/scan", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ repoId, model }),
+  });
+}
+
+export function approveGitHubRepoPatch(token: string, id: string) {
+  return gatewayRequest<{
+    mode: "github-live" | "dry-run";
+    githubNote?: string;
+    repo: ManagedRepo | null;
+  }>(`/api/v1/github/repos/${encodeURIComponent(id)}/approve`, {
+    method: "POST",
+    token,
+  });
 }

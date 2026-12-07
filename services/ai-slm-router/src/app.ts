@@ -1,0 +1,128 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import { analyzeCodeWithRouter } from "./analyzer.ts";
+import { SLM_CONFIG } from "./config.ts";
+
+export function buildSlmRouterApp(): FastifyInstance {
+  const app = Fastify({ logger: false });
+
+  app.get("/health", async () => {
+    let ollamaOnline = false;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/tags`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      ollamaOnline = res.ok;
+    } catch {
+      ollamaOnline = false;
+    }
+
+    return {
+      service: "ai-slm-router",
+      status: "healthy",
+      port: SLM_CONFIG.port,
+      ollamaOnline,
+      cloudFallbackConfigured: Boolean(SLM_CONFIG.geminiApiKey),
+      astFallbackReady: true,
+      defaultModel: SLM_CONFIG.defaultModel,
+    };
+  });
+
+  app.get("/models", async () => {
+    let localModels: string[] = [];
+    let ollamaOnline = false;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/tags`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        ollamaOnline = true;
+        const data = (await res.json()) as { models?: { name: string }[] };
+        localModels = (data.models || []).map((m) => m.name);
+      }
+    } catch {
+      ollamaOnline = false;
+    }
+
+    return {
+      ollamaOnline,
+      localModels,
+      configuredPresets: ["qwen2.5-coder:7b", "llama3.2:3b", "phi3:mini"],
+      cloudFallback: SLM_CONFIG.geminiApiKey ? SLM_CONFIG.geminiModel : null,
+      astRuleEngine: "active",
+    };
+  });
+
+  app.post<{
+    Body: {
+      category?: string;
+      filePath?: string;
+      content?: string;
+      model?: string;
+      allowCloudFallback?: boolean;
+    };
+  }>("/analyze-code", async (req, reply) => {
+    const { category, filePath, content, model, allowCloudFallback } =
+      req.body || {};
+    if (!filePath || typeof content !== "string") {
+      return reply
+        .code(400)
+        .send({ error: "filePath and content string are required" });
+    }
+
+    const result = await analyzeCodeWithRouter({
+      category: category || "javascript",
+      filePath,
+      content,
+      model,
+      allowCloudFallback,
+    });
+    return result;
+  });
+
+  app.post<{
+    Body: {
+      roleName?: string;
+      company?: string;
+      jdSummary?: string;
+      resumeFileName?: string;
+      candidateName?: string;
+    };
+  }>("/generate-email", async (req, reply) => {
+    const {
+      roleName,
+      company,
+      jdSummary,
+      resumeFileName,
+      candidateName = "Om Maurya",
+    } = req.body || {};
+    if (!roleName || !company) {
+      return reply
+        .code(400)
+        .send({ error: "roleName and company are required" });
+    }
+
+    const subject = `Application: ${roleName} — ${candidateName}`;
+    const body = `Hi ${company} Team,
+
+I noticed your opening for the ${roleName} position${jdSummary ? ` (${jdSummary.slice(0, 110)})` : ""} and wanted to apply directly.
+
+I have attached my dedicated role resume (${resumeFileName || "Resume.pdf"}) aligned with this track. I would welcome a quick conversation on how I can contribute immediately.
+
+Best regards,
+${candidateName}`;
+
+    return {
+      subject,
+      body,
+      engineUsed: "slm-template-synthesizer",
+    };
+  });
+
+  return app;
+}

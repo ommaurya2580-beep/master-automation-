@@ -1,0 +1,297 @@
+import { SLM_CONFIG } from "./config.ts";
+
+export interface DiffLine {
+  type: "context" | "removed" | "added";
+  lineNumberOld?: number;
+  lineNumberNew?: number;
+  content: string;
+}
+
+export interface CodeAnalysisResult {
+  issueFound: boolean;
+  summary: string;
+  reason: string;
+  patchedContent: string;
+  commitMessage: string;
+  slmModel: string;
+  engineUsed: "ollama-slm" | "cloud-llm" | "ast-rule-engine";
+  lines: DiffLine[];
+}
+
+export function buildDiffLines(oldText: string, newText: string): DiffLine[] {
+  const oldLines = oldText.replace(/\r\n/g, "\n").split("\n");
+  const newLines = newText.replace(/\r\n/g, "\n").split("\n");
+  const out: DiffLine[] = [];
+
+  let i = 0;
+  let j = 0;
+  while (i < oldLines.length || j < newLines.length) {
+    if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
+      out.push({
+        type: "context",
+        lineNumberOld: i + 1,
+        lineNumberNew: j + 1,
+        content: oldLines[i],
+      });
+      i += 1;
+      j += 1;
+    } else if (
+      j < newLines.length &&
+      (i >= oldLines.length || oldLines.slice(i + 1, i + 4).indexOf(newLines[j]) === -1)
+    ) {
+      if (i < oldLines.length && newLines.slice(j + 1, j + 4).indexOf(oldLines[i]) === -1) {
+        out.push({ type: "removed", lineNumberOld: i + 1, content: oldLines[i] });
+        i += 1;
+      }
+      out.push({ type: "added", lineNumberNew: j + 1, content: newLines[j] });
+      j += 1;
+    } else if (i < oldLines.length) {
+      out.push({ type: "removed", lineNumberOld: i + 1, content: oldLines[i] });
+      i += 1;
+    }
+  }
+
+  return out.slice(0, 60);
+}
+
+function deterministicRuleAnalyze(
+  category: string,
+  filePath: string,
+  content: string,
+  requestedModel: string
+): CodeAnalysisResult {
+  let patched = content;
+  let summary = "";
+  let reason = "";
+  let commitMessage = "";
+
+  if (
+    category === "leetcode" &&
+    /for\s*\(.*\)\s*\{[\s\S]*for\s*\(.*\)\s*\{/.test(content) &&
+    content.includes("twoSum")
+  ) {
+    patched = `// Time: O(n) | Space: O(n)
+export function twoSum(nums: number[], target: number): [number, number] {
+  const seen = new Map<number, number>();
+  for (let i = 0; i < nums.length; i++) {
+    const complement = target - nums[i];
+    if (seen.has(complement)) return [seen.get(complement)!, i];
+    seen.set(nums[i], i);
+  }
+  throw new Error("No valid two-sum pair found");
+}`;
+    summary = "Optimize lookup from O(n^2) nested scan to single-pass Map";
+    reason =
+      "Detected nested loop pattern in twoSum(); single-pass hash lookup reduces runtime from quadratic to linear O(n).";
+    commitMessage = `perf(leetcode): optimize ${filePath} to O(n) single-pass lookup`;
+  } else if (
+    category === "react" &&
+    content.includes("setTimeout") &&
+    !content.includes("clearTimeout")
+  ) {
+    patched = content.replace(
+      /setTimeout\(([^;]+)\);/,
+      "const timer = window.setTimeout($1);\n    return () => window.clearTimeout(timer);"
+    );
+    summary = "Clear pending timeout on unmount to prevent stale state updates";
+    reason =
+      "useEffect registered setTimeout without returning a cleanup callback; prevents memory leaks on unmount.";
+    commitMessage = `fix(react): add setTimeout cleanup in ${filePath}`;
+  } else if (/\bvar\s+/.test(content) || /[^=!]==[^=]/.test(content)) {
+    patched = content
+      .replace(/\bvar\s+/g, "const ")
+      .replace(/([^=!])==([^=])/g, "$1===$2");
+    summary = "Modernize var declarations and enforce strict equality (===)";
+    reason =
+      "Eliminated function-scoped var and loose equality coercion hazards in JS/TS module.";
+    commitMessage = `refactor(js): enforce strict equality and const in ${filePath}`;
+  } else if (content.includes("this.lastRefill") && !content.includes("Math.max(0")) {
+    patched = content.replace(
+      /const elapsed = \(now - this\.lastRefill\) \/ 1000;/,
+      "const elapsed = Math.max(0, (now - this.lastRefill) / 1000);"
+    );
+    summary = "Guard against negative refill delta when system clock skews";
+    reason =
+      "Math.max(0, elapsed) prevents negative token balance if clock skew occurs.";
+    commitMessage = `fix(js): guard negative elapsed time in ${filePath}`;
+  } else if (filePath.endsWith(".md") && content.includes("#clock-drift-issue")) {
+    patched = content.replace(
+      "#clock-drift-issue",
+      "#clock-drift-and-monotonic-clocks"
+    );
+    summary = "Fix broken relative markdown section anchor link";
+    reason = "Updated broken anchor link detected during repository sweep.";
+    commitMessage = `docs: fix broken anchor link in ${filePath}`;
+  } else if (
+    (filePath.endsWith(".ts") || filePath.endsWith(".js") || filePath.endsWith(".py")) &&
+    !/Time:\s*O\(|@fileoverview|Maintained by/.test(content)
+  ) {
+    const commentPrefix = filePath.endsWith(".py") ? "#" : "//";
+    patched = `${commentPrefix} Complexity & hygiene verified (${category})\n${content}`;
+    summary = `Add complexity & module hygiene header to ${filePath}`;
+    reason =
+      "Documented module maintenance metadata without altering runtime behavior.";
+    commitMessage = `docs(${category}): add hygiene annotation to ${filePath}`;
+  } else {
+    patched = content.trimEnd() + "\n";
+    summary = `Normalize trailing newline & formatting in ${filePath}`;
+    reason = "Ensured POSIX trailing newline consistency.";
+    commitMessage = `chore(${category}): normalize formatting in ${filePath}`;
+  }
+
+  return {
+    issueFound: patched !== content,
+    summary,
+    reason,
+    patchedContent: patched,
+    commitMessage,
+    slmModel: requestedModel,
+    engineUsed: "ast-rule-engine",
+    lines: buildDiffLines(content, patched),
+  };
+}
+
+async function tryOllamaAnalyze(
+  category: string,
+  filePath: string,
+  content: string,
+  model: string
+): Promise<CodeAnalysisResult | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const prompt = `You are a strict senior code maintainer for ${category} repositories.
+Inspect file "${filePath}". Find ONE concrete bug, performance issue, React hook leak, or missing Big-O documentation.
+Return ONLY valid JSON with keys: "summary", "reason", "commitMessage", "patchedContent".
+Code:\n${content.slice(0, 3500)}`;
+
+    const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        prompt,
+        stream: false,
+        format: "json",
+      }),
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+
+    const payload = (await res.json()) as { response?: string };
+    if (!payload.response) return null;
+    const parsed = JSON.parse(payload.response) as {
+      summary?: string;
+      reason?: string;
+      commitMessage?: string;
+      patchedContent?: string;
+    };
+    if (!parsed.patchedContent || !parsed.summary) return null;
+
+    return {
+      issueFound: parsed.patchedContent !== content,
+      summary: parsed.summary,
+      reason: parsed.reason || "Generated by local Ollama SLM",
+      patchedContent: parsed.patchedContent,
+      commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+      slmModel: model,
+      engineUsed: "ollama-slm",
+      lines: buildDiffLines(content, parsed.patchedContent),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function tryCloudGeminiAnalyze(
+  category: string,
+  filePath: string,
+  content: string
+): Promise<CodeAnalysisResult | null> {
+  if (!SLM_CONFIG.geminiApiKey) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${SLM_CONFIG.geminiModel}:generateContent?key=${SLM_CONFIG.geminiApiKey}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Analyze ${category} file ${filePath} and return JSON {"summary","reason","commitMessage","patchedContent"}:\n${content.slice(0, 3500)}`,
+                },
+              ],
+            },
+          ],
+          generationConfig: { responseMimeType: "application/json" },
+        }),
+      }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+    };
+    const raw = json.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      summary?: string;
+      reason?: string;
+      commitMessage?: string;
+      patchedContent?: string;
+    };
+    if (!parsed.patchedContent || !parsed.summary) return null;
+    return {
+      issueFound: parsed.patchedContent !== content,
+      summary: parsed.summary,
+      reason: parsed.reason || "Generated via Cloud Gemini Fallback",
+      patchedContent: parsed.patchedContent,
+      commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+      slmModel: SLM_CONFIG.geminiModel,
+      engineUsed: "cloud-llm",
+      lines: buildDiffLines(content, parsed.patchedContent),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function analyzeCodeWithRouter(params: {
+  category: string;
+  filePath: string;
+  content: string;
+  model?: string;
+  allowCloudFallback?: boolean;
+}): Promise<CodeAnalysisResult> {
+  const model = params.model || SLM_CONFIG.defaultModel;
+
+  const ollamaResult = await tryOllamaAnalyze(
+    params.category,
+    params.filePath,
+    params.content,
+    model
+  );
+  if (ollamaResult) return ollamaResult;
+
+  if (params.allowCloudFallback !== false) {
+    const cloudResult = await tryCloudGeminiAnalyze(
+      params.category,
+      params.filePath,
+      params.content
+    );
+    if (cloudResult) return cloudResult;
+  }
+
+  return deterministicRuleAnalyze(
+    params.category,
+    params.filePath,
+    params.content,
+    model
+  );
+}

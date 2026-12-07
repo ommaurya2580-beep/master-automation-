@@ -1,0 +1,229 @@
+import { GITHUB_CONFIG } from "./config.ts";
+
+export async function fetchUserGitHubPat(userId: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${GITHUB_CONFIG.authVaultUrl}/vault/internal/decrypt`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": GITHUB_CONFIG.internalSecret,
+      },
+      body: JSON.stringify({ userId, credId: "cred-gh" }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { plaintext?: string };
+    const pat = data.plaintext?.trim() || "";
+    if (!pat || pat === "not_configured" || pat.includes("TestKey")) {
+      return null;
+    }
+    return pat;
+  } catch {
+    return null;
+  }
+}
+
+function ghHeaders(pat: string): Record<string, string> {
+  return {
+    authorization: `Bearer ${pat}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "cadence-github-maintainer",
+    "x-github-api-version": "2022-11-28",
+  };
+}
+
+export async function fetchRepoCandidateFile(
+  pat: string,
+  fullName: string,
+  branch: string,
+  category: string
+): Promise<{ filePath: string; content: string; sha: string } | null> {
+  try {
+    const treeRes = await fetch(
+      `https://api.github.com/repos/${fullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+      { headers: ghHeaders(pat) }
+    );
+    if (!treeRes.ok) return null;
+    const treeData = (await treeRes.json()) as {
+      tree?: { path: string; type: string }[];
+    };
+
+    const candidates = (treeData.tree || [])
+      .filter((n) => n.type === "blob")
+      .map((n) => n.path)
+      .filter(
+        (p) =>
+          !p.includes("node_modules/") &&
+          !p.includes(".next/") &&
+          !p.endsWith("lock.json") &&
+          /\.(ts|tsx|js|jsx|py|md)$/.test(p)
+      );
+
+    if (candidates.length === 0) return null;
+
+    const preferred =
+      candidates.find((p) => {
+        if (category === "react") return p.endsWith(".tsx") || p.endsWith(".jsx");
+        if (category === "leetcode") return /\.(ts|js|py)$/.test(p);
+        if (category === "javascript") return /\.(js|ts)$/.test(p);
+        return true;
+      }) || candidates[0];
+
+    const fileRes = await fetch(
+      `https://api.github.com/repos/${fullName}/contents/${preferred}?ref=${encodeURIComponent(branch)}`,
+      { headers: ghHeaders(pat) }
+    );
+    if (!fileRes.ok) return null;
+    const fileData = (await fileRes.json()) as {
+      content?: string;
+      sha?: string;
+    };
+    if (!fileData.content || !fileData.sha) return null;
+
+    const decoded = Buffer.from(fileData.content, "base64").toString("utf8");
+    return { filePath: preferred, content: decoded, sha: fileData.sha };
+  } catch {
+    return null;
+  }
+}
+
+export async function commitOrOpenPrOnGitHub(params: {
+  pat: string;
+  fullName: string;
+  branch: string;
+  filePath: string;
+  fileSha?: string;
+  updatedContent: string;
+  commitMessage: string;
+  prTitle: string;
+  prBody: string;
+  policy: "direct-commit" | "pr-review";
+}): Promise<{
+  ok: boolean;
+  mode: "github-live" | "dry-run";
+  sha: string;
+  prUrl?: string;
+  error?: string;
+}> {
+  const {
+    pat,
+    fullName,
+    branch,
+    filePath,
+    updatedContent,
+    commitMessage,
+    prTitle,
+    prBody,
+    policy,
+  } = params;
+
+  try {
+    // Resolve latest file SHA right before write
+    let currentSha = params.fileSha;
+    if (!currentSha) {
+      const checkRes = await fetch(
+        `https://api.github.com/repos/${fullName}/contents/${filePath}?ref=${encodeURIComponent(branch)}`,
+        { headers: ghHeaders(pat) }
+      );
+      if (checkRes.ok) {
+        const meta = (await checkRes.json()) as { sha?: string };
+        currentSha = meta.sha;
+      }
+    }
+
+    let targetBranch = branch;
+    if (policy === "pr-review") {
+      const refRes = await fetch(
+        `https://api.github.com/repos/${fullName}/git/ref/heads/${encodeURIComponent(branch)}`,
+        { headers: ghHeaders(pat) }
+      );
+      if (!refRes.ok) {
+        return {
+          ok: false,
+          mode: "dry-run",
+          sha: "",
+          error: `Unable to resolve branch ${branch} on GitHub`,
+        };
+      }
+      const refData = (await refRes.json()) as { object?: { sha?: string } };
+      const baseSha = refData.object?.sha;
+      if (!baseSha) {
+        return {
+          ok: false,
+          mode: "dry-run",
+          sha: "",
+          error: "Missing base commit SHA",
+        };
+      }
+      targetBranch = `cadence/maint-${Date.now().toString().slice(-6)}`;
+      await fetch(`https://api.github.com/repos/${fullName}/git/refs`, {
+        method: "POST",
+        headers: { ...ghHeaders(pat), "content-type": "application/json" },
+        body: JSON.stringify({
+          ref: `refs/heads/${targetBranch}`,
+          sha: baseSha,
+        }),
+      });
+    }
+
+    const putRes = await fetch(
+      `https://api.github.com/repos/${fullName}/contents/${filePath}`,
+      {
+        method: "PUT",
+        headers: { ...ghHeaders(pat), "content-type": "application/json" },
+        body: JSON.stringify({
+          message: commitMessage,
+          content: Buffer.from(updatedContent, "utf8").toString("base64"),
+          branch: targetBranch,
+          ...(currentSha ? { sha: currentSha } : {}),
+        }),
+      }
+    );
+
+    if (!putRes.ok) {
+      const errText = await putRes.text();
+      return {
+        ok: false,
+        mode: "dry-run",
+        sha: "",
+        error: `GitHub PUT failed (${putRes.status}): ${errText.slice(0, 120)}`,
+      };
+    }
+
+    const putData = (await putRes.json()) as { commit?: { sha?: string } };
+    const shortSha = (putData.commit?.sha || "").slice(0, 7) || "live001";
+
+    if (policy === "pr-review") {
+      const prRes = await fetch(
+        `https://api.github.com/repos/${fullName}/pulls`,
+        {
+          method: "POST",
+          headers: { ...ghHeaders(pat), "content-type": "application/json" },
+          body: JSON.stringify({
+            title: prTitle,
+            head: targetBranch,
+            base: branch,
+            body: prBody,
+          }),
+        }
+      );
+      if (prRes.ok) {
+        const prData = (await prRes.json()) as { html_url?: string };
+        return {
+          ok: true,
+          mode: "github-live",
+          sha: shortSha,
+          prUrl: prData.html_url,
+        };
+      }
+    }
+
+    return { ok: true, mode: "github-live", sha: shortSha };
+  } catch (err) {
+    return {
+      ok: false,
+      mode: "dry-run",
+      sha: "",
+      error: err instanceof Error ? err.message : "GitHub API unreachable",
+    };
+  }
+}

@@ -12,6 +12,6 @@ export const GATEWAY_CONFIG = {
     github: process.env.GITHUB_SERVICE_URL || "http://127.0.0.1:8002",
     jobsMail: process.env.JOBS_MAIL_URL || "http://127.0.0.1:8003",
     copilot: process.env.COPILOT_URL || "http://127.0.0.1:8004",
-    slm: process.env.SLM_URL || "http://127.0.0.1:11434",
+    slm: process.env.SLM_URL || "http://127.0.0.1:8005",
   },
 };

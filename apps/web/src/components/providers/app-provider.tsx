@@ -9,12 +9,18 @@ import React, {
   useState,
 } from "react";
 import {
+  addGitHubRepo,
+  approveGitHubRepoPatch,
   disconnectVaultCredential,
+  enableAllGitHubRepos,
   fetchGatewayHealth,
+  fetchGitHubRepos,
   fetchVaultCredentials,
   loginWithGateway,
   registerWithGateway,
   saveVaultCredential,
+  scanGitHubRepos,
+  updateGitHubRepo,
 } from "@/lib/api-client";
 import {
   DEFAULT_USER_SESSION,
@@ -64,6 +70,13 @@ interface AppContextValue {
   commandOpen: boolean;
   setCommandOpen: (open: boolean) => void;
   repos: ManagedRepo[];
+  addManagedRepo: (
+    fullName: string,
+    category: "leetcode" | "javascript" | "react" | "fullstack",
+    branch?: string,
+    commitPolicy?: CommitPolicy
+  ) => Promise<void>;
+  enableAllRepos: () => Promise<void>;
   toggleRepoEnabled: (repoId: string) => void;
   updateRepoPolicy: (repoId: string, policy: CommitPolicy) => void;
   runRepoScan: (repoId?: string) => void;
@@ -289,9 +302,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        const vaultRes = await fetchVaultCredentials(token);
+        const [vaultRes, ghRes] = await Promise.all([
+          fetchVaultCredentials(token),
+          fetchGitHubRepos(token),
+        ]);
         if (vaultRes.ok && vaultRes.data?.credentials) {
           setCredentials(vaultRes.data.credentials);
+        }
+        if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
+          setRepos(ghRes.data.repos);
         }
         appendActivity({
           module: "auth",
@@ -327,23 +346,142 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     pushToast({ title: "Signed out", detail: "JWT cleared from workspace", tone: "info" });
   }, [pushToast]);
 
-  const toggleRepoEnabled = useCallback((repoId: string) => {
-    setRepos((prev) =>
-      prev.map((r) => (r.id === repoId ? { ...r, enabled: !r.enabled } : r))
-    );
-  }, []);
+  const addManagedRepo = useCallback(
+    async (
+      fullName: string,
+      category: "leetcode" | "javascript" | "react" | "fullstack",
+      branch = "main",
+      commitPolicy: CommitPolicy = "pr-review"
+    ) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await addGitHubRepo(session.accessToken, {
+          fullName,
+          category,
+          branch,
+          commitPolicy,
+        });
+        if (res.ok && res.data?.repo) {
+          setRepos((prev) => [res.data!.repo, ...prev]);
+          pushToast({
+            title: "Repository Added (:8002)",
+            detail: fullName,
+            tone: "success",
+          });
+          return;
+        }
+      }
 
-  const updateRepoPolicy = useCallback((repoId: string, policy: CommitPolicy) => {
-    setRepos((prev) =>
-      prev.map((r) => (r.id === repoId ? { ...r, commitPolicy: policy } : r))
-    );
-  }, []);
+      const fallbackRepo: ManagedRepo = {
+        id: `repo-${Date.now()}`,
+        fullName,
+        category,
+        branch,
+        enabled: true,
+        commitPolicy,
+        scheduleCron: "0 9 * * *",
+        lastCommitAt: "Pending scan",
+        lastCommitSha: "-------",
+        openIssuesDetected: 1,
+        commitsThisWeek: 0,
+        rules: [`Daily ${category} AST checks`, "Docs & hygiene audit"],
+        latestPatch: {
+          filePath: "src/index.ts",
+          summary: "Pending initial SLM maintenance scan",
+          reason: "Run Daily Scan Now to inspect files.",
+          slmModel: slmPrimaryModel,
+          status: "pending-review",
+          lines: [
+            { type: "context", lineNumberOld: 1, lineNumberNew: 1, content: "// Ready for scan" },
+          ],
+        },
+      };
+      setRepos((prev) => [fallbackRepo, ...prev]);
+      pushToast({ title: "Repository Added", detail: fullName, tone: "success" });
+    },
+    [envMode, pushToast, session, slmPrimaryModel]
+  );
+
+  const enableAllRepos = useCallback(async () => {
+    if (envMode === "gateway" && session?.accessToken) {
+      const res = await enableAllGitHubRepos(session.accessToken);
+      if (res.ok && Array.isArray(res.data?.repos)) {
+        setRepos(res.data.repos);
+        pushToast({
+          title: "All-Repo Sweep Enabled (:8002)",
+          detail: `${res.data.repos.length} repositories active`,
+          tone: "success",
+        });
+        return;
+      }
+    }
+    setRepos((prev) => prev.map((r) => ({ ...r, enabled: true })));
+    pushToast({
+      title: "All-Repo Daily Sweep Enabled",
+      detail: `${repos.length} repositories scheduled`,
+      tone: "success",
+    });
+  }, [envMode, pushToast, repos.length, session]);
+
+  const toggleRepoEnabled = useCallback(
+    async (repoId: string) => {
+      const current = repos.find((r) => r.id === repoId);
+      setRepos((prev) =>
+        prev.map((r) => (r.id === repoId ? { ...r, enabled: !r.enabled } : r))
+      );
+      if (envMode === "gateway" && session?.accessToken && current) {
+        await updateGitHubRepo(session.accessToken, repoId, {
+          enabled: !current.enabled,
+        });
+      }
+    },
+    [envMode, repos, session]
+  );
+
+  const updateRepoPolicy = useCallback(
+    async (repoId: string, policy: CommitPolicy) => {
+      setRepos((prev) =>
+        prev.map((r) => (r.id === repoId ? { ...r, commitPolicy: policy } : r))
+      );
+      if (envMode === "gateway" && session?.accessToken) {
+        await updateGitHubRepo(session.accessToken, repoId, {
+          commitPolicy: policy,
+        });
+      }
+    },
+    [envMode, session]
+  );
 
   const runRepoScan = useCallback(
-    (repoId?: string) => {
+    async (repoId?: string) => {
       const target = repoId
         ? repos.find((r) => r.id === repoId)?.fullName
         : "all enabled repositories";
+
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await scanGitHubRepos(
+          session.accessToken,
+          repoId,
+          slmPrimaryModel
+        );
+        if (res.ok && res.data?.repos) {
+          setRepos(res.data.repos);
+          appendActivity({
+            module: "github",
+            message: `Scanned ${res.data.scannedCount} repo(s) via github-maintainer:8002`,
+            detail: res.data.usedGitHubApi
+              ? "Fetched live files via GitHub API + SLM analysis"
+              : `Analyzed via ai-slm-router:8005 (${slmPrimaryModel})`,
+            status: "info",
+          });
+          pushToast({
+            title: "SLM Maintenance Scan Complete",
+            detail: `${res.data.scannedCount} repository patch(es) generated`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       setRepos((prev) =>
         prev.map((r) => {
           if (repoId && r.id !== repoId) return r;
@@ -370,13 +508,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "info",
       });
     },
-    [appendActivity, pushToast, repos, slmPrimaryModel]
+    [appendActivity, envMode, pushToast, repos, session, slmPrimaryModel]
   );
 
   const approveRepoPatch = useCallback(
-    (repoId: string) => {
+    async (repoId: string) => {
       const repo = repos.find((r) => r.id === repoId);
       if (!repo) return;
+
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await approveGitHubRepoPatch(session.accessToken, repoId);
+        if (res.ok && res.data?.repo) {
+          const updated = res.data.repo;
+          setRepos((prev) =>
+            prev.map((r) => (r.id === repoId ? updated : r))
+          );
+          appendActivity({
+            module: "github",
+            message: `${updated.latestPatch.status === "pr-opened" ? "Opened PR on" : "Committed patch to"} ${updated.fullName} (${updated.lastCommitSha})`,
+            detail:
+              res.data.mode === "github-live"
+                ? "Pushed directly to GitHub via API"
+                : updated.latestPatch.summary,
+            status: "success",
+          });
+          pushToast({
+            title:
+              res.data.mode === "github-live"
+                ? "Pushed Live to GitHub"
+                : updated.latestPatch.status === "pr-opened"
+                  ? "PR Recorded (:8002)"
+                  : "Commit Recorded (:8002)",
+            detail: `${updated.fullName} · ${updated.lastCommitSha}`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       const nextStatus = repo.commitPolicy === "pr-review" ? "pr-opened" : "pushed";
       const sha = Math.random().toString(16).slice(2, 9);
       setRepos((prev) =>
@@ -405,7 +574,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "success",
       });
     },
-    [appendActivity, pushToast, repos]
+    [appendActivity, envMode, pushToast, repos, session]
   );
 
   const addRoleProfile = useCallback(
@@ -839,6 +1008,8 @@ github.com/om-maurya`,
       commandOpen,
       setCommandOpen,
       repos,
+      addManagedRepo,
+      enableAllRepos,
       toggleRepoEnabled,
       updateRepoPolicy,
       runRepoScan,
@@ -885,6 +1056,8 @@ github.com/om-maurya`,
       signOut,
       commandOpen,
       repos,
+      addManagedRepo,
+      enableAllRepos,
       toggleRepoEnabled,
       updateRepoPolicy,
       runRepoScan,

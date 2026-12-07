@@ -72,9 +72,12 @@ async function proxyRequest(
   serviceLabel: string
 ) {
   const url = `${targetBase}${targetPath}`;
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-  };
+  const hasBody =
+    req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined;
+  const headers: Record<string, string> = {};
+  if (hasBody) {
+    headers["content-type"] = "application/json";
+  }
 
   if (req.headers.authorization) {
     headers.authorization = req.headers.authorization;
@@ -86,8 +89,6 @@ async function proxyRequest(
   }
 
   try {
-    const hasBody =
-      req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined;
     const res = await fetch(url, {
       method: req.method,
       headers,
@@ -187,7 +188,7 @@ export function buildGatewayApp(): FastifyInstance {
         "svc-git",
         "github-maintainer",
         8002,
-        "Python / FastAPI",
+        "Node / GitHub API + Cron",
         `${GATEWAY_CONFIG.services.github}/health`
       ),
       probeService(
@@ -207,9 +208,9 @@ export function buildGatewayApp(): FastifyInstance {
       probeService(
         "svc-slm",
         "ai-slm-router",
-        11434,
-        "Ollama + Cloud Fallback",
-        `${GATEWAY_CONFIG.services.slm}/api/tags`
+        8005,
+        "Ollama + Cloud + AST",
+        `${GATEWAY_CONFIG.services.slm}/health`
       ),
     ]);
 
@@ -289,6 +290,16 @@ export function buildGatewayApp(): FastifyInstance {
       GATEWAY_CONFIG.services.copilot,
       req.url.replace(/^\/api\/v1\/copilot/, ""),
       "apply-copilot-runner"
+    )
+  );
+
+  app.all("/api/v1/slm/*", (req, reply) =>
+    proxyRequest(
+      req,
+      reply,
+      GATEWAY_CONFIG.services.slm,
+      req.url.replace(/^\/api\/v1\/slm/, ""),
+      "ai-slm-router"
     )
   );
 
