@@ -15,6 +15,7 @@ import {
   disconnectVaultCredential,
   discoverOpportunitiesApi,
   enableAllGitHubRepos,
+  fetchCopilotApplicationsApi,
   fetchGatewayHealth,
   fetchGitHubRepos,
   fetchOpportunitiesApi,
@@ -22,11 +23,15 @@ import {
   fetchVaultCredentials,
   loginWithGateway,
   registerWithGateway,
+  resumeCopilotAppApi,
+  runCopilotBatchApi,
   saveVaultCredential,
   scanGitHubRepos,
   sendBatchMailApi,
   sendSingleMailApi,
+  skipCopilotAppApi,
   toggleRoleProfileApi,
+  updateCopilotAppApi,
   updateGitHubRepo,
   updateOpportunityApi,
   uploadRoleResumeApi,
@@ -313,11 +318,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        const [vaultRes, ghRes, rolesRes, oppsRes] = await Promise.all([
+        const [vaultRes, ghRes, rolesRes, oppsRes, copRes] = await Promise.all([
           fetchVaultCredentials(token),
           fetchGitHubRepos(token),
           fetchRoleProfiles(token),
           fetchOpportunitiesApi(token),
+          fetchCopilotApplicationsApi(token),
         ]);
         if (vaultRes.ok && vaultRes.data?.credentials) {
           setCredentials(vaultRes.data.credentials);
@@ -330,6 +336,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
           setInternships(oppsRes.data.opportunities);
+        }
+        if (copRes.ok && Array.isArray(copRes.data?.applications)) {
+          setCopilotQueue(copRes.data.applications);
         }
         appendActivity({
           module: "auth",
@@ -976,7 +985,34 @@ github.com/om-maurya`,
     }
   }, [appendActivity, dailyMailCap, envMode, internships, pushToast, session]);
 
-  const runCopilotBatch = useCallback(() => {
+  const runCopilotBatch = useCallback(async () => {
+    if (envMode === "gateway" && session?.accessToken) {
+      const res = await runCopilotBatchApi(session.accessToken, 2);
+      if (res.ok && Array.isArray(res.data?.applications)) {
+        setCopilotQueue(res.data.applications);
+        if (res.data.submittedCount > 0) {
+          appendActivity({
+            module: "copilot",
+            message: `Apply Copilot (:8004) submitted ${res.data.submittedCount} application(s)`,
+            detail: "Rate-limited browser bridge with screening Q&A pre-fill",
+            status: "success",
+          });
+          pushToast({
+            title: "Copilot Batch Completed (:8004)",
+            detail: `${res.data.submittedCount} application(s) submitted safely`,
+            tone: "success",
+          });
+        } else {
+          pushToast({
+            title: "No Queued Items Ready",
+            detail: "Resolve paused CAPTCHA checkpoint or add new targets",
+            tone: "warning",
+          });
+        }
+        return;
+      }
+    }
+
     let submittedCount = 0;
     setCopilotQueue((prev) =>
       prev.map((item) => {
@@ -1010,12 +1046,34 @@ github.com/om-maurya`,
         tone: "warning",
       });
     }
-  }, [appendActivity, pushToast]);
+  }, [appendActivity, envMode, pushToast, session]);
 
   const resumePausedApplication = useCallback(
-    (appId: string) => {
+    async (appId: string) => {
       const target = copilotQueue.find((a) => a.id === appId);
       if (!target) return;
+
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await resumeCopilotAppApi(session.accessToken, appId);
+        if (res.ok && res.data?.application) {
+          setCopilotQueue((prev) =>
+            prev.map((a) => (a.id === appId ? res.data!.application : a))
+          );
+          appendActivity({
+            module: "copilot",
+            message: `Resumed & submitted ${target.company} via :8004`,
+            detail: "User completed human verification checkpoint",
+            status: "success",
+          });
+          pushToast({
+            title: "Resumed & Submitted (:8004)",
+            detail: `${target.company} — ${target.role}`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
       setCopilotQueue((prev) =>
         prev.map((a) =>
           a.id === appId
@@ -1040,30 +1098,40 @@ github.com/om-maurya`,
         tone: "success",
       });
     },
-    [appendActivity, copilotQueue, pushToast]
+    [appendActivity, copilotQueue, envMode, pushToast, session]
   );
 
-  const skipApplication = useCallback((appId: string) => {
-    setCopilotQueue((prev) =>
-      prev.map((a) =>
-        a.id === appId ? { ...a, status: "skipped", updatedAt: "Skipped" } : a
-      )
-    );
-  }, []);
+  const skipApplication = useCallback(
+    async (appId: string) => {
+      setCopilotQueue((prev) =>
+        prev.map((a) =>
+          a.id === appId ? { ...a, status: "skipped", updatedAt: "Skipped" } : a
+        )
+      );
+      if (envMode === "gateway" && session?.accessToken) {
+        await skipCopilotAppApi(session.accessToken, appId);
+      }
+    },
+    [envMode, session]
+  );
 
   const updateScreeningAnswer = useCallback(
     (appId: string, qIndex: number, answer: string) => {
+      let updatedQs: { question: string; generatedAnswer: string }[] = [];
       setCopilotQueue((prev) =>
         prev.map((a) => {
           if (a.id !== appId) return a;
-          const nextQs = a.screeningQuestions.map((q, idx) =>
+          updatedQs = a.screeningQuestions.map((q, idx) =>
             idx === qIndex ? { ...q, generatedAnswer: answer } : q
           );
-          return { ...a, screeningQuestions: nextQs };
+          return { ...a, screeningQuestions: updatedQs };
         })
       );
+      if (envMode === "gateway" && session?.accessToken && updatedQs.length > 0) {
+        void updateCopilotAppApi(session.accessToken, appId, updatedQs);
+      }
     },
-    []
+    [envMode, session]
   );
 
   const pingServices = useCallback(async () => {

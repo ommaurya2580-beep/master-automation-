@@ -66,6 +66,20 @@ services:
     volumes:
       - jobs_data:/app/data
 
+  apply-copilot-runner:
+    build: ./services/apply-copilot-runner
+    depends_on:
+      - auth-vault
+      - ai-slm-router
+    environment:
+      COPILOT_PORT: 8004
+      AUTH_VAULT_URL: http://auth-vault:8001
+      SLM_ROUTER_URL: http://ai-slm-router:8005
+    ports:
+      - "8004:8004"
+    volumes:
+      - copilot_data:/app/data
+
   api-gateway:
     build: ./gateway
     depends_on:
@@ -73,6 +87,7 @@ services:
       - ai-slm-router
       - github-maintainer
       - jobs-resume-mailer
+      - apply-copilot-runner
     environment:
       GATEWAY_PORT: 8000
       CORS_ORIGIN: http://localhost:3000
@@ -80,7 +95,7 @@ services:
       AUTH_VAULT_URL: http://auth-vault:8001
       GITHUB_SERVICE_URL: http://github-maintainer:8002
       JOBS_MAIL_URL: http://jobs-resume-mailer:8003
-      COPILOT_URL: http://host.docker.internal:8004
+      COPILOT_URL: http://apply-copilot-runner:8004
       SLM_URL: http://ai-slm-router:8005
     ports:
       - "8000:8000"
@@ -90,3 +105,4 @@ volumes:
   vault_data:
   github_data:
   jobs_data:
+  copilot_data:

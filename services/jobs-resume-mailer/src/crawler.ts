@@ -86,7 +86,14 @@ export async function crawlPublicStartupFeeds(): Promise<RawDiscoveredRole[]> {
           tags?: string[];
         }[];
       };
-      for (const job of (data.jobs || []).slice(0, 3)) {
+      const techRegex =
+        /(software|developer|engineer|react|next|node|typescript|javascript|python|fastapi|frontend|backend|full[- ]?stack|devops|intern|web|mobile|data|ai|ml)/i;
+      const techJobs = (data.jobs || []).filter((job) => {
+        const hay = `${job.title || ""} ${(job.tags || []).join(" ")}`;
+        return techRegex.test(hay);
+      });
+
+      for (const job of techJobs.slice(0, 3)) {
         if (!job.title || !job.company_name) continue;
         const domainGuess =
           job.company_name.toLowerCase().replace(/[^a-z0-9]/g, "") + ".com";

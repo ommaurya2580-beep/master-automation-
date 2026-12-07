@@ -202,7 +202,7 @@ export function buildGatewayApp(): FastifyInstance {
         "svc-cop",
         "apply-copilot-runner",
         8004,
-        "Playwright Bridge",
+        "Node / Assisted Bridge",
         `${GATEWAY_CONFIG.services.copilot}/health`
       ),
       probeService(

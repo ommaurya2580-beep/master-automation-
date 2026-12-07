@@ -1,4 +1,5 @@
 import {
+  CopilotApplication,
   InternshipOpportunity,
   ManagedRepo,
   RoleResumeProfile,
@@ -318,4 +319,57 @@ export function sendBatchMailApi(token: string, dailyCap: number) {
     token,
     body: JSON.stringify({ dailyCap }),
   });
+}
+
+export function fetchCopilotApplicationsApi(token: string) {
+  return gatewayRequest<{ applications: CopilotApplication[] }>(
+    "/api/v1/copilot/applications",
+    { token }
+  );
+}
+
+export function runCopilotBatchApi(token: string, limit = 2) {
+  return gatewayRequest<{
+    submittedCount: number;
+    applications: CopilotApplication[];
+  }>("/api/v1/copilot/run-batch", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ limit }),
+  });
+}
+
+export function resumeCopilotAppApi(token: string, appId: string) {
+  return gatewayRequest<{ application: CopilotApplication }>(
+    `/api/v1/copilot/applications/${encodeURIComponent(appId)}/resume`,
+    {
+      method: "POST",
+      token,
+    }
+  );
+}
+
+export function skipCopilotAppApi(token: string, appId: string) {
+  return gatewayRequest<{ application: CopilotApplication }>(
+    `/api/v1/copilot/applications/${encodeURIComponent(appId)}/skip`,
+    {
+      method: "POST",
+      token,
+    }
+  );
+}
+
+export function updateCopilotAppApi(
+  token: string,
+  appId: string,
+  screeningQuestions: { question: string; generatedAnswer: string }[]
+) {
+  return gatewayRequest<{ application: CopilotApplication }>(
+    `/api/v1/copilot/applications/${encodeURIComponent(appId)}`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify({ screeningQuestions }),
+    }
+  );
 }
