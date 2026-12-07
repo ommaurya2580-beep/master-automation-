@@ -4,20 +4,26 @@ import path from "node:path";
 
 const mode = process.argv[2] || "dev";
 const cwd = process.cwd();
+const isWindows = process.platform === "win32";
 const wasmDir = path.join(cwd, "node_modules", "@next", "swc-wasm-nodejs");
 
 const env = { ...process.env };
-if (fs.existsSync(wasmDir) && !env.NEXT_TEST_WASM_DIR) {
+if (isWindows && fs.existsSync(wasmDir) && !env.NEXT_TEST_WASM_DIR) {
   env.NEXT_TEST_WASM_DIR = wasmDir;
 }
 
 const nextBin = path.join(cwd, "node_modules", "next", "dist", "bin", "next");
+const useWebpack = isWindows;
 const args =
   mode === "build"
-    ? [nextBin, "build", "--webpack"]
+    ? useWebpack
+      ? [nextBin, "build", "--webpack"]
+      : [nextBin, "build"]
     : mode === "start"
       ? [nextBin, "start"]
-      : [nextBin, "dev", "--webpack"];
+      : useWebpack
+        ? [nextBin, "dev", "--webpack"]
+        : [nextBin, "dev"];
 
 const child = spawn(process.execPath, args, {
   cwd,

@@ -1,10 +1,21 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { GATEWAY_CONFIG } from "./config.ts";
 import { buildGatewayApp } from "./app.ts";
 
 const app = buildGatewayApp();
 
-app.listen({ port: GATEWAY_CONFIG.port, host: GATEWAY_CONFIG.host }).then(() => {
-  console.log(
-    `[api-gateway] listening on http://${GATEWAY_CONFIG.host}:${GATEWAY_CONFIG.port}`
-  );
-});
+if (!process.env.VERCEL) {
+  app.listen({ port: GATEWAY_CONFIG.port, host: GATEWAY_CONFIG.host }).then(() => {
+    console.log(
+      `[api-gateway] listening on http://${GATEWAY_CONFIG.host}:${GATEWAY_CONFIG.port}`
+    );
+  });
+}
+
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+) {
+  await app.ready();
+  app.server.emit("request", req, res);
+}

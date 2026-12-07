@@ -8,5 +8,8 @@ export const JOBS_CONFIG = {
   internalSecret:
     process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
   dataDir:
-    process.env.JOBS_DATA_DIR || path.join(process.cwd(), "data"),
+    process.env.JOBS_DATA_DIR ||
+    (process.env.VERCEL
+      ? "/tmp/cadence-jobs"
+      : path.join(process.cwd(), "data")),
 };

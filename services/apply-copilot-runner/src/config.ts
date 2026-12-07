@@ -8,5 +8,8 @@ export const COPILOT_CONFIG = {
   dailyCap: Number(process.env.COPILOT_DAILY_CAP || 15),
   dataFile:
     process.env.COPILOT_DATA_FILE ||
-    path.join(process.cwd(), "data", "copilot.json"),
+    path.join(
+      process.env.VERCEL ? "/tmp/cadence-copilot" : path.join(process.cwd(), "data"),
+      "copilot.json"
+    ),
 };

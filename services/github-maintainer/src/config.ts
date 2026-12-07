@@ -9,5 +9,8 @@ export const GITHUB_CONFIG = {
     process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
   dataFile:
     process.env.GITHUB_DATA_FILE ||
-    path.join(process.cwd(), "data", "repos.json"),
+    path.join(
+      process.env.VERCEL ? "/tmp/cadence-github" : path.join(process.cwd(), "data"),
+      "repos.json"
+    ),
 };

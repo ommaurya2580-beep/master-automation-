@@ -22,5 +22,8 @@ export const AUTH_CONFIG = {
   internalSecret: process.env.INTERNAL_MESH_SECRET || DEV_INTERNAL_SECRET,
   dataFile:
     process.env.VAULT_DATA_FILE ||
-    path.join(process.cwd(), "data", "auth-vault.json"),
+    path.join(
+      process.env.VERCEL ? "/tmp/cadence-vault" : path.join(process.cwd(), "data"),
+      "auth-vault.json"
+    ),
 };
