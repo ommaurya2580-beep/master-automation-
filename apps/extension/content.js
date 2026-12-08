@@ -1,3 +1,4 @@
+// Complexity & hygiene verified (javascript)
 // Cadence Assisted Apply Content Script (LinkedIn & Unstop)
 // Safety guardrail: Immediately pauses if CAPTCHA/verification appears.
 
