@@ -290,11 +290,18 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
       if (!record || !record.connected) {
         return reply.code(404).send({ error: "Connected credential not found" });
       }
-      return {
-        id: record.id,
-        provider: record.provider,
-        plaintext: decryptSecret(record.encryptedSecret),
-      };
+      try {
+        return {
+          id: record.id,
+          provider: record.provider,
+          plaintext: decryptSecret(record.encryptedSecret),
+        };
+      } catch {
+        return reply.code(409).send({
+          error:
+            "Credential could not be decrypted with current VAULT_MASTER_KEY; reconnect provider.",
+        });
+      }
     }
   );
 

@@ -38,11 +38,31 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
     };
   }
 
+  let safeConn = databaseUrl;
+  try {
+    const parsedUrl = new URL(databaseUrl);
+    if (parsedUrl.searchParams.get("sslmode") === "require") {
+      parsedUrl.searchParams.delete("sslmode");
+      safeConn = parsedUrl.toString();
+    }
+  } catch {
+    // Keep original connection string
+  }
+  const caCert = process.env.DATABASE_CA_CERT?.replace(/\\n/g, "\n");
+  const isLocal = databaseUrl.includes("localhost") || databaseUrl.includes("127.0.0.1");
+
   const pool = new Pool({
-    connectionString: databaseUrl,
-    ssl: databaseUrl.includes("localhost") ? false : { rejectUnauthorized: false },
-    max: 3,
+    connectionString: safeConn,
+    ssl: isLocal
+      ? false
+      : caCert
+        ? { rejectUnauthorized: true, ca: caCert }
+        : { rejectUnauthorized: false },
+    max: process.env.VERCEL ? 1 : 3,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 8_000,
   });
+  pool.on("error", () => {});
 
   async function ensureUserRow(userId: string) {
     await pool.query(
@@ -51,10 +71,11 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
     ).catch(() => undefined);
   }
 
-  let initialized = false;
+  let initPromise: Promise<void> | null = null;
   async function ensureSchema() {
-    if (initialized) return;
-    await pool.query(`
+    if (!initPromise) {
+      initPromise = pool
+        .query(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         email TEXT UNIQUE NOT NULL,
@@ -82,8 +103,14 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, id)
       );
-    `);
-    initialized = true;
+    `)
+        .then(() => undefined)
+        .catch((err) => {
+          initPromise = null;
+          throw err;
+        });
+    }
+    return initPromise;
   }
 
   function mapRow(row: Record<string, unknown>): ManagedRepoRecord {
