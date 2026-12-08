@@ -1,20 +1,30 @@
+import crypto from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { GITHUB_CONFIG } from "./config.js";
 import {
   commitOrOpenPrOnGitHub,
   fetchRepoCandidateFile,
   fetchUserGitHubPat,
+  listUserGitHubRepos,
 } from "./github-client.js";
-import { type ManagedRepoRecord, RepoStore } from "./store.js";
+import { createGitHubRepository } from "./pg-store.js";
+import { type ManagedRepoRecord } from "./store.js";
 
 function stripInternal(repo: ManagedRepoRecord) {
   const { sampleSource: _s, userId: _u, ...publicFields } = repo;
   return publicFields;
 }
 
+function buildVaultUrl(subPath: string): string {
+  const base = GITHUB_CONFIG.authVaultUrl.endsWith("/")
+    ? GITHUB_CONFIG.authVaultUrl
+    : `${GITHUB_CONFIG.authVaultUrl}/`;
+  return new URL(subPath.replace(/^\/+/, ""), base).toString();
+}
+
 export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   const app = Fastify({ logger: false });
-  const store = new RepoStore(dataFile || GITHUB_CONFIG.dataFile);
+  const repoStore = createGitHubRepository(dataFile || GITHUB_CONFIG.dataFile);
 
   const schedulerState = {
     active: true,
@@ -31,20 +41,136 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   app.get("/", async () => ({
     service: "github-maintainer",
     status: "healthy",
-    endpoints: ["/health", "/repos", "/repos/scan", "/repos/enable-all"],
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+    endpoints: ["/health", "/repos", "/remote-repos", "/repos/scan", "/oauth/url"],
   }));
 
   app.get("/health", async () => ({
     service: "github-maintainer",
     status: "healthy",
     port: GITHUB_CONFIG.port,
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
     scheduler: schedulerState,
   }));
 
+  // GitHub OAuth Connect URL for Multi-User SaaS
+  app.get<{ Querystring: { redirectUri?: string } }>(
+    "/oauth/url",
+    async (req, reply) => {
+      const clientId = process.env.GITHUB_CLIENT_ID || "";
+      if (!clientId) {
+        return reply.code(400).send({
+          error: "GITHUB_CLIENT_ID not configured on server. You can still paste a GitHub PAT in Vault.",
+        });
+      }
+      const userId = getUserId(req.headers);
+      const state = Buffer.from(
+        JSON.stringify({
+          userId,
+          nonce: crypto.randomBytes(8).toString("hex"),
+          redirectUri: req.query.redirectUri || "",
+        })
+      ).toString("base64url");
+
+      const callbackUrl = req.query.redirectUri || "";
+      const url = new URL("https://github.com/login/oauth/authorize");
+      url.searchParams.set("client_id", clientId);
+      url.searchParams.set("scope", "repo read:user");
+      url.searchParams.set("state", state);
+      if (callbackUrl) url.searchParams.set("redirect_uri", callbackUrl);
+
+      return { url: url.toString(), state };
+    }
+  );
+
+  // GitHub OAuth Callback
+  app.get<{ Querystring: { code?: string; state?: string } }>(
+    "/oauth/callback",
+    async (req, reply) => {
+      const { code, state } = req.query;
+      const clientId = process.env.GITHUB_CLIENT_ID || "";
+      const clientSecret = process.env.GITHUB_CLIENT_SECRET || "";
+      if (!code || !state || !clientId || !clientSecret) {
+        return reply.code(400).send({ error: "Missing OAuth code/state/client" });
+      }
+
+      let userId = "usr_01_om_maurya";
+      try {
+        const parsed = JSON.parse(
+          Buffer.from(state, "base64url").toString("utf8")
+        ) as { userId?: string };
+        if (parsed.userId) userId = parsed.userId;
+      } catch {
+        return reply.code(400).send({ error: "Invalid OAuth state" });
+      }
+
+      const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code,
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenData.access_token) {
+        return reply.code(400).send({ error: "Failed to exchange GitHub OAuth code" });
+      }
+
+      const userRes = await fetch("https://api.github.com/user", {
+        headers: {
+          authorization: `Bearer ${tokenData.access_token}`,
+          "user-agent": "cadence-github-maintainer",
+        },
+      });
+      const ghUser = (await userRes.json()) as { login?: string };
+
+      await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": GITHUB_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          userId,
+          id: "cred-gh",
+          provider: "GitHub OAuth / PAT",
+          label: ghUser.login ? `github.com/${ghUser.login}` : "GitHub Connected",
+          secret: tokenData.access_token,
+          scopes: ["repo", "read:user"],
+        }),
+      });
+
+      return reply
+        .type("text/html")
+        .send(
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>GitHub Connected (${ghUser.login || "OK"})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'github'},'*');window.close();}</script></body></html>`
+        );
+    }
+  );
+
+  // List authenticated user's actual GitHub repositories
+  app.get("/remote-repos", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const pat = await fetchUserGitHubPat(userId);
+    if (!pat) {
+      return reply.code(400).send({
+        error: "Connect GitHub in Gateway & Vault before importing repositories.",
+      });
+    }
+    const remoteRepos = await listUserGitHubRepos(pat);
+    return { remoteRepos };
+  });
+
   app.get("/repos", async (req) => {
     const userId = getUserId(req.headers);
+    const list = await repoStore.listForUser(userId);
     return {
-      repos: store.listForUser(userId).map(stripInternal),
+      repos: list.map(stripInternal),
       scheduler: schedulerState,
     };
   });
@@ -67,7 +193,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     }
     const category = req.body?.category || "fullstack";
     const repo: ManagedRepoRecord = {
-      id: `repo-${Date.now()}`,
+      id: `repo-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       userId,
       fullName,
       category,
@@ -95,7 +221,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         ],
       },
     };
-    store.addRepo(repo);
+    await repoStore.addRepo(repo);
     return reply.code(201).send({ repo: stripInternal(repo) });
   });
 
@@ -108,7 +234,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     };
   }>("/repos/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const updated = store.updateRepo(userId, req.params.id, {
+    const updated = await repoStore.updateRepo(userId, req.params.id, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
         : {}),
@@ -121,17 +247,17 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
 
   app.post("/repos/enable-all", async (req) => {
     const userId = getUserId(req.headers);
-    const repos = store.enableAllForUser(userId);
+    const repos = await repoStore.enableAllForUser(userId);
     return { repos: repos.map(stripInternal) };
   });
 
-  app.post<{ Body: { repoId?: string; model?: string } }>(
+  app.post<{ Body: { repoId?: string; model?: string; autoCommit?: boolean } }>(
     "/repos/scan",
     async (req) => {
       const userId = getUserId(req.headers);
-      const { repoId, model } = req.body || {};
+      const { repoId, model, autoCommit } = req.body || {};
       const pat = await fetchUserGitHubPat(userId);
-      const repos = store.listForUser(userId);
+      const repos = await repoStore.listForUser(userId);
       const targets = repoId
         ? repos.filter((r) => r.id === repoId)
         : repos.filter((r) => r.enabled);
@@ -169,9 +295,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
             ? GITHUB_CONFIG.slmRouterUrl
             : `${GITHUB_CONFIG.slmRouterUrl}/`;
-          const slmRes = await fetch(
-            new URL("analyze-code", slmBase).toString(),
-            {
+          const slmRes = await fetch(new URL("analyze-code", slmBase).toString(), {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -196,7 +320,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           };
         }
 
-        const updated = store.updateRepo(userId, repo.id, {
+        const updated = await repoStore.updateRepo(userId, repo.id, {
           lastCommitAt: "Scanned just now",
           latestPatch: {
             filePath,
@@ -209,16 +333,45 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             lines: analysis.lines,
           },
         });
+
+        if (autoCommit && pat && updated && updated.latestPatch.patchedContent) {
+          const ghRes = await commitOrOpenPrOnGitHub({
+            pat,
+            fullName: updated.fullName,
+            branch: updated.branch,
+            filePath: updated.latestPatch.filePath,
+            fileSha: updated.latestPatch.remoteSha,
+            updatedContent: updated.latestPatch.patchedContent,
+            commitMessage: `chore(${updated.category}): ${updated.latestPatch.summary}`,
+            prTitle: `[Cadence] ${updated.latestPatch.summary}`,
+            prBody: `Daily automated maintenance via Cadence.\n\n${updated.latestPatch.reason}`,
+            policy: updated.commitPolicy,
+          });
+          if (ghRes.ok) {
+            await repoStore.updateRepo(userId, updated.id, {
+              lastCommitAt: "Just now",
+              lastCommitSha: ghRes.sha,
+              commitsThisWeek: updated.commitsThisWeek + 1,
+              latestPatch: {
+                ...updated.latestPatch,
+                status: updated.commitPolicy === "pr-review" ? "pr-opened" : "pushed",
+                prUrl: ghRes.prUrl,
+              },
+            });
+          }
+        }
+
         if (updated) results.push(stripInternal(updated));
       }
 
       schedulerState.lastTickAt = new Date().toISOString();
       schedulerState.totalScheduledRuns += 1;
 
+      const allRepos = await repoStore.listForUser(userId);
       return {
         scannedCount: results.length,
         usedGitHubApi: Boolean(pat),
-        repos: store.listForUser(userId).map(stripInternal),
+        repos: allRepos.map(stripInternal),
       };
     }
   );
@@ -227,7 +380,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     "/repos/:id/approve",
     async (req, reply) => {
       const userId = getUserId(req.headers);
-      const repo = store.findById(userId, req.params.id);
+      const repo = await repoStore.findById(userId, req.params.id);
       if (!repo) return reply.code(404).send({ error: "Repo not found" });
 
       const pat = await fetchUserGitHubPat(userId);
@@ -261,7 +414,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       const nextStatus =
         repo.commitPolicy === "pr-review" ? "pr-opened" : "pushed";
 
-      const updated = store.updateRepo(userId, repo.id, {
+      const updated = await repoStore.updateRepo(userId, repo.id, {
         lastCommitAt: "Just now",
         lastCommitSha: sha,
         commitsThisWeek: repo.commitsThisWeek + 1,

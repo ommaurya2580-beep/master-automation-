@@ -4,14 +4,21 @@ import Fastify, {
   type FastifyRequest,
 } from "fastify";
 import cors from "@fastify/cors";
-import { jwtVerify } from "jose";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { GATEWAY_CONFIG } from "./config.js";
 
 interface VerifiedUser {
   sub: string;
   email: string;
+  name: string;
   role: string;
 }
+
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL(
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+  )
+);
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -24,6 +31,10 @@ const PUBLIC_PREFIXES = [
   "/api/v1/auth/register",
   "/api/v1/auth/refresh",
   "/api/v1/gateway/health",
+  "/api/v1/github/oauth/callback",
+  "/api/v1/mail/oauth/callback",
+  "/api/v1/copilot/extension/",
+  "/api/v1/cron/",
   "/health",
 ];
 
@@ -91,7 +102,12 @@ async function proxyRequest(
   if (req.authUser) {
     headers["x-user-id"] = req.authUser.sub;
     headers["x-user-email"] = req.authUser.email;
+    headers["x-user-name"] = req.authUser.name;
     headers["x-user-role"] = req.authUser.role;
+  }
+  const pairingHeader = req.headers["x-pairing-token"];
+  if (typeof pairingHeader === "string") {
+    headers["x-pairing-token"] = pairingHeader;
   }
 
   try {
@@ -163,19 +179,39 @@ export function buildGatewayApp(): FastifyInstance {
       return reply.code(401).send({ error: "Missing Bearer JWT token" });
     }
 
+    const token = authHeader.slice(7);
     try {
-      const { payload } = await jwtVerify(
-        authHeader.slice(7),
-        GATEWAY_CONFIG.jwtSecret
-      );
+      const { payload } = await jwtVerify(token, GATEWAY_CONFIG.jwtSecret);
       req.authUser = {
         sub: String(payload.sub || ""),
         email: String(payload.email || ""),
+        name: String(payload.name || payload.email || "Developer"),
         role: String(payload.role || "user"),
       };
+      return;
     } catch {
-      return reply.code(401).send({ error: "Invalid or expired JWT token" });
+      // Fall through to Firebase ID Token JWKS verification if configured
     }
+
+    if (GATEWAY_CONFIG.firebaseProjectId) {
+      try {
+        const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+          issuer: `https://securetoken.google.com/${GATEWAY_CONFIG.firebaseProjectId}`,
+          audience: GATEWAY_CONFIG.firebaseProjectId,
+        });
+        req.authUser = {
+          sub: String(payload.sub || payload.user_id || ""),
+          email: String(payload.email || ""),
+          name: String(payload.name || payload.email || "Developer"),
+          role: "user",
+        };
+        return;
+      } catch {
+        // Invalid Firebase ID token
+      }
+    }
+
+    return reply.code(401).send({ error: "Invalid or expired JWT token" });
   });
 
   app.get("/", async () => ({
@@ -317,6 +353,82 @@ export function buildGatewayApp(): FastifyInstance {
       "ai-slm-router"
     )
   );
+
+  // Daily Cloud Cron Orchestrator (secured by CRON_SECRET)
+  app.post("/api/v1/cron/daily", async (req, reply) => {
+    const auth = req.headers.authorization;
+    if (auth !== `Bearer ${GATEWAY_CONFIG.cronSecret}`) {
+      return reply.code(401).send({ error: "Invalid CRON_SECRET" });
+    }
+
+    const internalSecret =
+      process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1";
+    let userIds: string[] = ["usr_01_om_maurya"];
+
+    try {
+      const usersRes = await fetch(
+        joinServiceUrl(GATEWAY_CONFIG.services.authVault, "/vault/internal/users"),
+        { headers: { "x-internal-secret": internalSecret } }
+      );
+      if (usersRes.ok) {
+        const data = (await usersRes.json()) as { userIds?: string[] };
+        if (Array.isArray(data.userIds) && data.userIds.length > 0) {
+          userIds = data.userIds;
+        }
+      }
+    } catch {
+      // Fallback to default user list if vault unreachable
+    }
+
+    const summary: { userId: string; githubScanned: boolean; mailBatchSent: boolean }[] = [];
+    for (const uid of userIds) {
+      let githubScanned = false;
+      let mailBatchSent = false;
+
+      try {
+        const scanRes = await fetch(
+          joinServiceUrl(GATEWAY_CONFIG.services.github, "/repos/scan"),
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-user-id": uid,
+            },
+            body: JSON.stringify({ autoCommit: true }),
+          }
+        );
+        githubScanned = scanRes.ok;
+      } catch {
+        githubScanned = false;
+      }
+
+      try {
+        await fetch(
+          joinServiceUrl(GATEWAY_CONFIG.services.jobsMail, "/discover"),
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-user-id": uid },
+            body: JSON.stringify({}),
+          }
+        );
+        const batchRes = await fetch(
+          joinServiceUrl(GATEWAY_CONFIG.services.jobsMail, "/send-batch"),
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-user-id": uid },
+            body: JSON.stringify({ dailyCap: 15 }),
+          }
+        );
+        mailBatchSent = batchRes.ok;
+      } catch {
+        mailBatchSent = false;
+      }
+
+      summary.push({ userId: uid, githubScanned, mailBatchSent });
+    }
+
+    return { ok: true, processedUsers: summary.length, summary };
+  });
 
   return app;
 }

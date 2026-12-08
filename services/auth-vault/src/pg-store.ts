@@ -1,0 +1,277 @@
+import pg from "pg";
+import {
+  type EncryptedBlob,
+  encryptSecret,
+  hashPassword,
+  maskSecret,
+} from "./crypto.js";
+import { type StoredCredential, type StoredUser, VaultStore } from "./store.js";
+
+const { Pool } = pg;
+
+export interface IVaultRepo {
+  findUserByEmail(email: string): Promise<StoredUser | undefined>;
+  findUserById(id: string): Promise<StoredUser | undefined>;
+  ensureExternalUser(id: string, email: string, name: string): Promise<void>;
+  listAllUserIds(): Promise<string[]>;
+  createUser(user: StoredUser): Promise<StoredUser>;
+  listCredentials(
+    userId: string
+  ): Promise<Omit<StoredCredential, "encryptedSecret">[]>;
+  upsertCredential(
+    cred: StoredCredential
+  ): Promise<Omit<StoredCredential, "encryptedSecret">>;
+  disconnectCredential(userId: string, credId: string): Promise<boolean>;
+  findRawCredential(
+    userId: string,
+    credId: string
+  ): Promise<StoredCredential | undefined>;
+}
+
+const DEFAULT_PROVIDERS = [
+  {
+    id: "cred-gh",
+    provider: "GitHub OAuth / PAT",
+    label: "Not connected",
+    scopes: ["repo", "workflow", "read:user"],
+  },
+  {
+    id: "cred-gmail",
+    provider: "Gmail API (OAuth2 / SMTP)",
+    label: "Not connected",
+    scopes: ["gmail.send", "gmail.readonly"],
+  },
+  {
+    id: "cred-li",
+    provider: "LinkedIn Chrome Extension",
+    label: "Pair browser session",
+    scopes: ["easy-apply-copilot", "captcha-pause-guard"],
+  },
+  {
+    id: "cred-unstop",
+    provider: "Unstop Chrome Extension",
+    label: "Pair browser session",
+    scopes: ["internships.read", "assisted-apply"],
+  },
+];
+
+export function createVaultRepository(dataFile: string): IVaultRepo {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    const jsonStore = new VaultStore(dataFile);
+    return {
+      async findUserByEmail(email) {
+        return jsonStore.findUserByEmail(email);
+      },
+      async findUserById(id) {
+        return jsonStore.findUserById(id);
+      },
+      async ensureExternalUser(id, email, name) {
+        if (!jsonStore.findUserById(id)) {
+          jsonStore.createUser({
+            id,
+            email,
+            name,
+            role: "user",
+            passwordHash: hashPassword(id + "_firebase_external"),
+            createdAt: new Date().toISOString(),
+          });
+        }
+      },
+      async listAllUserIds() {
+        return ["usr_01_om_maurya"];
+      },
+      async createUser(user) {
+        return jsonStore.createUser(user);
+      },
+      async listCredentials(userId) {
+        const list = jsonStore.listCredentials(userId);
+        if (list.length === 0) {
+          for (const def of DEFAULT_PROVIDERS) {
+            jsonStore.upsertCredential({
+              id: def.id,
+              userId,
+              provider: def.provider,
+              label: def.label,
+              connected: false,
+              maskedValue: maskSecret("not_configured"),
+              lastVerified: "Not configured yet",
+              scopes: def.scopes,
+              encryptedSecret: encryptSecret("not_configured"),
+            });
+          }
+          return jsonStore.listCredentials(userId);
+        }
+        return list;
+      },
+      async upsertCredential(cred) {
+        return jsonStore.upsertCredential(cred);
+      },
+      async disconnectCredential(userId, credId) {
+        return jsonStore.disconnectCredential(userId, credId);
+      },
+      async findRawCredential(userId, credId) {
+        return jsonStore.findRawCredential(userId, credId);
+      },
+    };
+  }
+
+  const pool = new Pool({
+    connectionString: databaseUrl,
+    ssl: databaseUrl.includes("localhost") ? false : { rejectUnauthorized: false },
+    max: 3,
+  });
+
+  let initialized = false;
+  async function ensureSchema() {
+    if (initialized) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        password_hash TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS vault_credentials (
+        id TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        label TEXT NOT NULL,
+        connected BOOLEAN NOT NULL DEFAULT FALSE,
+        masked_value TEXT NOT NULL,
+        last_verified TEXT NOT NULL,
+        scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        encrypted_secret JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, id)
+      );
+    `);
+    initialized = true;
+  }
+
+  async function seedUserDefaults(userId: string) {
+    for (const def of DEFAULT_PROVIDERS) {
+      await pool.query(
+        `INSERT INTO vault_credentials (id, user_id, provider, label, connected, masked_value, last_verified, scopes, encrypted_secret)
+         VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7::jsonb, $8::jsonb)
+         ON CONFLICT (user_id, id) DO NOTHING`,
+        [
+          def.id,
+          userId,
+          def.provider,
+          def.label,
+          maskSecret("not_configured"),
+          "Not configured yet",
+          JSON.stringify(def.scopes),
+          JSON.stringify(encryptSecret("not_configured")),
+        ]
+      );
+    }
+  }
+
+  return {
+    async findUserByEmail(email) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT id, email, name, role, password_hash AS "passwordHash", created_at AS "createdAt" FROM users WHERE LOWER(email) = LOWER($1)`,
+        [email]
+      );
+      return res.rows[0] as StoredUser | undefined;
+    },
+    async findUserById(id) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT id, email, name, role, password_hash AS "passwordHash", created_at AS "createdAt" FROM users WHERE id = $1`,
+        [id]
+      );
+      return res.rows[0] as StoredUser | undefined;
+    },
+    async ensureExternalUser(id, email, name) {
+      await ensureSchema();
+      await pool.query(
+        `INSERT INTO users (id, email, name, role) VALUES ($1, $2, $3, 'user')
+         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name`,
+        [id, email || `${id}@firebase.user`, name || "Developer"]
+      );
+      await seedUserDefaults(id);
+    },
+    async listAllUserIds() {
+      await ensureSchema();
+      const res = await pool.query(`SELECT id FROM users`);
+      return res.rows.map((r) => String(r.id));
+    },
+    async createUser(user) {
+      await ensureSchema();
+      await pool.query(
+        `INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [user.id, user.email, user.name, user.role, user.passwordHash, user.createdAt]
+      );
+      await seedUserDefaults(user.id);
+      return user;
+    },
+    async listCredentials(userId) {
+      await ensureSchema();
+      await seedUserDefaults(userId);
+      const res = await pool.query(
+        `SELECT id, user_id AS "userId", provider, label, connected, masked_value AS "maskedValue", last_verified AS "lastVerified", scopes
+         FROM vault_credentials WHERE user_id = $1 ORDER BY id`,
+        [userId]
+      );
+      return res.rows as Omit<StoredCredential, "encryptedSecret">[];
+    },
+    async upsertCredential(cred) {
+      await ensureSchema();
+      await pool.query(
+        `INSERT INTO vault_credentials (id, user_id, provider, label, connected, masked_value, last_verified, scopes, encrypted_secret, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, NOW())
+         ON CONFLICT (user_id, id) DO UPDATE SET
+           provider = EXCLUDED.provider,
+           label = EXCLUDED.label,
+           connected = EXCLUDED.connected,
+           masked_value = EXCLUDED.masked_value,
+           last_verified = EXCLUDED.last_verified,
+           scopes = EXCLUDED.scopes,
+           encrypted_secret = EXCLUDED.encrypted_secret,
+           updated_at = NOW()`,
+        [
+          cred.id,
+          cred.userId,
+          cred.provider,
+          cred.label,
+          cred.connected,
+          cred.maskedValue,
+          cred.lastVerified,
+          JSON.stringify(cred.scopes),
+          JSON.stringify(cred.encryptedSecret),
+        ]
+      );
+      const { encryptedSecret: _omit, ...publicFields } = cred;
+      return publicFields;
+    },
+    async disconnectCredential(userId, credId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `UPDATE vault_credentials SET connected = FALSE, last_verified = 'Disconnected', updated_at = NOW()
+         WHERE user_id = $1 AND id = $2`,
+        [userId, credId]
+      );
+      return (res.rowCount || 0) > 0;
+    },
+    async findRawCredential(userId, credId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT id, user_id AS "userId", provider, label, connected, masked_value AS "maskedValue", last_verified AS "lastVerified", scopes, encrypted_secret AS "encryptedSecret"
+         FROM vault_credentials WHERE user_id = $1 AND id = $2`,
+        [userId, credId]
+      );
+      const row = res.rows[0];
+      if (!row) return undefined;
+      return {
+        ...row,
+        encryptedSecret: row.encryptedSecret as EncryptedBlob,
+      } as StoredCredential;
+    },
+  };
+}

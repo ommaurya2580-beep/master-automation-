@@ -42,6 +42,8 @@ export default function ArchitectureVaultPage() {
     pingServices,
     credentials,
     toggleCredential,
+    connectGitHubOAuth,
+    connectGmailOAuth,
     slmPrimaryModel,
     setSlmPrimaryModel,
     slmFallbackEnabled,
@@ -276,7 +278,23 @@ export default function ArchitectureVaultPage() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {cred.id === "cred-gh" && (
+                  <button
+                    onClick={connectGitHubOAuth}
+                    className="rounded-md bg-ink px-2.5 py-1 text-[12px] font-medium text-canvas hover:opacity-90"
+                  >
+                    Connect GitHub OAuth
+                  </button>
+                )}
+                {cred.id === "cred-gmail" && (
+                  <button
+                    onClick={connectGmailOAuth}
+                    className="rounded-md bg-ink px-2.5 py-1 text-[12px] font-medium text-canvas hover:opacity-90"
+                  >
+                    Connect Gmail OAuth
+                  </button>
+                )}
                 {editingCredId === cred.id ? (
                   <form
                     className="flex items-center gap-1.5"

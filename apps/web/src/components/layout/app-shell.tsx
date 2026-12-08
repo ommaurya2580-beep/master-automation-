@@ -38,6 +38,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     envMode,
     setEnvMode,
     session,
+    firebaseEnabled,
+    signInDemo,
+    signInWithGoogle,
     authenticateGateway,
     signOut,
     commandOpen,
@@ -54,8 +57,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
-  const [loginEmail, setLoginEmail] = useState("om.maurya@cadence.dev");
-  const [loginPassword, setLoginPassword] = useState("cadence123");
+  const [loginName, setLoginName] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
 
   const pausedCount = useMemo(
     () => copilotQueue.filter((c) => c.status === "paused-captcha").length,
@@ -123,7 +127,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div>
                 <div className="text-sm font-semibold text-ink">Cadence Ops</div>
-                <div className="text-[11px] text-muted">JWT Gateway Auth</div>
+                <div className="text-[11px] text-muted">
+                  {firebaseEnabled ? "Firebase Multi-User Auth" : "JWT Gateway Auth"}
+                </div>
               </div>
             </div>
             <button
@@ -142,11 +148,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 await authenticateGateway(
                   loginEmail.trim(),
                   loginPassword,
-                  authMode
+                  authMode,
+                  loginName.trim() || undefined
                 );
               }
             }}
           >
+            {firebaseEnabled && (
+              <>
+                <button
+                  type="button"
+                  onClick={signInWithGoogle}
+                  className="w-full rounded-md border border-line-strong bg-canvas px-3 py-2 text-[13px] font-medium text-ink hover:bg-subtle transition-colors"
+                >
+                  Continue with Google (Firebase)
+                </button>
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-grow border-t border-line" />
+                  <span className="mx-2 shrink text-[10px] uppercase tracking-wider text-muted">
+                    or email
+                  </span>
+                  <div className="flex-grow border-t border-line" />
+                </div>
+              </>
+            )}
+
             <div className="flex rounded-md border border-line bg-canvas p-0.5 text-[12px]">
               <button
                 type="button"
@@ -171,6 +197,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 Create Account
               </button>
             </div>
+            {authMode === "register" && (
+              <div>
+                <label className="block text-[12px] font-medium text-ink">
+                  Full Name
+                </label>
+                <input
+                  type="text"
+                  value={loginName}
+                  onChange={(e) => setLoginName(e.target.value)}
+                  placeholder="Your Name"
+                  className="mt-1.5 w-full rounded-md border border-line bg-canvas px-3 py-2 text-[13px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+            )}
             <div>
               <label className="block text-[12px] font-medium text-ink">
                 Workspace Email
@@ -179,18 +219,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 type="email"
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="you@example.com"
                 className="mt-1.5 w-full rounded-md border border-line bg-canvas px-3 py-2 text-[13px] text-ink outline-none focus:border-ink"
                 required
               />
             </div>
             <div>
               <label className="block text-[12px] font-medium text-ink">
-                Gateway Password
+                Password
               </label>
               <input
                 type="password"
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
+                placeholder="Min 6 characters"
                 className="mt-1.5 w-full rounded-md border border-line bg-canvas px-3 py-2 text-[13px] text-ink outline-none focus:border-ink"
                 required
               />
@@ -200,14 +242,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="w-full rounded-md bg-ink px-3 py-2 text-[13px] font-medium text-canvas hover:opacity-90 transition-opacity"
             >
               {authMode === "login"
-                ? "Sign In & Issue HS256 JWT"
-                : "Register & Issue HS256 JWT"}
+                ? "Sign In to My Workspace"
+                : "Create Isolated Workspace"}
             </button>
-            <p className="text-[11px] text-muted leading-relaxed">
-              Connected to <code className="font-mono">api-gateway:8000</code> →{" "}
-              <code className="font-mono">auth-vault:8001</code>. Demo:{" "}
-              <code className="font-mono">om.maurya@cadence.dev / cadence123</code>
-            </p>
+
+            <div className="border-t border-line pt-3 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => signInDemo("demo@cadence.dev")}
+                className="text-[11px] font-medium text-muted hover:text-ink underline underline-offset-2"
+              >
+                Preview Demo Sandbox
+              </button>
+              <span className="font-mono text-[10px] text-muted">
+                Firebase + Aiven Free
+              </span>
+            </div>
           </form>
         </div>
       </div>

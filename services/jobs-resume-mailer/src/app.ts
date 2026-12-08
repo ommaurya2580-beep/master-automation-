@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { JOBS_CONFIG } from "./config.js";
 import {
@@ -6,10 +7,11 @@ import {
   matchBestRoleProfile,
 } from "./crawler.js";
 import { dispatchOpportunityMail, generateEmailWithSlm } from "./mailer.js";
-import { JobsMailStore, type OpportunityRecord } from "./store.js";
+import { createJobsMailRepository, type RoleWithBuffer } from "./pg-store.js";
+import type { OpportunityRecord } from "./store.js";
 
-function stripRole(r: ReturnType<JobsMailStore["listRoles"]>[number]) {
-  const { resumePath: _p, userId: _u, ...rest } = r;
+function stripRole(r: RoleWithBuffer) {
+  const { resumePath: _p, userId: _u, pdfBuffer: _b, ...rest } = r;
   return rest;
 }
 
@@ -18,25 +20,159 @@ function stripOpp(o: OpportunityRecord) {
   return rest;
 }
 
+function buildVaultUrl(subPath: string): string {
+  const base = JOBS_CONFIG.authVaultUrl.endsWith("/")
+    ? JOBS_CONFIG.authVaultUrl
+    : `${JOBS_CONFIG.authVaultUrl}/`;
+  return new URL(subPath.replace(/^\/+/, ""), base).toString();
+}
+
 export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   const app = Fastify({ logger: false });
-  const store = new JobsMailStore(dataDir || JOBS_CONFIG.dataDir);
+  const repo = createJobsMailRepository(dataDir || JOBS_CONFIG.dataDir);
 
   const getUserId = (headers: Record<string, string | string[] | undefined>) => {
     const hdr = headers["x-user-id"];
     return typeof hdr === "string" && hdr.trim() ? hdr.trim() : "usr_01_om_maurya";
   };
 
+  app.get("/", async () => ({
+    service: "jobs-resume-mailer",
+    status: "healthy",
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+  }));
+
   app.get("/health", async () => ({
     service: "jobs-resume-mailer",
     status: "healthy",
     port: JOBS_CONFIG.port,
-    capabilities: ["multi-role-pdf-vault", "startup-official-crawler", "nodemailer-attachment"],
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+    capabilities: [
+      "multi-role-pdf-vault",
+      "startup-official-crawler",
+      "gmail-oauth2-smtp",
+    ],
   }));
+
+  // Google Gmail OAuth2 URL for Multi-User SaaS
+  app.get<{ Querystring: { redirectUri?: string } }>(
+    "/oauth/url",
+    async (req, reply) => {
+      const clientId = process.env.GOOGLE_CLIENT_ID || "";
+      if (!clientId) {
+        return reply.code(400).send({
+          error:
+            "GOOGLE_CLIENT_ID not configured on server. You can still paste an email:app_password in Vault.",
+        });
+      }
+      const userId = getUserId(req.headers);
+      const redirectUri = req.query.redirectUri || "";
+      const state = Buffer.from(
+        JSON.stringify({
+          userId,
+          nonce: crypto.randomBytes(8).toString("hex"),
+          redirectUri,
+        })
+      ).toString("base64url");
+
+      const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      url.searchParams.set("client_id", clientId);
+      url.searchParams.set("redirect_uri", redirectUri);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set(
+        "scope",
+        "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email"
+      );
+      url.searchParams.set("access_type", "offline");
+      url.searchParams.set("prompt", "consent");
+      url.searchParams.set("state", state);
+
+      return { url: url.toString(), state };
+    }
+  );
+
+  // Google Gmail OAuth2 Callback
+  app.get<{ Querystring: { code?: string; state?: string } }>(
+    "/oauth/callback",
+    async (req, reply) => {
+      const { code, state } = req.query;
+      const clientId = process.env.GOOGLE_CLIENT_ID || "";
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET || "";
+      if (!code || !state || !clientId || !clientSecret) {
+        return reply.code(400).send({ error: "Missing OAuth code/state/client" });
+      }
+
+      let userId = "usr_01_om_maurya";
+      let redirectUri = "";
+      try {
+        const parsed = JSON.parse(
+          Buffer.from(state, "base64url").toString("utf8")
+        ) as { userId?: string; redirectUri?: string };
+        if (parsed.userId) userId = parsed.userId;
+        if (parsed.redirectUri) redirectUri = parsed.redirectUri;
+      } catch {
+        return reply.code(400).send({ error: "Invalid OAuth state" });
+      }
+
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code",
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+      };
+      if (!tokenData.access_token) {
+        return reply.code(400).send({ error: "Failed to exchange Google code" });
+      }
+
+      const profileRes = await fetch(
+        "https://www.googleapis.com/oauth2/v2/userinfo",
+        { headers: { authorization: `Bearer ${tokenData.access_token}` } }
+      );
+      const profile = (await profileRes.json()) as { email?: string };
+      const email = profile.email || "user@gmail.com";
+
+      await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": JOBS_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          userId,
+          id: "cred-gmail",
+          provider: "Gmail API (OAuth2 / SMTP)",
+          label: email,
+          secret: JSON.stringify({
+            type: "oauth2",
+            email,
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token || tokenData.access_token,
+          }),
+          scopes: ["gmail.send", "userinfo.email"],
+        }),
+      });
+
+      return reply
+        .type("text/html")
+        .send(
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>Gmail Connected (${email})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'gmail'},'*');window.close();}</script></body></html>`
+        );
+    }
+  );
 
   app.get("/roles", async (req) => {
     const userId = getUserId(req.headers);
-    return { roles: store.listRoles(userId).map(stripRole) };
+    const list = await repo.listRoles(userId);
+    return { roles: list.map(stripRole) };
   });
 
   app.post<{
@@ -57,9 +193,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       : ["Internship", "Software"];
     const resumeFileName =
       req.body?.resumeFileName?.trim() ||
-      `Om_Maurya_${roleName.replace(/[^a-zA-Z0-9]+/g, "_")}.pdf`;
+      `Resume_${roleName.replace(/[^a-zA-Z0-9]+/g, "_")}.pdf`;
 
-    const saved = store.saveRoleWithPdf({
+    const saved = await repo.saveRoleWithPdf({
       userId,
       roleName,
       keywords,
@@ -74,10 +210,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     Body: { resumeFileName?: string; pdfBase64?: string };
   }>("/roles/:id/resume", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const existing = store.listRoles(userId).find((r) => r.id === req.params.id);
+    const existing = (await repo.listRoles(userId)).find(
+      (r) => r.id === req.params.id
+    );
     if (!existing) return reply.code(404).send({ error: "Role profile not found" });
 
-    const saved = store.saveRoleWithPdf({
+    const saved = await repo.saveRoleWithPdf({
       userId,
       roleId: existing.id,
       roleName: existing.roleName,
@@ -86,10 +224,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       pdfBase64: req.body?.pdfBase64,
     });
 
-    // Update queued opportunities using this role
-    for (const opp of store.listOpportunities(userId)) {
+    for (const opp of await repo.listOpportunities(userId)) {
       if (opp.matchedRoleId === existing.id) {
-        store.updateOpportunity(userId, opp.id, {
+        await repo.updateOpportunity(userId, opp.id, {
           attachedResumeName: saved.resumeFileName,
         });
       }
@@ -103,7 +240,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     Body: { enabled?: boolean; keywords?: string[] };
   }>("/roles/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const updated = store.updateRole(userId, req.params.id, {
+    const updated = await repo.updateRole(userId, req.params.id, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
         : {}),
@@ -117,16 +254,20 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
 
   app.get("/opportunities", async (req) => {
     const userId = getUserId(req.headers);
-    return {
-      opportunities: store.listOpportunities(userId).map(stripOpp),
-    };
+    const list = await repo.listOpportunities(userId);
+    return { opportunities: list.map(stripOpp) };
   });
 
-  app.post<{ Body: { careerUrl?: string } }>("/discover", async (req) => {
+  app.post<{ Body: { careerUrl?: string } }>("/discover", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const roles = store.listRoles(userId);
-    const rawList = [];
+    const roles = await repo.listRoles(userId);
+    if (roles.length === 0) {
+      return reply.code(400).send({
+        error: "Add at least one Target Role + PDF Resume before crawling internships.",
+      });
+    }
 
+    const rawList = [];
     if (req.body?.careerUrl && req.body.careerUrl.startsWith("http")) {
       const crawled = await crawlOfficialCareerUrl(req.body.careerUrl);
       if (crawled) rawList.push(crawled);
@@ -170,9 +311,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
           highlightedSkills: roleProfile.keywords,
           featuredProjects: [
             {
-              name: "Cadence Career & Repo Ops",
-              impact: "Built microservices API Gateway, GitHub AST maintainer, and multi-role mail automation.",
-              stack: ["Next.js", "TypeScript", "Fastify", "Docker"],
+              name: "Role Portfolio Highlight",
+              impact: "Matched against target role keywords and uploaded resume.",
+              stack: roleProfile.keywords.slice(0, 4),
             },
           ],
           atsScore: matchScore,
@@ -181,11 +322,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       });
     }
 
-    store.addOpportunities(created);
+    await repo.addOpportunities(created);
+    const allOpps = await repo.listOpportunities(userId);
     return {
       discoveredCount: created.length,
       added: created.map(stripOpp),
-      opportunities: store.listOpportunities(userId).map(stripOpp),
+      opportunities: allOpps.map(stripOpp),
     };
   });
 
@@ -194,12 +336,14 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     Body: { matchedRoleId?: string; subject?: string; body?: string };
   }>("/opportunities/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const existing = store.findOpportunity(userId, req.params.id);
+    const existing = await repo.findOpportunity(userId, req.params.id);
     if (!existing) return reply.code(404).send({ error: "Opportunity not found" });
 
     const patch: Partial<OpportunityRecord> = {};
     if (req.body?.matchedRoleId) {
-      const rp = store.listRoles(userId).find((r) => r.id === req.body!.matchedRoleId);
+      const rp = (await repo.listRoles(userId)).find(
+        (r) => r.id === req.body!.matchedRoleId
+      );
       if (rp) {
         patch.matchedRoleId = rp.id;
         patch.attachedResumeName = rp.resumeFileName;
@@ -212,27 +356,24 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       };
     }
 
-    const updated = store.updateOpportunity(userId, req.params.id, patch);
+    const updated = await repo.updateOpportunity(userId, req.params.id, patch);
     return { opportunity: updated ? stripOpp(updated) : null };
   });
 
-  const handleSendSingle = async (
-    userId: string,
-    jobId: string
-  ) => {
-    const opp = store.findOpportunity(userId, jobId);
+  const handleSendSingle = async (userId: string, jobId: string) => {
+    const opp = await repo.findOpportunity(userId, jobId);
     if (!opp) return null;
-    const roleProfile = store
-      .listRoles(userId)
-      .find((r) => r.id === opp.matchedRoleId);
+    const roleProfile = (await repo.listRoles(userId)).find(
+      (r) => r.id === opp.matchedRoleId
+    );
 
     const delivery = await dispatchOpportunityMail({
       userId,
       opportunity: opp,
       roleProfile,
-      outboxDir: store.outboxDir,
+      outboxDir: repo.outboxDir,
     });
-    const updated = store.updateOpportunity(userId, jobId, {
+    const updated = await repo.updateOpportunity(userId, jobId, {
       mailStatus: "sent",
     });
     return { delivery, opportunity: updated ? stripOpp(updated) : null };
@@ -248,7 +389,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   app.post<{ Body: { dailyCap?: number } }>("/send-batch", async (req) => {
     const userId = getUserId(req.headers);
     const cap = Number(req.body?.dailyCap || 15);
-    const all = store.listOpportunities(userId);
+    const all = await repo.listOpportunities(userId);
     const sentToday = all.filter((o) => o.mailStatus === "sent").length;
     const remaining = Math.max(0, cap - sentToday);
 
@@ -262,7 +403,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return {
       dispatchedCount: dispatched.length,
       deliveries: dispatched,
-      opportunities: store.listOpportunities(userId).map(stripOpp),
+      opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
     };
   });
 

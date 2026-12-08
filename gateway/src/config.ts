@@ -5,6 +5,11 @@ export const GATEWAY_CONFIG = {
   host: process.env.HOST || "0.0.0.0",
   corsOrigin: process.env.CORS_ORIGIN || "http://localhost:3000",
   jwtSecret: new TextEncoder().encode(process.env.JWT_SECRET || DEV_JWT_SECRET),
+  firebaseProjectId:
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
+    "",
+  cronSecret: process.env.CRON_SECRET || "cadence_dev_cron_secret",
   rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 120),
   rateLimitWindowMs: 60_000,
   services: {

@@ -12,18 +12,30 @@ import {
   verifyPassword,
   verifyRefreshToken,
 } from "./crypto.js";
-import { VaultStore } from "./store.js";
+import { createVaultRepository } from "./pg-store.js";
 
-async function resolveUserId(req: FastifyRequest): Promise<string | null> {
+async function resolveUserIdentity(req: FastifyRequest): Promise<{
+  userId: string;
+  email: string;
+  name: string;
+} | null> {
   const forwardedUserId = req.headers["x-user-id"];
   if (typeof forwardedUserId === "string" && forwardedUserId.trim()) {
-    return forwardedUserId.trim();
+    const email =
+      typeof req.headers["x-user-email"] === "string"
+        ? req.headers["x-user-email"]
+        : "";
+    const name =
+      typeof req.headers["x-user-name"] === "string"
+        ? req.headers["x-user-name"]
+        : "Developer";
+    return { userId: forwardedUserId.trim(), email, name };
   }
   const authHeader = req.headers.authorization;
   if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
     try {
       const claims = await verifyAccessToken(authHeader.slice(7));
-      return claims.sub;
+      return { userId: claims.sub, email: claims.email, name: claims.name };
     } catch {
       return null;
     }
@@ -33,13 +45,20 @@ async function resolveUserId(req: FastifyRequest): Promise<string | null> {
 
 export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
   const app = Fastify({ logger: false });
-  const store = new VaultStore(dataFile || AUTH_CONFIG.dataFile);
+  const repo = createVaultRepository(dataFile || AUTH_CONFIG.dataFile);
+
+  app.get("/", async () => ({
+    service: "auth-vault-service",
+    status: "healthy",
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+  }));
 
   app.get("/health", async () => ({
     service: "auth-vault-service",
     status: "healthy",
     port: AUTH_CONFIG.port,
-    crypto: "HS256 + AES-256-GCM",
+    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+    crypto: "HS256/Firebase-JWKS + AES-256-GCM",
     timestamp: new Date().toISOString(),
   }));
 
@@ -56,11 +75,11 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
       });
     }
 
-    if (store.findUserByEmail(email)) {
+    if (await repo.findUserByEmail(email)) {
       return reply.code(409).send({ error: "User already registered" });
     }
 
-    const user = store.createUser({
+    const user = await repo.createUser({
       id: `usr_${crypto.randomBytes(6).toString("hex")}`,
       email,
       name,
@@ -90,7 +109,7 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
   }>("/auth/login", async (req, reply) => {
     const email = (req.body?.email || "").trim().toLowerCase();
     const password = req.body?.password || "";
-    const user = store.findUserByEmail(email);
+    const user = await repo.findUserByEmail(email);
 
     if (!user || !verifyPassword(password, user.passwordHash)) {
       return reply.code(401).send({ error: "Invalid email or password" });
@@ -118,7 +137,7 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
       const token = req.body?.refreshToken || "";
       try {
         const sub = await verifyRefreshToken(token);
-        const user = store.findUserById(sub);
+        const user = await repo.findUserById(sub);
         if (!user) {
           return reply.code(401).send({ error: "User no longer exists" });
         }
@@ -149,9 +168,10 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
   });
 
   app.get("/vault/credentials", async (req, reply) => {
-    const userId = await resolveUserId(req);
-    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
-    return { credentials: store.listCredentials(userId) };
+    const identity = await resolveUserIdentity(req);
+    if (!identity) return reply.code(401).send({ error: "Unauthorized" });
+    await repo.ensureExternalUser(identity.userId, identity.email, identity.name);
+    return { credentials: await repo.listCredentials(identity.userId) };
   });
 
   app.post<{
@@ -163,8 +183,9 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
       scopes?: string[];
     };
   }>("/vault/credentials", async (req, reply) => {
-    const userId = await resolveUserId(req);
-    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    const identity = await resolveUserIdentity(req);
+    if (!identity) return reply.code(401).send({ error: "Unauthorized" });
+    await repo.ensureExternalUser(identity.userId, identity.email, identity.name);
 
     const { id, provider, label, secret, scopes } = req.body || {};
     if (!id || !provider || !secret) {
@@ -173,9 +194,9 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
         .send({ error: "id, provider, and secret are required" });
     }
 
-    const updated = store.upsertCredential({
+    const updated = await repo.upsertCredential({
       id,
-      userId,
+      userId: identity.userId,
       provider,
       label: label || provider,
       connected: true,
@@ -191,15 +212,54 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
   app.delete<{ Params: { id: string } }>(
     "/vault/credentials/:id",
     async (req, reply) => {
-      const userId = await resolveUserId(req);
-      if (!userId) return reply.code(401).send({ error: "Unauthorized" });
-      const ok = store.disconnectCredential(userId, req.params.id);
+      const identity = await resolveUserIdentity(req);
+      if (!identity) return reply.code(401).send({ error: "Unauthorized" });
+      const ok = await repo.disconnectCredential(identity.userId, req.params.id);
       if (!ok) return reply.code(404).send({ error: "Credential not found" });
       return { disconnected: true, id: req.params.id };
     }
   );
 
-  // Internal mesh-only endpoint for downstream microservices
+  // Internal mesh-only endpoints for downstream microservices & cron
+  app.get("/vault/internal/users", async (req, reply) => {
+    if (req.headers["x-internal-secret"] !== AUTH_CONFIG.internalSecret) {
+      return reply.code(403).send({ error: "Forbidden internal call" });
+    }
+    return { userIds: await repo.listAllUserIds() };
+  });
+
+  app.post<{
+    Body: {
+      userId?: string;
+      id?: string;
+      provider?: string;
+      label?: string;
+      secret?: string;
+      scopes?: string[];
+    };
+  }>("/vault/internal/upsert-oauth", async (req, reply) => {
+    if (req.headers["x-internal-secret"] !== AUTH_CONFIG.internalSecret) {
+      return reply.code(403).send({ error: "Forbidden internal call" });
+    }
+    const { userId, id, provider, label, secret, scopes } = req.body || {};
+    if (!userId || !id || !provider || !secret) {
+      return reply.code(400).send({ error: "Missing OAuth vault fields" });
+    }
+    await repo.ensureExternalUser(userId, `${userId}@oauth.user`, label || "User");
+    const updated = await repo.upsertCredential({
+      id,
+      userId,
+      provider,
+      label: label || provider,
+      connected: true,
+      maskedValue: maskSecret(secret),
+      lastVerified: `OAuth connected at ${new Date().toISOString().slice(11, 19)} UTC`,
+      scopes: Array.isArray(scopes) ? scopes : ["oauth"],
+      encryptedSecret: encryptSecret(secret),
+    });
+    return { credential: updated };
+  });
+
   app.post<{ Body: { userId?: string; credId?: string } }>(
     "/vault/internal/decrypt",
     async (req, reply) => {
@@ -211,7 +271,7 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
       if (!userId || !credId) {
         return reply.code(400).send({ error: "userId and credId required" });
       }
-      const record = store.findRawCredential(userId, credId);
+      const record = await repo.findRawCredential(userId, credId);
       if (!record || !record.connected) {
         return reply.code(404).send({ error: "Connected credential not found" });
       }

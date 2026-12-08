@@ -20,6 +20,8 @@ export default function ApplyCopilotPage() {
   const {
     copilotQueue,
     credentials,
+    pairingToken,
+    generatePairingToken,
     runCopilotBatch,
     resumePausedApplication,
     skipApplication,
@@ -93,13 +95,19 @@ export default function ApplyCopilotPage() {
         <Panel className="p-4">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-ink">
-              Anti-Ban Guardrails
+              Chrome Extension Bridge
             </span>
             <ShieldAlert className="h-4 w-4 text-emerald-500" />
           </div>
           <p className="mt-1.5 font-mono text-[11px] text-muted">
-            Cap: 15/day · Jitter: 18–45s · Pause on CAPTCHA/OTP
+            {pairingToken ? `Token: ${pairingToken}` : "Cap: 15/day · Pause on CAPTCHA/OTP"}
           </p>
+          <button
+            onClick={generatePairingToken}
+            className="mt-2 rounded border border-line bg-canvas px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
+          >
+            {pairingToken ? "Rotate Pairing Token" : "Generate Pairing Token"}
+          </button>
         </Panel>
       </div>
 

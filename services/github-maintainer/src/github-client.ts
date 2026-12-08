@@ -35,6 +35,43 @@ function ghHeaders(pat: string): Record<string, string> {
   };
 }
 
+export async function listUserGitHubRepos(pat: string): Promise<
+  {
+    id: number;
+    fullName: string;
+    defaultBranch: string;
+    language: string | null;
+    private: boolean;
+    updatedAt: string;
+  }[]
+> {
+  try {
+    const res = await fetch(
+      "https://api.github.com/user/repos?per_page=50&sort=updated&affiliation=owner,collaborator",
+      { headers: ghHeaders(pat) }
+    );
+    if (!res.ok) return [];
+    const list = (await res.json()) as {
+      id: number;
+      full_name: string;
+      default_branch: string;
+      language: string | null;
+      private: boolean;
+      updated_at: string;
+    }[];
+    return list.map((r) => ({
+      id: r.id,
+      fullName: r.full_name,
+      defaultBranch: r.default_branch || "main",
+      language: r.language,
+      private: r.private,
+      updatedAt: r.updated_at,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchRepoCandidateFile(
   pat: string,
   fullName: string,

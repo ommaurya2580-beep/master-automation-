@@ -11,16 +11,21 @@ import React, {
 import {
   addGitHubRepo,
   approveGitHubRepoPatch,
+  createCopilotPairTokenApi,
   createRoleProfileApi,
   disconnectVaultCredential,
   discoverOpportunitiesApi,
   enableAllGitHubRepos,
   fetchCopilotApplicationsApi,
   fetchGatewayHealth,
+  fetchGitHubOAuthUrlApi,
   fetchGitHubRepos,
+  fetchGmailOAuthUrlApi,
   fetchOpportunitiesApi,
+  fetchRemoteGitHubReposApi,
   fetchRoleProfiles,
   fetchVaultCredentials,
+  getPublicGatewayBase,
   loginWithGateway,
   registerWithGateway,
   resumeCopilotAppApi,
@@ -36,6 +41,14 @@ import {
   updateOpportunityApi,
   uploadRoleResumeApi,
 } from "@/lib/api-client";
+import {
+  firebaseSignInEmail,
+  firebaseSignInGoogle,
+  firebaseSignOut,
+  firebaseSignUpEmail,
+  isFirebaseConfigured,
+  subscribeFirebaseAuth,
+} from "@/lib/firebase";
 import {
   DEFAULT_USER_SESSION,
   INITIAL_ACTIVITY,
@@ -73,7 +86,9 @@ interface AppContextValue {
   envMode: EnvironmentMode;
   setEnvMode: (mode: EnvironmentMode) => void;
   session: UserSession | null;
+  firebaseEnabled: boolean;
   signInDemo: (email: string) => void;
+  signInWithGoogle: () => Promise<void>;
   authenticateGateway: (
     email: string,
     password: string,
@@ -81,6 +96,18 @@ interface AppContextValue {
     name?: string
   ) => Promise<void>;
   signOut: () => void;
+  remoteGitHubRepos: {
+    id: number;
+    fullName: string;
+    defaultBranch: string;
+    language: string | null;
+    private: boolean;
+  }[];
+  loadRemoteGitHubRepos: () => Promise<void>;
+  connectGitHubOAuth: () => Promise<void>;
+  connectGmailOAuth: () => Promise<void>;
+  pairingToken: string | null;
+  generatePairingToken: () => Promise<void>;
   commandOpen: boolean;
   setCommandOpen: (open: boolean) => void;
   repos: ManagedRepo[];
@@ -142,14 +169,26 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 const STORAGE_KEY = "cadence_workbench_state_v2";
+const SESSION_KEY = "cadence_session_v2";
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [envMode, setEnvMode] = useState<EnvironmentMode>("gateway");
-  const [session, setSession] = useState<UserSession | null>(DEFAULT_USER_SESSION);
+  const [session, setSession] = useState<UserSession | null>(null);
+  const [firebaseEnabled] = useState<boolean>(() => isFirebaseConfigured());
   const [commandOpen, setCommandOpen] = useState(false);
 
   const [repos, setRepos] = useState<ManagedRepo[]>(INITIAL_REPOS);
+  const [remoteGitHubRepos, setRemoteGitHubRepos] = useState<
+    {
+      id: number;
+      fullName: string;
+      defaultBranch: string;
+      language: string | null;
+      private: boolean;
+    }[]
+  >([]);
+  const [pairingToken, setPairingToken] = useState<string | null>(null);
   const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>(
     INITIAL_ROLE_PROFILES
   );
@@ -164,13 +203,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [activities, setActivities] = useState<ActivityEvent[]>(INITIAL_ACTIVITY);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  // Hydrate persisted preferences & state without hydration mismatch
+  // Hydrate persisted preferences & restore active session if present
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
         const savedTheme = window.localStorage.getItem("cadence_theme") as ThemeMode | null;
         if (savedTheme === "dark" || savedTheme === "light") {
           setTheme(savedTheme);
+        }
+        const savedSessionRaw = window.localStorage.getItem(SESSION_KEY);
+        if (savedSessionRaw) {
+          const parsedSession = JSON.parse(savedSessionRaw) as UserSession;
+          if (parsedSession?.email) {
+            setSession(parsedSession);
+          }
         }
         const raw = window.localStorage.getItem(STORAGE_KEY);
         if (raw) {
@@ -190,6 +236,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    try {
+      if (session) {
+        window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      } else {
+        window.localStorage.removeItem(SESSION_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [session]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -266,29 +324,131 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }, []);
 
+  const hydrateFromGateway = useCallback(async (token: string) => {
+    const [vaultRes, ghRes, rolesRes, oppsRes, copRes, healthRes] =
+      await Promise.all([
+        fetchVaultCredentials(token),
+        fetchGitHubRepos(token),
+        fetchRoleProfiles(token),
+        fetchOpportunitiesApi(token),
+        fetchCopilotApplicationsApi(token),
+        fetchGatewayHealth(),
+      ]);
+    if (vaultRes.ok && vaultRes.data?.credentials) {
+      setCredentials(vaultRes.data.credentials);
+    }
+    if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
+      setRepos(ghRes.data.repos);
+    }
+    if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
+      setRoleProfiles(rolesRes.data.roles);
+    }
+    if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
+      setInternships(oppsRes.data.opportunities);
+    }
+    if (copRes.ok && Array.isArray(copRes.data?.applications)) {
+      setCopilotQueue(copRes.data.applications);
+    }
+    if (healthRes.ok && healthRes.data) {
+      setServices([healthRes.data.gateway, ...healthRes.data.services]);
+    }
+  }, []);
+
+  // Listen to Firebase Auth state when configured
+  useEffect(() => {
+    if (!firebaseEnabled) return;
+    return subscribeFirebaseAuth(async (fbUser, fbToken) => {
+      if (fbUser && fbToken) {
+        setSession({
+          id: fbUser.uid,
+          email: fbUser.email || "",
+          name: fbUser.displayName || fbUser.email?.split("@")[0] || "Developer",
+          role: "user",
+          accessToken: fbToken,
+          jwtTokenPreview: `${fbToken.slice(0, 34)}...${fbToken.slice(-6)}`,
+          expiresIn: "1h (Firebase)",
+        });
+        setEnvMode("gateway");
+        await hydrateFromGateway(fbToken);
+      }
+    });
+  }, [firebaseEnabled, hydrateFromGateway]);
+
+  // Listen for OAuth popup completion messages
+  useEffect(() => {
+    const onMsg = async (event: MessageEvent) => {
+      if (event.data?.type === "cadence-oauth" && session?.accessToken) {
+        const vaultRes = await fetchVaultCredentials(session.accessToken);
+        if (vaultRes.ok && vaultRes.data?.credentials) {
+          setCredentials(vaultRes.data.credentials);
+        }
+        pushToast({
+          title: `${String(event.data.provider || "Provider").toUpperCase()} Connected`,
+          detail: "Encrypted OAuth token stored in Vault",
+          tone: "success",
+        });
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [pushToast, session]);
+
   const signInDemo = useCallback(
     (email: string) => {
       const namePart = email.split("@")[0] || "Developer";
+      setEnvMode("sandbox");
       setSession({
+        ...DEFAULT_USER_SESSION,
         email,
         name: namePart
           .split(/[._-]/)
           .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
           .join(" "),
-        role: "admin",
         jwtTokenPreview: `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${btoa(email).slice(0, 12)}...k9Q`,
-        expiresIn: "24h 00m",
       });
+      setRepos(INITIAL_REPOS);
+      setRoleProfiles(INITIAL_ROLE_PROFILES);
+      setInternships(INITIAL_INTERNSHIPS);
+      setCopilotQueue(INITIAL_COPILOT_QUEUE);
+      setCredentials(INITIAL_CREDENTIALS);
       appendActivity({
         module: "auth",
-        message: `Issued fresh JWT session for ${email}`,
-        detail: "Gateway bearer token refreshed",
-        status: "success",
+        message: `Entered UI Sandbox as ${email}`,
+        detail: "Previewing local demo state",
+        status: "info",
       });
-      pushToast({ title: "JWT Session Active", detail: email, tone: "success" });
+      pushToast({ title: "UI Sandbox Active", detail: email, tone: "info" });
     },
     [appendActivity, pushToast]
   );
+
+  const signInWithGoogle = useCallback(async () => {
+    try {
+      const { user, token } = await firebaseSignInGoogle();
+      setSession({
+        id: user.uid,
+        email: user.email || "",
+        name: user.displayName || "Developer",
+        role: "user",
+        accessToken: token,
+        jwtTokenPreview: `${token.slice(0, 34)}...${token.slice(-6)}`,
+        expiresIn: "1h (Firebase)",
+      });
+      setEnvMode("gateway");
+      await hydrateFromGateway(token);
+      pushToast({
+        title: "Signed In with Google (Firebase)",
+        detail: user.email || "",
+        tone: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "Google Sign-In Failed",
+        detail: err instanceof Error ? err.message : "Check Firebase config",
+        tone: "warning",
+      });
+    }
+  }, [hydrateFromGateway, pushToast]);
 
   const authenticateGateway = useCallback(
     async (
@@ -297,6 +457,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       mode: "login" | "register",
       name?: string
     ) => {
+      if (firebaseEnabled) {
+        try {
+          const { user, token } =
+            mode === "register"
+              ? await firebaseSignUpEmail(
+                  email,
+                  password,
+                  name || email.split("@")[0] || "Developer"
+                )
+              : await firebaseSignInEmail(email, password);
+
+          setSession({
+            id: user.uid,
+            email: user.email || email,
+            name: user.displayName || name || email.split("@")[0] || "Developer",
+            role: "user",
+            accessToken: token,
+            jwtTokenPreview: `${token.slice(0, 34)}...${token.slice(-6)}`,
+            expiresIn: "1h (Firebase)",
+          });
+          setEnvMode("gateway");
+          await hydrateFromGateway(token);
+          pushToast({
+            title: "Firebase Auth Verified",
+            detail: user.email || email,
+            tone: "success",
+          });
+          return;
+        } catch (err) {
+          pushToast({
+            title: "Firebase Auth Failed",
+            detail: err instanceof Error ? err.message : "Check email/password",
+            tone: "warning",
+          });
+          return;
+        }
+      }
+
       const res =
         mode === "register"
           ? await registerWithGateway(
@@ -318,31 +516,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        const [vaultRes, ghRes, rolesRes, oppsRes, copRes] = await Promise.all([
-          fetchVaultCredentials(token),
-          fetchGitHubRepos(token),
-          fetchRoleProfiles(token),
-          fetchOpportunitiesApi(token),
-          fetchCopilotApplicationsApi(token),
-        ]);
-        if (vaultRes.ok && vaultRes.data?.credentials) {
-          setCredentials(vaultRes.data.credentials);
-        }
-        if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
-          setRepos(ghRes.data.repos);
-        }
-        if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
-          setRoleProfiles(rolesRes.data.roles);
-        }
-        if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
-          setInternships(oppsRes.data.opportunities);
-        }
-        if (copRes.ok && Array.isArray(copRes.data?.applications)) {
-          setCopilotQueue(copRes.data.applications);
-        }
+        await hydrateFromGateway(token);
         appendActivity({
           module: "auth",
-          message: `Authenticated ${res.data.user.email} via Gateway :8000`,
+          message: `Authenticated ${res.data.user.email} via Gateway`,
           detail: "HS256 JWT issued by auth-vault-service",
           status: "success",
         });
@@ -363,16 +540,93 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Gateway unreachable fallback
-      signInDemo(email);
+      pushToast({
+        title: "Gateway Offline",
+        detail: "Start backend (`npm start`) or click Preview UI Sandbox",
+        tone: "warning",
+      });
     },
-    [appendActivity, pushToast, signInDemo]
+    [appendActivity, firebaseEnabled, hydrateFromGateway, pushToast]
   );
 
-  const signOut = useCallback(() => {
+  const signOut = useCallback(async () => {
+    await firebaseSignOut();
     setSession(null);
-    pushToast({ title: "Signed out", detail: "JWT cleared from workspace", tone: "info" });
+    setRepos([]);
+    setRoleProfiles([]);
+    setInternships([]);
+    setCopilotQueue([]);
+    setRemoteGitHubRepos([]);
+    setPairingToken(null);
+    pushToast({ title: "Signed out", detail: "Session cleared", tone: "info" });
   }, [pushToast]);
+
+  const loadRemoteGitHubRepos = useCallback(async () => {
+    if (!session?.accessToken) return;
+    const res = await fetchRemoteGitHubReposApi(session.accessToken);
+    if (res.ok && Array.isArray(res.data?.remoteRepos)) {
+      setRemoteGitHubRepos(res.data.remoteRepos);
+      pushToast({
+        title: `Loaded ${res.data.remoteRepos.length} GitHub Repos`,
+        detail: "Select any repository below to automate",
+        tone: "success",
+      });
+    } else {
+      pushToast({
+        title: "GitHub Not Connected",
+        detail: res.error || "Connect GitHub OAuth or PAT in Vault first",
+        tone: "warning",
+      });
+    }
+  }, [pushToast, session]);
+
+  const connectGitHubOAuth = useCallback(async () => {
+    if (!session?.accessToken) return;
+    const base = getPublicGatewayBase() || window.location.origin;
+    const callbackUri = `${base}/api/v1/github/oauth/callback`;
+    const res = await fetchGitHubOAuthUrlApi(session.accessToken, callbackUri);
+    if (res.ok && res.data?.url) {
+      window.open(res.data.url, "cadence_github_oauth", "width=600,height=720");
+    } else {
+      pushToast({
+        title: "GitHub OAuth Unavailable",
+        detail: res.error || "Set GITHUB_CLIENT_ID or paste a PAT in Vault",
+        tone: "warning",
+      });
+    }
+  }, [pushToast, session]);
+
+  const connectGmailOAuth = useCallback(async () => {
+    if (!session?.accessToken) return;
+    const base = getPublicGatewayBase() || window.location.origin;
+    const callbackUri = `${base}/api/v1/mail/oauth/callback`;
+    const res = await fetchGmailOAuthUrlApi(session.accessToken, callbackUri);
+    if (res.ok && res.data?.url) {
+      window.open(res.data.url, "cadence_gmail_oauth", "width=600,height=720");
+    } else {
+      pushToast({
+        title: "Gmail OAuth Unavailable",
+        detail: res.error || "Set GOOGLE_CLIENT_ID or paste email:app_password in Vault",
+        tone: "warning",
+      });
+    }
+  }, [pushToast, session]);
+
+  const generatePairingToken = useCallback(async () => {
+    if (!session?.accessToken) {
+      setPairingToken(`cad_pair_demo_${Math.random().toString(16).slice(2, 10)}`);
+      return;
+    }
+    const res = await createCopilotPairTokenApi(session.accessToken);
+    if (res.ok && res.data?.pairingToken) {
+      setPairingToken(res.data.pairingToken);
+      pushToast({
+        title: "Chrome Extension Pairing Token Ready",
+        detail: "Paste this token into the Cadence Chrome Extension",
+        tone: "success",
+      });
+    }
+  }, [pushToast, session]);
 
   const addManagedRepo = useCallback(
     async (
@@ -1236,9 +1490,17 @@ github.com/om-maurya`,
       envMode,
       setEnvMode,
       session,
+      firebaseEnabled,
       signInDemo,
+      signInWithGoogle,
       authenticateGateway,
       signOut,
+      remoteGitHubRepos,
+      loadRemoteGitHubRepos,
+      connectGitHubOAuth,
+      connectGmailOAuth,
+      pairingToken,
+      generatePairingToken,
       commandOpen,
       setCommandOpen,
       repos,
@@ -1285,9 +1547,17 @@ github.com/om-maurya`,
       toggleTheme,
       envMode,
       session,
+      firebaseEnabled,
       signInDemo,
+      signInWithGoogle,
       authenticateGateway,
       signOut,
+      remoteGitHubRepos,
+      loadRemoteGitHubRepos,
+      connectGitHubOAuth,
+      connectGmailOAuth,
+      pairingToken,
+      generatePairingToken,
       commandOpen,
       repos,
       addManagedRepo,

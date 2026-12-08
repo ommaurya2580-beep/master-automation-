@@ -32,6 +32,9 @@ const CATEGORIES: { value: "all" | RepoCategory; label: string }[] = [
 export default function GitHubStudioPage() {
   const {
     repos,
+    remoteGitHubRepos,
+    loadRemoteGitHubRepos,
+    connectGitHubOAuth,
     addManagedRepo,
     enableAllRepos,
     toggleRepoEnabled,
@@ -79,6 +82,20 @@ export default function GitHubStudioPage() {
         actions={
           <>
             <button
+              onClick={connectGitHubOAuth}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              Connect GitHub
+            </button>
+            <button
+              onClick={loadRemoteGitHubRepos}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Import My Repos
+            </button>
+            <button
               onClick={() => setShowAddRepo((p) => !p)}
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
             >
@@ -102,6 +119,42 @@ export default function GitHubStudioPage() {
           </>
         }
       />
+
+      {remoteGitHubRepos.length > 0 && (
+        <Panel className="p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[13px] font-semibold text-ink">
+              Your GitHub Repositories ({remoteGitHubRepos.length})
+            </span>
+            <span className="font-mono text-[11px] text-muted">
+              Click any repo to enable daily maintenance
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+            {remoteGitHubRepos.map((rr) => {
+              const alreadyAdded = repos.some((r) => r.fullName === rr.fullName);
+              const langLower = (rr.language || "").toLowerCase();
+              const guessedCat: RepoCategory = langLower.includes("typescript") || langLower.includes("javascript")
+                ? "javascript"
+                : "fullstack";
+              return (
+                <button
+                  key={rr.id}
+                  disabled={alreadyAdded}
+                  onClick={() =>
+                    addManagedRepo(rr.fullName, guessedCat, rr.defaultBranch, "pr-review")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1 font-mono text-[11px] text-ink hover:bg-subtle disabled:opacity-50"
+                >
+                  <Plus className="h-3 w-3" />
+                  {rr.fullName}
+                  {rr.language ? ` (${rr.language})` : ""}
+                </button>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
 
       {showAddRepo && (
         <Panel className="p-4">

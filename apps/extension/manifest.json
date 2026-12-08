@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Cadence Apply Copilot",
+  "version": "1.0.0",
+  "description": "Assisted Easy Apply & Unstop form copilot paired with your Cadence account. Never bypasses CAPTCHAs.",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://www.linkedin.com/*",
+    "https://unstop.com/*",
+    "https://*.vercel.app/*",
+    "http://localhost:8000/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.linkedin.com/jobs/*", "https://unstop.com/*"],
+      "js": ["content.js"]
+    }
+  ]
+}

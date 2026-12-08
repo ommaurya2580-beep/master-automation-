@@ -204,6 +204,62 @@ Code:\n${content.slice(0, 3500)}`;
   }
 }
 
+async function tryCloudGroqAnalyze(
+  category: string,
+  filePath: string,
+  content: string
+): Promise<CodeAnalysisResult | null> {
+  if (!SLM_CONFIG.groqApiKey) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${SLM_CONFIG.groqApiKey}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: SLM_CONFIG.groqModel,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "user",
+            content: `Analyze ${category} file ${filePath} and return JSON {"summary","reason","commitMessage","patchedContent"}:\n${content.slice(0, 3500)}`,
+          },
+        ],
+      }),
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    const raw = json.choices?.[0]?.message?.content;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      summary?: string;
+      reason?: string;
+      commitMessage?: string;
+      patchedContent?: string;
+    };
+    if (!parsed.patchedContent || !parsed.summary) return null;
+    return {
+      issueFound: parsed.patchedContent !== content,
+      summary: parsed.summary,
+      reason: parsed.reason || "Generated via Groq Free LLM",
+      patchedContent: parsed.patchedContent,
+      commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+      slmModel: SLM_CONFIG.groqModel,
+      engineUsed: "cloud-llm",
+      lines: buildDiffLines(content, parsed.patchedContent),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function tryCloudGeminiAnalyze(
   category: string,
   filePath: string,
@@ -280,6 +336,13 @@ export async function analyzeCodeWithRouter(params: {
   if (ollamaResult) return ollamaResult;
 
   if (params.allowCloudFallback !== false) {
+    const groqResult = await tryCloudGroqAnalyze(
+      params.category,
+      params.filePath,
+      params.content
+    );
+    if (groqResult) return groqResult;
+
     const cloudResult = await tryCloudGeminiAnalyze(
       params.category,
       params.filePath,

@@ -384,3 +384,40 @@ export function updateCopilotAppApi(
     }
   );
 }
+
+export function fetchGitHubOAuthUrlApi(token: string, redirectUri: string) {
+  return gatewayRequest<{ url: string }>(
+    `/api/v1/github/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}`,
+    { token }
+  );
+}
+
+export function fetchRemoteGitHubReposApi(token: string) {
+  return gatewayRequest<{
+    remoteRepos: {
+      id: number;
+      fullName: string;
+      defaultBranch: string;
+      language: string | null;
+      private: boolean;
+    }[];
+  }>("/api/v1/github/remote-repos", { token });
+}
+
+export function fetchGmailOAuthUrlApi(token: string, redirectUri: string) {
+  return gatewayRequest<{ url: string }>(
+    `/api/v1/mail/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}`,
+    { token }
+  );
+}
+
+export function createCopilotPairTokenApi(token: string) {
+  return gatewayRequest<{ pairingToken: string }>("/api/v1/copilot/pair-token", {
+    method: "POST",
+    token,
+  });
+}
+
+export function getPublicGatewayBase(): string {
+  return getGatewayUrl();
+}
