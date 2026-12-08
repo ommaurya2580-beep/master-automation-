@@ -144,6 +144,26 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   });
   assert.equal(addAliceRepo.status, 201);
 
+  const dupAliceRepo = await fetch(`${gwBase}/api/v1/github/repos`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({ fullName: "alice/secret-saas-repo", category: "react" }),
+  });
+  assert.equal(dupAliceRepo.status, 409);
+
+  const badSlugRepo = await fetch(`${gwBase}/api/v1/github/repos`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({ fullName: "alice/../evil", category: "react" }),
+  });
+  assert.equal(badSlugRepo.status, 400);
+
   const bobReposRes = await fetch(`${gwBase}/api/v1/github/repos`, {
     headers: { authorization: `Bearer ${bobToken}` },
   });

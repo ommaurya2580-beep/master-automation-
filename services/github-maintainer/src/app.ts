@@ -5,6 +5,7 @@ import {
   commitOrOpenPrOnGitHub,
   fetchRepoCandidateFile,
   fetchUserGitHubPat,
+  isValidGitHubSlug,
   listUserGitHubRepos,
 } from "./github-client.js";
 import { createGitHubRepository } from "./pg-store.js";
@@ -218,8 +219,11 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         error: "Connect GitHub in Gateway & Vault before importing repositories.",
       });
     }
-    const remoteRepos = await listUserGitHubRepos(pat);
-    return { remoteRepos };
+    const result = await listUserGitHubRepos(pat);
+    if (!result.ok) {
+      return reply.code(502).send({ error: result.error || "GitHub API error" });
+    }
+    return { remoteRepos: result.repos };
   });
 
   app.get("/repos", async (req) => {
@@ -242,10 +246,16 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   }>("/repos", async (req, reply) => {
     const userId = getUserId(req.headers);
     const fullName = (req.body?.fullName || "").trim();
-    if (!fullName.includes("/")) {
+    if (!isValidGitHubSlug(fullName)) {
       return reply
         .code(400)
-        .send({ error: "fullName must be in owner/repo format" });
+        .send({ error: "fullName must be a valid owner/repo slug" });
+    }
+    const existing = (await repoStore.listForUser(userId)).find(
+      (r) => r.fullName.toLowerCase() === fullName.toLowerCase()
+    );
+    if (existing) {
+      return reply.code(409).send({ error: "Repository already added" });
     }
     const category = req.body?.category || "fullstack";
     const repo: ManagedRepoRecord = {
@@ -463,7 +473,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           sha = ghResult.sha;
           prUrl = ghResult.prUrl;
         } else {
-          githubNote = ghResult.error;
+          return reply.code(502).send({
+            error: ghResult.error || "GitHub push/PR failed",
+            mode: "github-error",
+          });
         }
       }
 

@@ -326,13 +326,18 @@ export async function analyzeCodeWithRouter(params: {
   allowCloudFallback?: boolean;
 }): Promise<CodeAnalysisResult> {
   const model = params.model || SLM_CONFIG.defaultModel;
+  const skipLocalOllama =
+    Boolean(process.env.VERCEL || process.env.VERCEL_ENV) &&
+    !process.env.OLLAMA_URL;
 
-  const ollamaResult = await tryOllamaAnalyze(
-    params.category,
-    params.filePath,
-    params.content,
-    model
-  );
+  const ollamaResult = skipLocalOllama
+    ? null
+    : await tryOllamaAnalyze(
+        params.category,
+        params.filePath,
+        params.content,
+        model
+      );
   if (ollamaResult) return ollamaResult;
 
   if (params.allowCloudFallback !== false) {

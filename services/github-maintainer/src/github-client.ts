@@ -35,22 +35,45 @@ function ghHeaders(pat: string): Record<string, string> {
   };
 }
 
-export async function listUserGitHubRepos(pat: string): Promise<
-  {
+export function isValidGitHubSlug(fullName: string): boolean {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fullName) && !fullName.includes("..");
+}
+
+function encodeGitHubPath(filePath: string): string {
+  return filePath
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+export async function listUserGitHubRepos(pat: string): Promise<{
+  ok: boolean;
+  repos: {
     id: number;
     fullName: string;
     defaultBranch: string;
     language: string | null;
     private: boolean;
     updatedAt: string;
-  }[]
-> {
+  }[];
+  error?: string;
+}> {
   try {
     const res = await fetch(
       "https://api.github.com/user/repos?per_page=50&sort=updated&affiliation=owner,collaborator",
       { headers: ghHeaders(pat) }
     );
-    if (!res.ok) return [];
+    if (!res.ok) {
+      return {
+        ok: false,
+        repos: [],
+        error:
+          res.status === 401
+            ? "GitHub token expired or invalid. Reconnect GitHub in Vault."
+            : `GitHub API returned ${res.status}`,
+      };
+    }
     const list = (await res.json()) as {
       id: number;
       full_name: string;
@@ -59,16 +82,19 @@ export async function listUserGitHubRepos(pat: string): Promise<
       private: boolean;
       updated_at: string;
     }[];
-    return list.map((r) => ({
-      id: r.id,
-      fullName: r.full_name,
-      defaultBranch: r.default_branch || "main",
-      language: r.language,
-      private: r.private,
-      updatedAt: r.updated_at,
-    }));
+    return {
+      ok: true,
+      repos: list.map((r) => ({
+        id: r.id,
+        fullName: r.full_name,
+        defaultBranch: r.default_branch || "main",
+        language: r.language,
+        private: r.private,
+        updatedAt: r.updated_at,
+      })),
+    };
   } catch {
-    return [];
+    return { ok: false, repos: [], error: "Unable to reach GitHub API" };
   }
 }
 
@@ -78,6 +104,7 @@ export async function fetchRepoCandidateFile(
   branch: string,
   category: string
 ): Promise<{ filePath: string; content: string; sha: string } | null> {
+  if (!isValidGitHubSlug(fullName)) return null;
   try {
     const treeRes = await fetch(
       `https://api.github.com/repos/${fullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
@@ -110,7 +137,7 @@ export async function fetchRepoCandidateFile(
       }) || candidates[0];
 
     const fileRes = await fetch(
-      `https://api.github.com/repos/${fullName}/contents/${preferred}?ref=${encodeURIComponent(branch)}`,
+      `https://api.github.com/repos/${fullName}/contents/${encodeGitHubPath(preferred)}?ref=${encodeURIComponent(branch)}`,
       { headers: ghHeaders(pat) }
     );
     if (!fileRes.ok) return null;
@@ -157,12 +184,22 @@ export async function commitOrOpenPrOnGitHub(params: {
     policy,
   } = params;
 
+  if (!isValidGitHubSlug(fullName)) {
+    return {
+      ok: false,
+      mode: "dry-run",
+      sha: "",
+      error: "Invalid GitHub repository slug",
+    };
+  }
+
   try {
+    const encodedPath = encodeGitHubPath(filePath);
     // Resolve latest file SHA right before write
     let currentSha = params.fileSha;
     if (!currentSha) {
       const checkRes = await fetch(
-        `https://api.github.com/repos/${fullName}/contents/${filePath}?ref=${encodeURIComponent(branch)}`,
+        `https://api.github.com/repos/${fullName}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
         { headers: ghHeaders(pat) }
       );
       if (checkRes.ok) {
@@ -196,18 +233,29 @@ export async function commitOrOpenPrOnGitHub(params: {
         };
       }
       targetBranch = `cadence/maint-${Date.now().toString().slice(-6)}`;
-      await fetch(`https://api.github.com/repos/${fullName}/git/refs`, {
-        method: "POST",
-        headers: { ...ghHeaders(pat), "content-type": "application/json" },
-        body: JSON.stringify({
-          ref: `refs/heads/${targetBranch}`,
-          sha: baseSha,
-        }),
-      });
+      const branchCreateRes = await fetch(
+        `https://api.github.com/repos/${fullName}/git/refs`,
+        {
+          method: "POST",
+          headers: { ...ghHeaders(pat), "content-type": "application/json" },
+          body: JSON.stringify({
+            ref: `refs/heads/${targetBranch}`,
+            sha: baseSha,
+          }),
+        }
+      );
+      if (!branchCreateRes.ok) {
+        return {
+          ok: false,
+          mode: "dry-run",
+          sha: "",
+          error: `Failed to create PR branch (${branchCreateRes.status}); check repo write permissions`,
+        };
+      }
     }
 
     const putRes = await fetch(
-      `https://api.github.com/repos/${fullName}/contents/${filePath}`,
+      `https://api.github.com/repos/${fullName}/contents/${encodedPath}`,
       {
         method: "PUT",
         headers: { ...ghHeaders(pat), "content-type": "application/json" },
@@ -256,6 +304,12 @@ export async function commitOrOpenPrOnGitHub(params: {
           prUrl: prData.html_url,
         };
       }
+      return {
+        ok: false,
+        mode: "dry-run",
+        sha: shortSha,
+        error: `Branch committed (${shortSha}) but PR creation failed (${prRes.status})`,
+      };
     }
 
     return { ok: true, mode: "github-live", sha: shortSha };
