@@ -23,6 +23,7 @@ export interface ManagedRepoRecord {
   enabled: boolean;
   commitPolicy: "pr-review" | "direct-commit";
   maintenanceMode: MaintenanceMode;
+  customPrompt?: string;
   scheduleCron: string;
   scheduleTimes: string[];
   scheduleTzOffset: number;
@@ -289,7 +290,13 @@ export class RepoStore {
     patch: Partial<
       Pick<
         ManagedRepoRecord,
-        "enabled" | "commitPolicy" | "maintenanceMode" | "scheduleTimes" | "scheduleTzOffset" | "scheduleCron"
+        | "enabled"
+        | "commitPolicy"
+        | "maintenanceMode"
+        | "customPrompt"
+        | "scheduleTimes"
+        | "scheduleTzOffset"
+        | "scheduleCron"
       >
     >
   ): ManagedRepoRecord[] {

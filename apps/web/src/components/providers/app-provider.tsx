@@ -119,6 +119,7 @@ interface AppContextValue {
   generatePairingToken: () => Promise<void>;
   commandOpen: boolean;
   setCommandOpen: (open: boolean) => void;
+  isHydrating: boolean;
   repos: ManagedRepo[];
   addManagedRepo: (
     fullName: string,
@@ -126,7 +127,8 @@ interface AppContextValue {
     branch?: string,
     commitPolicy?: CommitPolicy,
     maintenanceMode?: MaintenanceMode,
-    scheduleTimes?: string[]
+    scheduleTimes?: string[],
+    customPrompt?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   enableAllRepos: () => Promise<void>;
   toggleRepoEnabled: (repoId: string) => void;
@@ -135,6 +137,7 @@ interface AppContextValue {
     repoId: string,
     patch: {
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       commitPolicy?: CommitPolicy;
       scheduleTimes?: string[];
       enabled?: boolean;
@@ -144,6 +147,7 @@ interface AppContextValue {
     enabled?: boolean;
     commitPolicy?: CommitPolicy;
     maintenanceMode?: MaintenanceMode;
+    customPrompt?: string;
     scheduleTimes?: string[];
   }) => Promise<void>;
   runRepoScan: (repoId?: string) => Promise<void>;
@@ -207,6 +211,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<UserSession | null>(null);
   const [firebaseEnabled] = useState<boolean>(() => isFirebaseConfigured());
   const [commandOpen, setCommandOpen] = useState(false);
+  const [isHydrating, setIsHydrating] = useState(false);
   const hydratedUidRef = useRef<string | null>(null);
 
   const [repos, setRepos] = useState<ManagedRepo[]>(INITIAL_REPOS);
@@ -294,6 +299,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     window.localStorage.setItem("cadence_theme", theme);
   }, [theme]);
 
+  const restoreUserCache = useCallback((uid?: string | null): boolean => {
+    if (!uid || typeof window === "undefined") {
+      setRepos([]);
+      setRoleProfiles([]);
+      setInternships([]);
+      setCopilotQueue([]);
+      return false;
+    }
+    try {
+      const raw = window.localStorage.getItem(storageKeyForSession(uid));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.repos)) setRepos(parsed.repos);
+        else setRepos([]);
+        if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
+        else setRoleProfiles([]);
+        if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
+        else setInternships([]);
+        if (Array.isArray(parsed.copilotQueue)) setCopilotQueue(parsed.copilotQueue);
+        else setCopilotQueue([]);
+        if (Array.isArray(parsed.credentials)) setCredentials(parsed.credentials);
+        if (Array.isArray(parsed.activities)) setActivities(parsed.activities);
+        if (typeof parsed.slmPrimaryModel === "string") {
+          setSlmPrimaryModel(parsed.slmPrimaryModel);
+        }
+        return Array.isArray(parsed.repos) && parsed.repos.length > 0;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    setRepos([]);
+    setRoleProfiles([]);
+    setInternships([]);
+    setCopilotQueue([]);
+    return false;
+  }, []);
+
   useEffect(() => {
     if (!session) return;
     try {
@@ -304,6 +346,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           roleProfiles,
           internships,
           copilotQueue,
+          credentials,
           activities: activities.slice(0, 20),
           slmPrimaryModel,
         })
@@ -311,7 +354,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage quota errors
     }
-  }, [session, repos, roleProfiles, internships, copilotQueue, activities, slmPrimaryModel]);
+  }, [session, repos, roleProfiles, internships, copilotQueue, credentials, activities, slmPrimaryModel]);
 
   // Global Cmd/Ctrl + K shortcut
   useEffect(() => {
@@ -360,57 +403,80 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }, []);
 
-  const hydrateFromGateway = useCallback(async (token: string, userId?: string) => {
-    // Ensure user row & default vault rows exist before querying downstream tables
-    const [, vaultRes] = await Promise.all([
-      verifyAuthSessionApi(token),
-      fetchVaultCredentials(token),
-    ]);
-    if (vaultRes.ok && vaultRes.data?.credentials) {
-      setCredentials(vaultRes.data.credentials);
-    }
+  const hydrateFromGateway = useCallback(
+    async (token: string, userId?: string, hadCache = false) => {
+      setIsHydrating(true);
+      if (userId) {
+        hydratedUidRef.current = userId;
+      }
 
-    const [ghRes, rolesRes, oppsRes, copRes, healthRes] =
-      await Promise.all([
-        fetchGitHubRepos(token),
-        fetchRoleProfiles(token),
-        fetchOpportunitiesApi(token),
-        fetchCopilotApplicationsApi(token),
-        fetchGatewayHealth(),
+      // Fire all domain requests simultaneously and update each slice progressively
+      const authTask = verifyAuthSessionApi(token);
+      const vaultTask = fetchVaultCredentials(token).then((vaultRes) => {
+        if (vaultRes.ok && vaultRes.data?.credentials) {
+          setCredentials(vaultRes.data.credentials);
+        }
+      });
+      const ghTask = fetchGitHubRepos(token)
+        .then((ghRes) => {
+          if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
+            setRepos(ghRes.data.repos);
+          } else if (!hadCache) {
+            setRepos([]);
+          }
+        })
+        .finally(() => {
+          setIsHydrating(false);
+        });
+      const rolesTask = fetchRoleProfiles(token).then((rolesRes) => {
+        if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
+          setRoleProfiles(rolesRes.data.roles);
+        } else if (!hadCache) {
+          setRoleProfiles([]);
+        }
+      });
+      const oppsTask = fetchOpportunitiesApi(token).then((oppsRes) => {
+        if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
+          setInternships(oppsRes.data.opportunities);
+        } else if (!hadCache) {
+          setInternships([]);
+        }
+      });
+      const copTask = fetchCopilotApplicationsApi(token).then((copRes) => {
+        if (copRes.ok && Array.isArray(copRes.data?.applications)) {
+          setCopilotQueue(copRes.data.applications);
+        } else if (!hadCache) {
+          setCopilotQueue([]);
+        }
+      });
+
+      // Probe gateway health in background so slow microservices never stall user data
+      void fetchGatewayHealth().then((healthRes) => {
+        if (healthRes.ok && healthRes.data) {
+          setServices([healthRes.data.gateway, ...healthRes.data.services]);
+        }
+      });
+
+      await Promise.allSettled([
+        authTask,
+        vaultTask,
+        ghTask,
+        rolesTask,
+        oppsTask,
+        copTask,
       ]);
-    if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
-      setRepos(ghRes.data.repos);
-    } else {
-      setRepos([]);
-    }
-    if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
-      setRoleProfiles(rolesRes.data.roles);
-    } else {
-      setRoleProfiles([]);
-    }
-    if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
-      setInternships(oppsRes.data.opportunities);
-    } else {
-      setInternships([]);
-    }
-    if (copRes.ok && Array.isArray(copRes.data?.applications)) {
-      setCopilotQueue(copRes.data.applications);
-    } else {
-      setCopilotQueue([]);
-    }
-    if (healthRes.ok && healthRes.data) {
-      setServices([healthRes.data.gateway, ...healthRes.data.services]);
-    }
-    if (userId) {
-      hydratedUidRef.current = userId;
-    }
-  }, []);
+      setIsHydrating(false);
+    },
+    []
+  );
 
   // Listen to Firebase ID Token state when configured (handles auto-refresh every ~55m)
   useEffect(() => {
     if (!firebaseEnabled) return;
     return subscribeFirebaseAuth(async (fbUser, fbToken) => {
       if (fbUser && fbToken) {
+        const alreadyHydrated = hydratedUidRef.current === fbUser.uid;
+        const hadCache = alreadyHydrated ? true : restoreUserCache(fbUser.uid);
         setSession({
           id: fbUser.uid,
           email: fbUser.email || "",
@@ -422,9 +488,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: "1h (Firebase)",
         });
         setEnvMode("gateway");
-        if (hydratedUidRef.current !== fbUser.uid) {
+        if (!alreadyHydrated) {
           hydratedUidRef.current = fbUser.uid;
-          await hydrateFromGateway(fbToken, fbUser.uid);
+          await hydrateFromGateway(fbToken, fbUser.uid, hadCache);
         }
       } else {
         setSession((prev) => (prev?.authProvider === "firebase" ? null : prev));
@@ -433,7 +499,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       }
     });
-  }, [firebaseEnabled, hydrateFromGateway]);
+  }, [firebaseEnabled, hydrateFromGateway, restoreUserCache]);
 
   // Listen for OAuth popup completion messages
   useEffect(() => {
@@ -489,10 +555,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const { user, token } = await firebaseSignInGoogle();
       hydratedUidRef.current = user.uid;
-      setRepos([]);
-      setRoleProfiles([]);
-      setInternships([]);
-      setCopilotQueue([]);
+      const hadCache = restoreUserCache(user.uid);
       setSession({
         id: user.uid,
         email: user.email || "",
@@ -504,7 +567,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         expiresIn: "1h (Firebase)",
       });
       setEnvMode("gateway");
-      await hydrateFromGateway(token, user.uid);
+      void hydrateFromGateway(token, user.uid, hadCache);
       pushToast({
         title: "Signed In with Google (Firebase)",
         detail: user.email || "",
@@ -520,7 +583,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: false, error: message };
     }
-  }, [hydrateFromGateway, pushToast]);
+  }, [hydrateFromGateway, pushToast, restoreUserCache]);
 
   const authenticateGateway = useCallback(
     async (
@@ -541,10 +604,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               : await firebaseSignInEmail(email, password);
 
           hydratedUidRef.current = user.uid;
-          setRepos([]);
-          setRoleProfiles([]);
-          setInternships([]);
-          setCopilotQueue([]);
+          const hadCache = restoreUserCache(user.uid);
           setSession({
             id: user.uid,
             email: user.email || email,
@@ -556,7 +616,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             expiresIn: "1h (Firebase)",
           });
           setEnvMode("gateway");
-          await hydrateFromGateway(token, user.uid);
+          void hydrateFromGateway(token, user.uid, hadCache);
           pushToast({
             title: "Firebase Auth Verified",
             detail: user.email || email,
@@ -587,10 +647,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (res.ok && res.data) {
         const token = res.data.accessToken;
         hydratedUidRef.current = res.data.user.id;
-        setRepos([]);
-        setRoleProfiles([]);
-        setInternships([]);
-        setCopilotQueue([]);
+        const hadCache = restoreUserCache(res.data.user.id);
         setSession({
           id: res.data.user.id,
           email: res.data.user.email,
@@ -603,7 +660,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        await hydrateFromGateway(token, res.data.user.id);
+        void hydrateFromGateway(token, res.data.user.id, hadCache);
         appendActivity({
           module: "auth",
           message: `Authenticated ${res.data.user.email} via Gateway`,
@@ -637,7 +694,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: false, error: offlineMsg };
     },
-    [appendActivity, firebaseEnabled, hydrateFromGateway, pushToast]
+    [appendActivity, firebaseEnabled, hydrateFromGateway, pushToast, restoreUserCache]
   );
 
   const resetPassword = useCallback(
@@ -808,7 +865,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       branch = "main",
       commitPolicy: CommitPolicy = "pr-review",
       maintenanceMode: MaintenanceMode = "replace-fix",
-      scheduleTimes: string[] = ["09:00"]
+      scheduleTimes: string[] = ["09:00"],
+      customPrompt = ""
     ): Promise<{ ok: boolean; error?: string }> => {
       const tzOffset = new Date().getTimezoneOffset();
       if (envMode === "gateway" && session?.accessToken) {
@@ -818,6 +876,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           branch,
           commitPolicy,
           maintenanceMode,
+          customPrompt,
           scheduleTimes,
           scheduleTzOffset: tzOffset,
         });
@@ -849,6 +908,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         enabled: true,
         commitPolicy,
         maintenanceMode,
+        customPrompt,
         scheduleCron: "0 9 * * *",
         scheduleTimes,
         scheduleTzOffset: tzOffset,
@@ -880,6 +940,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       repoId: string,
       patch: {
         maintenanceMode?: MaintenanceMode;
+        customPrompt?: string;
         commitPolicy?: CommitPolicy;
         scheduleTimes?: string[];
         enabled?: boolean;
@@ -901,7 +962,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             prev.map((r) => (r.id === repoId ? res.data!.repo : r))
           );
           pushToast({
-            title: "Schedule & Style Updated",
+            title: "Repo Rule & Schedule Updated",
             detail: res.data.repo.fullName,
             tone: "success",
           });
@@ -921,6 +982,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       enabled?: boolean;
       commitPolicy?: CommitPolicy;
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       scheduleTimes?: string[];
     }) => {
       const tzOffset = new Date().getTimezoneOffset();
@@ -1780,6 +1842,7 @@ github.com/om-maurya`,
       generatePairingToken,
       commandOpen,
       setCommandOpen,
+      isHydrating,
       repos,
       addManagedRepo,
       enableAllRepos,
@@ -1840,6 +1903,7 @@ github.com/om-maurya`,
       pairingToken,
       generatePairingToken,
       commandOpen,
+      isHydrating,
       repos,
       addManagedRepo,
       enableAllRepos,

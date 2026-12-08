@@ -20,14 +20,51 @@ function commentPrefixFor(filePath: string): string {
   return "//";
 }
 
+function sanitizeCustomPrompt(customPrompt?: string): string {
+  return String(customPrompt || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 600);
+}
+
+function isProductionSafeRule(customPrompt: string): boolean {
+  return /(prod|production|don'?t break|do not break|no break|effect|safe|logic check|non-?breaking|review only|comment only)/i.test(
+    customPrompt
+  );
+}
+
+function buildAnalysisPrompt(
+  category: string,
+  filePath: string,
+  content: string,
+  customPrompt?: string
+): string {
+  const safeRule = sanitizeCustomPrompt(customPrompt);
+  const ruleBlock = safeRule
+    ? `\nUser Custom Rule & Guardrail (MUST FOLLOW STRICTLY):\n"${safeRule}"\nIf the user specifies this is a production project or forbids breaking changes, make ONLY minimal, strictly non-breaking improvements or clear review comments without changing public exports, routes, or runtime contracts.`
+    : "";
+  return `You are a strict senior code maintainer for ${category} repositories.
+Inspect file "${filePath}". Find ONE concrete bug, logic/edge-case risk, performance issue, React hook leak, or missing documentation.${ruleBlock}
+Return ONLY valid JSON with keys: "summary", "reason", "commitMessage", "patchedContent".
+Code:\n${content.slice(0, 3500)}`;
+}
+
 function applyMaintenanceMode(
   mode: MaintenanceMode,
   filePath: string,
   original: string,
-  result: CodeAnalysisResult
+  result: CodeAnalysisResult,
+  customPrompt?: string
 ): CodeAnalysisResult {
+  const safeRule = sanitizeCustomPrompt(customPrompt);
+  const ruleSuffix = safeRule ? ` | Rule: ${safeRule.slice(0, 120)}` : "";
   if (mode === "replace-fix" || result.patchedContent === original) {
-    return result;
+    return safeRule
+      ? {
+          ...result,
+          reason: `${result.reason}${ruleSuffix}`,
+        }
+      : result;
   }
 
   const prefix = commentPrefixFor(filePath);
@@ -38,6 +75,7 @@ function applyMaintenanceMode(
         : `${prefix} [Cadence Suggestion] ${result.summary}\n${prefix} Why: ${result.reason}\n${original}`;
     return {
       ...result,
+      reason: `${result.reason}${ruleSuffix}`,
       issueFound: commented !== original,
       patchedContent: commented,
       commitMessage: `docs(review): add inline suggestion comment in ${filePath}`,
@@ -63,6 +101,7 @@ function applyMaintenanceMode(
     const combined = diffOut.join("\n");
     return {
       ...result,
+      reason: `${result.reason}${ruleSuffix}`,
       issueFound: combined !== original,
       patchedContent: combined,
       commitMessage: `refactor(safe): comment old code and add fix in ${filePath}`,
@@ -75,9 +114,11 @@ function applyMaintenanceMode(
     `### Automated Review: \`${filePath}\``,
     `- **Summary:** ${result.summary}`,
     `- **Details:** ${result.reason}`,
+    ...(safeRule ? [`- **Applied Rule:** ${safeRule}`] : []),
   ].join("\n");
   return {
     ...result,
+    reason: `${result.reason}${ruleSuffix}`,
     issueFound: true,
     patchedContent: noteBlock,
     commitMessage: `docs(readme): add maintenance review notes for ${filePath}`,
@@ -136,14 +177,26 @@ function deterministicRuleAnalyze(
   category: string,
   filePath: string,
   content: string,
-  requestedModel: string
+  requestedModel: string,
+  customPrompt?: string
 ): CodeAnalysisResult {
+  const safeRule = sanitizeCustomPrompt(customPrompt);
+  const strictSafe = isProductionSafeRule(safeRule);
   let patched = content;
   let summary = "";
   let reason = "";
   let commitMessage = "";
 
-  if (
+  if (strictSafe && /(comment only|sirf comment|review only|no code change)/i.test(safeRule)) {
+    const prefix = commentPrefixFor(filePath);
+    patched = filePath.endsWith(".md")
+      ? `<!-- Cadence Logic Audit: verified against custom production rule -->\n${content}`
+      : `${prefix} [Cadence Logic Audit] Checked under production-safe rule: ${safeRule.slice(0, 100)}\n${content}`;
+    summary = `Production-safe logic check note added in ${filePath}`;
+    reason = `Followed custom rule prompt without altering executable code.`;
+    commitMessage = `docs(${category}): production-safe logic check in ${filePath}`;
+  } else if (
+    !strictSafe &&
     category === "leetcode" &&
     /for\s*\(.*\)\s*\{[\s\S]*for\s*\(.*\)\s*\{/.test(content) &&
     content.includes("twoSum")
@@ -233,15 +286,13 @@ async function tryOllamaAnalyze(
   category: string,
   filePath: string,
   content: string,
-  model: string
+  model: string,
+  customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
-    const prompt = `You are a strict senior code maintainer for ${category} repositories.
-Inspect file "${filePath}". Find ONE concrete bug, performance issue, React hook leak, or missing Big-O documentation.
-Return ONLY valid JSON with keys: "summary", "reason", "commitMessage", "patchedContent".
-Code:\n${content.slice(0, 3500)}`;
+    const prompt = buildAnalysisPrompt(category, filePath, content, customPrompt);
 
     const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/generate`, {
       method: "POST",
@@ -285,7 +336,8 @@ Code:\n${content.slice(0, 3500)}`;
 async function tryCloudGroqAnalyze(
   category: string,
   filePath: string,
-  content: string
+  content: string,
+  customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
   if (!SLM_CONFIG.groqApiKey) return null;
   try {
@@ -304,7 +356,7 @@ async function tryCloudGroqAnalyze(
         messages: [
           {
             role: "user",
-            content: `Analyze ${category} file ${filePath} and return JSON {"summary","reason","commitMessage","patchedContent"}:\n${content.slice(0, 3500)}`,
+            content: buildAnalysisPrompt(category, filePath, content, customPrompt),
           },
         ],
       }),
@@ -341,7 +393,8 @@ async function tryCloudGroqAnalyze(
 async function tryCloudGeminiAnalyze(
   category: string,
   filePath: string,
-  content: string
+  content: string,
+  customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
   if (!SLM_CONFIG.geminiApiKey) return null;
   try {
@@ -358,7 +411,7 @@ async function tryCloudGeminiAnalyze(
             {
               parts: [
                 {
-                  text: `Analyze ${category} file ${filePath} and return JSON {"summary","reason","commitMessage","patchedContent"}:\n${content.slice(0, 3500)}`,
+                  text: buildAnalysisPrompt(category, filePath, content, customPrompt),
                 },
               ],
             },
@@ -402,10 +455,12 @@ export async function analyzeCodeWithRouter(params: {
   content: string;
   model?: string;
   maintenanceMode?: MaintenanceMode;
+  customPrompt?: string;
   allowCloudFallback?: boolean;
 }): Promise<CodeAnalysisResult> {
   const model = params.model || SLM_CONFIG.defaultModel;
   const mode = params.maintenanceMode || "replace-fix";
+  const customPrompt = sanitizeCustomPrompt(params.customPrompt);
   const skipLocalOllama =
     Boolean(process.env.VERCEL || process.env.VERCEL_ENV) &&
     !process.env.OLLAMA_URL;
@@ -416,29 +471,32 @@ export async function analyzeCodeWithRouter(params: {
         params.category,
         params.filePath,
         params.content,
-        model
+        model,
+        customPrompt
       );
   if (ollamaResult) {
-    return applyMaintenanceMode(mode, params.filePath, params.content, ollamaResult);
+    return applyMaintenanceMode(mode, params.filePath, params.content, ollamaResult, customPrompt);
   }
 
   if (params.allowCloudFallback !== false) {
     const groqResult = await tryCloudGroqAnalyze(
       params.category,
       params.filePath,
-      params.content
+      params.content,
+      customPrompt
     );
     if (groqResult) {
-      return applyMaintenanceMode(mode, params.filePath, params.content, groqResult);
+      return applyMaintenanceMode(mode, params.filePath, params.content, groqResult, customPrompt);
     }
 
     const cloudResult = await tryCloudGeminiAnalyze(
       params.category,
       params.filePath,
-      params.content
+      params.content,
+      customPrompt
     );
     if (cloudResult) {
-      return applyMaintenanceMode(mode, params.filePath, params.content, cloudResult);
+      return applyMaintenanceMode(mode, params.filePath, params.content, cloudResult, customPrompt);
     }
   }
 
@@ -446,7 +504,8 @@ export async function analyzeCodeWithRouter(params: {
     params.category,
     params.filePath,
     params.content,
-    model
+    model,
+    customPrompt
   );
-  return applyMaintenanceMode(mode, params.filePath, params.content, astResult);
+  return applyMaintenanceMode(mode, params.filePath, params.content, astResult, customPrompt);
 }

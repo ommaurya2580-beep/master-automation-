@@ -179,6 +179,7 @@ export function addGitHubRepo(
       | "inline-comments"
       | "comment-replacement"
       | "readme-only";
+    customPrompt?: string;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
   }
@@ -201,6 +202,7 @@ export function updateGitHubRepo(
       | "inline-comments"
       | "comment-replacement"
       | "readme-only";
+    customPrompt?: string;
     scheduleCron?: string;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
@@ -226,6 +228,7 @@ export function bulkUpdateGitHubRepos(
       | "inline-comments"
       | "comment-replacement"
       | "readme-only";
+    customPrompt?: string;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
   }

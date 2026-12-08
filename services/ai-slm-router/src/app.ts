@@ -7,16 +7,21 @@ export function buildSlmRouterApp(): FastifyInstance {
 
   app.get("/health", async () => {
     let ollamaOnline = false;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 500);
-      const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/tags`, {
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      ollamaOnline = res.ok;
-    } catch {
-      ollamaOnline = false;
+    const skipOllamaProbe =
+      Boolean(process.env.VERCEL || process.env.VERCEL_ENV) &&
+      !process.env.OLLAMA_URL;
+    if (!skipOllamaProbe) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 500);
+        const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/tags`, {
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        ollamaOnline = res.ok;
+      } catch {
+        ollamaOnline = false;
+      }
     }
 
     return {
@@ -65,6 +70,7 @@ export function buildSlmRouterApp(): FastifyInstance {
       content?: string;
       model?: string;
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       allowCloudFallback?: boolean;
     };
   }>("/analyze-code", async (req, reply) => {
@@ -74,6 +80,7 @@ export function buildSlmRouterApp(): FastifyInstance {
       content,
       model,
       maintenanceMode,
+      customPrompt,
       allowCloudFallback,
     } = req.body || {};
     if (!filePath || typeof content !== "string") {
@@ -88,6 +95,7 @@ export function buildSlmRouterApp(): FastifyInstance {
       content,
       model,
       maintenanceMode,
+      customPrompt,
       allowCloudFallback,
     });
     return result;

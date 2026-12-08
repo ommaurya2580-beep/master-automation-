@@ -188,6 +188,7 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
       maintenanceMode: "readme-only",
       commitPolicy: "direct-commit",
       scheduleTimes: ["09:00", "21:30"],
+      customPrompt: "Production project: do NOT break runtime behavior",
     }),
   });
   assert.equal(bulkAliceRes.status, 200);
@@ -195,6 +196,10 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const aliceSecret = bulkAliceJson.repos.find((r) => r.fullName === "alice/secret-saas-repo");
   assert.equal(aliceSecret.maintenanceMode, "readme-only");
   assert.equal(aliceSecret.commitPolicy, "direct-commit");
+  assert.equal(
+    aliceSecret.customPrompt,
+    "Production project: do NOT break runtime behavior"
+  );
   assert.deepEqual(aliceSecret.scheduleTimes, ["09:00", "21:30"]);
 
   const scanReadmeRes = await fetch(`${gwBase}/api/v1/github/repos/scan`, {
@@ -211,6 +216,11 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const scannedAliceRepo = scanReadmeJson.repos.find((r) => r.id === aliceSecret.id);
   assert.equal(scannedAliceRepo.latestPatch.filePath, "README.md");
   assert.ok(scannedAliceRepo.latestPatch.patchedContent.includes("cadence-audit:start"));
+  assert.ok(
+    scannedAliceRepo.latestPatch.patchedContent.includes(
+      "Production project: do NOT break runtime behavior"
+    )
+  );
 
   const bobReposAfterBulkRes = await fetch(`${gwBase}/api/v1/github/repos`, {
     headers: { authorization: `Bearer ${bobToken}` },

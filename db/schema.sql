@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS managed_repos (
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   commit_policy TEXT NOT NULL DEFAULT 'pr-review',
   maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix',
+  custom_prompt TEXT NOT NULL DEFAULT '',
   schedule_cron TEXT NOT NULL DEFAULT '0 9 * * *',
   schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb,
   schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
@@ -104,3 +105,8 @@ CREATE TABLE IF NOT EXISTS copilot_pairing_tokens (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix';
+ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT '';
+ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
+ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;

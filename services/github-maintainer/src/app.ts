@@ -86,6 +86,12 @@ function buildLineDiff(
   return out.slice(-40);
 }
 
+function sanitizeCustomPrompt(value: unknown): string {
+  return typeof value === "string"
+    ? value.replace(/\s+/g, " ").trim().slice(0, 600)
+    : "";
+}
+
 function stripInternal(repo: ManagedRepoRecord) {
   const { sampleSource: _s, userId: _u, ...publicFields } = repo;
   return publicFields;
@@ -317,6 +323,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       branch?: string;
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       scheduleCron?: string;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
@@ -346,6 +353,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       enabled: true,
       commitPolicy: req.body?.commitPolicy || "pr-review",
       maintenanceMode: req.body?.maintenanceMode || "replace-fix",
+      customPrompt: sanitizeCustomPrompt(req.body?.customPrompt),
       scheduleCron: req.body?.scheduleCron || "0 9 * * *",
       scheduleTimes,
       scheduleTzOffset:
@@ -382,6 +390,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       enabled?: boolean;
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       scheduleCron?: string;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
@@ -395,6 +404,9 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       ...(req.body?.commitPolicy ? { commitPolicy: req.body.commitPolicy } : {}),
       ...(req.body?.maintenanceMode
         ? { maintenanceMode: req.body.maintenanceMode }
+        : {}),
+      ...(typeof req.body?.customPrompt === "string"
+        ? { customPrompt: sanitizeCustomPrompt(req.body.customPrompt) }
         : {}),
       ...(req.body?.scheduleCron ? { scheduleCron: req.body.scheduleCron } : {}),
       ...(Array.isArray(req.body?.scheduleTimes)
@@ -419,6 +431,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       enabled?: boolean;
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
+      customPrompt?: string;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
     };
@@ -431,6 +444,9 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       ...(req.body?.commitPolicy ? { commitPolicy: req.body.commitPolicy } : {}),
       ...(req.body?.maintenanceMode
         ? { maintenanceMode: req.body.maintenanceMode }
+        : {}),
+      ...(typeof req.body?.customPrompt === "string"
+        ? { customPrompt: sanitizeCustomPrompt(req.body.customPrompt) }
         : {}),
       ...(Array.isArray(req.body?.scheduleTimes)
         ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
@@ -505,6 +521,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
               content,
               model,
               maintenanceMode: mode,
+              customPrompt: repo.customPrompt || "",
             }),
           });
           if (slmRes.ok) {

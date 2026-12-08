@@ -54,8 +54,27 @@ const MAINTENANCE_MODES = [
   },
 ];
 
+const RULE_PRESETS = [
+  {
+    label: "Production-Safe",
+    prompt:
+      "Production project: do NOT break app routes, UI, or runtime behavior. Only safe non-breaking improvements.",
+  },
+  {
+    label: "Logic Check Only",
+    prompt:
+      "Check logic bugs and edge cases carefully without altering working flows.",
+  },
+  {
+    label: "Comments Only",
+    prompt:
+      "Only add helpful review comments or documentation notes; do not alter runtime code.",
+  },
+];
+
 export default function GitHubStudioPage() {
   const {
+    isHydrating,
     repos,
     remoteGitHubRepos,
     loadRemoteGitHubRepos,
@@ -81,6 +100,7 @@ export default function GitHubStudioPage() {
     "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
   >("replace-fix");
   const [newRepoTimes, setNewRepoTimes] = useState<string[]>(["09:00"]);
+  const [newRepoPrompt, setNewRepoPrompt] = useState("");
   const [savingManualRepo, setSavingManualRepo] = useState(false);
   const [importingRepoName, setImportingRepoName] = useState<string | null>(null);
   const [loadingRemoteRepos, setLoadingRemoteRepos] = useState(false);
@@ -91,12 +111,15 @@ export default function GitHubStudioPage() {
   const [scanningRepo, setScanningRepo] = useState(false);
   const [approvingRepoId, setApprovingRepoId] = useState<string | null>(null);
   const [newScheduleTime, setNewScheduleTime] = useState("18:00");
+  const [repoPromptDrafts, setRepoPromptDrafts] = useState<Record<string, string>>({});
+  const [savingRepoPrompt, setSavingRepoPrompt] = useState(false);
   const [bulkMode, setBulkMode] = useState<
     "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
   >("replace-fix");
   const [bulkPolicy, setBulkPolicy] = useState<CommitPolicy>("pr-review");
   const [bulkTimes, setBulkTimes] = useState<string[]>(["09:00", "21:00"]);
   const [bulkTimeInput, setBulkTimeInput] = useState("14:00");
+  const [bulkPrompt, setBulkPrompt] = useState("");
   const [applyingBulk, setApplyingBulk] = useState(false);
 
   const filteredRepos = useMemo(() => {
@@ -108,6 +131,10 @@ export default function GitHubStudioPage() {
     () => repos.find((r) => r.id === selectedId) ?? filteredRepos[0] ?? repos[0],
     [filteredRepos, repos, selectedId]
   );
+
+  const activeRepoPromptValue = activeRepo
+    ? repoPromptDrafts[activeRepo.id] ?? activeRepo.customPrompt ?? ""
+    : "";
 
   const handleAddRepo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,12 +148,14 @@ export default function GitHubStudioPage() {
       newRepoBranch.trim() || "main",
       newRepoPolicy,
       newRepoMode,
-      newRepoTimes
+      newRepoTimes,
+      newRepoPrompt.trim()
     );
     setSavingManualRepo(false);
     if (res.ok) {
       setStatusBanner({ type: "success", text: `Successfully Added ${target}` });
       setNewRepoName("");
+      setNewRepoPrompt("");
       setShowAddRepo(false);
     } else {
       setStatusBanner({
@@ -177,12 +206,33 @@ export default function GitHubStudioPage() {
       maintenanceMode: bulkMode,
       commitPolicy: bulkPolicy,
       scheduleTimes: bulkTimes,
+      ...(bulkPrompt.trim() ? { customPrompt: bulkPrompt.trim() } : {}),
     });
+    if (bulkPrompt.trim()) {
+      setRepoPromptDrafts({});
+    }
     setApplyingBulk(false);
     setStatusBanner({
       type: "success",
       text: `Updated settings across all ${repos.length} repositories`,
     });
+  };
+
+  const handleSaveRepoPrompt = async () => {
+    if (!activeRepo) return;
+    setSavingRepoPrompt(true);
+    try {
+      await updateRepoConfig(activeRepo.id, {
+        customPrompt: activeRepoPromptValue.trim(),
+      });
+      setRepoPromptDrafts((prev) => {
+        const next = { ...prev };
+        delete next[activeRepo.id];
+        return next;
+      });
+    } finally {
+      setSavingRepoPrompt(false);
+    }
   };
 
   const handleScan = async (repoId?: string) => {
@@ -458,12 +508,20 @@ export default function GitHubStudioPage() {
                 className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
               />
             </div>
+            <div>
+              <input
+                value={newRepoPrompt}
+                onChange={(e) => setNewRepoPrompt(e.target.value)}
+                placeholder="Optional custom rule prompt (e.g. Production project: don't break app, check logic only)"
+                className="w-full rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
           </form>
         </Panel>
       )}
 
       {/* Simple Outside Bulk Settings Bar (All Repos at Once) */}
-      <Panel className="p-3.5">
+      <Panel className="p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-[12px] font-semibold text-ink">
@@ -544,6 +602,25 @@ export default function GitHubStudioPage() {
             {applyingBulk ? "Applying..." : "Apply to All Repos"}
           </button>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            aria-label="Bulk custom rule prompt"
+            value={bulkPrompt}
+            onChange={(e) => setBulkPrompt(e.target.value)}
+            placeholder="Custom rule for all repos (e.g. Production app: don't break routes/UI, only check logic safely)"
+            className="flex-1 min-w-[240px] rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none focus:border-ink"
+          />
+          {RULE_PRESETS.map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              onClick={() => setBulkPrompt(preset.prompt)}
+              className="rounded border border-line bg-canvas px-2 py-1 text-[11px] text-muted hover:text-ink"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
       </Panel>
 
       {/* Category Filter Strip */}
@@ -580,6 +657,12 @@ export default function GitHubStudioPage() {
               Cron
             </span>
           </div>
+          {isHydrating && filteredRepos.length === 0 && (
+            <div className="flex items-center gap-2 px-4 py-6 text-[12px] text-muted">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Syncing your repositories...
+            </div>
+          )}
           {filteredRepos.map((repo) => {
             const selected = activeRepo?.id === repo.id;
             return (
@@ -766,6 +849,56 @@ export default function GitHubStudioPage() {
                       </button>
                     </div>
                   </div>
+                </div>
+              </div>
+
+              {/* Per-Repo Custom Rule Prompt */}
+              <div className="border-b border-line pb-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                    Custom Rule Prompt (AI Guardrail)
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {RULE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          setRepoPromptDrafts((prev) => ({
+                            ...prev,
+                            [activeRepo.id]: preset.prompt,
+                          }))
+                        }
+                        className="rounded border border-line bg-canvas px-2 py-0.5 text-[10px] text-muted hover:text-ink"
+                      >
+                        + {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={activeRepoPromptValue}
+                    onChange={(e) =>
+                      setRepoPromptDrafts((prev) => ({
+                        ...prev,
+                        [activeRepo.id]: e.target.value,
+                      }))
+                    }
+                    placeholder="e.g. This is a production project — check logic safely, never break running app behavior"
+                    className="flex-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingRepoPrompt}
+                    onClick={handleSaveRepoPrompt}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-60"
+                  >
+                    {savingRepoPrompt && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    Save Rule
+                  </button>
                 </div>
               </div>
 

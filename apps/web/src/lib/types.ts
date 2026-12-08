@@ -24,6 +24,7 @@ export interface ManagedRepo {
   enabled: boolean;
   commitPolicy: CommitPolicy;
   maintenanceMode?: MaintenanceMode;
+  customPrompt?: string;
   scheduleCron: string;
   scheduleTimes?: string[];
   scheduleTzOffset?: number;
