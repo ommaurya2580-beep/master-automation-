@@ -54,7 +54,10 @@ async function probeService(
   const start = Date.now();
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 700);
+    const timer = setTimeout(
+      () => controller.abort(),
+      process.env.VERCEL ? 4000 : 1200
+    );
     const res = await fetch(url, { signal: controller.signal });
     clearTimeout(timer);
     return {
@@ -116,19 +119,29 @@ async function proxyRequest(
       method: req.method,
       headers,
       body: hasBody ? JSON.stringify(req.body) : undefined,
+      redirect: "manual",
     });
-    const text = await res.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { raw: text };
+    const contentType = res.headers.get("content-type") || "";
+    const location = res.headers.get("location");
+    if (location) {
+      reply.header("location", location);
     }
-    return reply.code(res.status).send(parsed);
+    const text = await res.text();
+    if (contentType.includes("application/json")) {
+      try {
+        return reply.code(res.status).send(JSON.parse(text));
+      } catch {
+        return reply.code(res.status).send({ raw: text });
+      }
+    }
+    if (contentType) {
+      reply.header("content-type", contentType);
+    }
+    return reply.code(res.status).send(text);
   } catch {
     return reply.code(503).send({
       error: `${serviceLabel} is currently offline`,
-      target: targetBase,
+      service: serviceLabel,
     });
   }
 }
