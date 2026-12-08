@@ -8,6 +8,7 @@
     "gateway": {
       "root": "gateway",
       "framework": "fastify",
+      "entrypoint": "src/server.ts",
       "bindings": [
         {
           "type": "service",
@@ -43,15 +44,18 @@
     },
     "auth-vault": {
       "root": "services/auth-vault",
-      "framework": "fastify"
+      "framework": "fastify",
+      "entrypoint": "src/server.ts"
     },
     "ai-slm-router": {
       "root": "services/ai-slm-router",
-      "framework": "fastify"
+      "framework": "fastify",
+      "entrypoint": "src/server.ts"
     },
     "github-maintainer": {
       "root": "services/github-maintainer",
       "framework": "fastify",
+      "entrypoint": "src/server.ts",
       "bindings": [
         {
           "type": "service",
@@ -70,6 +74,7 @@
     "jobs-resume-mailer": {
       "root": "services/jobs-resume-mailer",
       "framework": "fastify",
+      "entrypoint": "src/server.ts",
       "bindings": [
         {
           "type": "service",
@@ -87,7 +92,8 @@
     },
     "apply-copilot-runner": {
       "root": "services/apply-copilot-runner",
-      "framework": "fastify"
+      "framework": "fastify",
+      "entrypoint": "src/server.ts"
     }
   },
   "rewrites": [
