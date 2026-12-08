@@ -22,6 +22,52 @@ function buildVaultUrl(subPath: string): string {
   return new URL(subPath.replace(/^\/+/, ""), base).toString();
 }
 
+function signOAuthState(
+  payload: Record<string, unknown>,
+  secret: string
+): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", secret)
+    .update(data)
+    .digest("base64url");
+  return `${data}.${sig}`;
+}
+
+function verifyOAuthState<T>(state: string, secret: string): T | null {
+  const parts = state.split(".");
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expected = crypto
+    .createHmac("sha256", secret)
+    .update(data)
+    .digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(data, "base64url").toString("utf8")
+    ) as T & { exp?: number };
+    if (typeof parsed.exp === "number" && Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) =>
+    ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[ch] || ch
+  );
+}
+
 export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   const app = Fastify({ logger: false });
   const repoStore = createGitHubRepository(dataFile || GITHUB_CONFIG.dataFile);
@@ -37,6 +83,15 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     const hdr = headers["x-user-id"];
     return typeof hdr === "string" && hdr.trim() ? hdr.trim() : "usr_01_om_maurya";
   };
+
+  app.addHook("preHandler", async (req, reply) => {
+    const fwd = req.headers["x-user-id"];
+    if (typeof fwd === "string" && fwd.trim()) {
+      if (req.headers["x-internal-secret"] !== GITHUB_CONFIG.internalSecret) {
+        return reply.code(401).send({ error: "Untrusted forwarded user header" });
+      }
+    }
+  });
 
   app.get("/", async () => ({
     service: "github-maintainer",
@@ -64,13 +119,15 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         });
       }
       const userId = getUserId(req.headers);
-      const state = Buffer.from(
-        JSON.stringify({
+      const state = signOAuthState(
+        {
           userId,
           nonce: crypto.randomBytes(8).toString("hex"),
           redirectUri: req.query.redirectUri || "",
-        })
-      ).toString("base64url");
+          exp: Date.now() + 15 * 60_000,
+        },
+        GITHUB_CONFIG.internalSecret
+      );
 
       const callbackUrl = req.query.redirectUri || "";
       const url = new URL("https://github.com/login/oauth/authorize");
@@ -94,15 +151,14 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         return reply.code(400).send({ error: "Missing OAuth code/state/client" });
       }
 
-      let userId = "usr_01_om_maurya";
-      try {
-        const parsed = JSON.parse(
-          Buffer.from(state, "base64url").toString("utf8")
-        ) as { userId?: string };
-        if (parsed.userId) userId = parsed.userId;
-      } catch {
-        return reply.code(400).send({ error: "Invalid OAuth state" });
+      const parsedState = verifyOAuthState<{ userId?: string }>(
+        state,
+        GITHUB_CONFIG.internalSecret
+      );
+      if (!parsedState?.userId) {
+        return reply.code(400).send({ error: "Invalid or expired OAuth state" });
       }
+      const userId = parsedState.userId;
 
       const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
         method: "POST",
@@ -148,7 +204,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       return reply
         .type("text/html")
         .send(
-          `<html><body style="font-family:sans-serif;padding:24px;"><h3>GitHub Connected (${ghUser.login || "OK"})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'github'},'*');window.close();}</script></body></html>`
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>GitHub Connected (${escapeHtml(ghUser.login || "OK")})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'github'},'*');window.close();}</script></body></html>`
         );
     }
   );

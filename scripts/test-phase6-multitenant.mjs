@@ -56,12 +56,48 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const aliceAuth = await regAlice.json();
   const aliceToken = aliceAuth.accessToken;
 
-  // 1b. Security check: direct x-user-id spoofing on auth-vault without internal secret must fail (401)
+  // 1b. Security check: direct x-user-id spoofing across all services without internal secret must fail (401)
   const authBase = GATEWAY_CONFIG.services.authVault;
   const spoofRes = await fetch(`${authBase}/vault/credentials`, {
     headers: { "x-user-id": aliceAuth.user.id },
   });
   assert.equal(spoofRes.status, 401);
+
+  const spoofGh = await fetch(`${GATEWAY_CONFIG.services.github}/repos`, {
+    headers: { "x-user-id": aliceAuth.user.id },
+  });
+  assert.equal(spoofGh.status, 401);
+
+  const spoofJobs = await fetch(`${GATEWAY_CONFIG.services.jobsMail}/roles`, {
+    headers: { "x-user-id": aliceAuth.user.id },
+  });
+  assert.equal(spoofJobs.status, 401);
+
+  const spoofCop = await fetch(`${GATEWAY_CONFIG.services.copilot}/applications`, {
+    headers: { "x-user-id": aliceAuth.user.id },
+  });
+  assert.equal(spoofCop.status, 401);
+
+  // 1b-2. Security check: unsigned/forged OAuth state must be rejected (400)
+  process.env.GITHUB_CLIENT_ID = "test_gh_id";
+  process.env.GITHUB_CLIENT_SECRET = "test_gh_secret";
+  process.env.GOOGLE_CLIENT_ID = "test_google_id";
+  process.env.GOOGLE_CLIENT_SECRET = "test_google_secret";
+  const forgedState = Buffer.from(
+    JSON.stringify({ userId: aliceAuth.user.id })
+  ).toString("base64url");
+  const badGhOauth = await fetch(
+    `${gwBase}/api/v1/github/oauth/callback?code=fake&state=${forgedState}`
+  );
+  assert.equal(badGhOauth.status, 400);
+  const badMailOauth = await fetch(
+    `${gwBase}/api/v1/mail/oauth/callback?code=fake&state=${forgedState}`
+  );
+  assert.equal(badMailOauth.status, 400);
+  delete process.env.GITHUB_CLIENT_ID;
+  delete process.env.GITHUB_CLIENT_SECRET;
+  delete process.env.GOOGLE_CLIENT_ID;
+  delete process.env.GOOGLE_CLIENT_SECRET;
 
   // 1c. Auth verify + refresh token via gateway must succeed
   const verifyRes = await fetch(`${gwBase}/api/v1/auth/verify`, {

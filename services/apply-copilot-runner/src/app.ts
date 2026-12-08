@@ -17,6 +17,15 @@ export function buildCopilotApp(dataFile?: string): FastifyInstance {
     return typeof hdr === "string" && hdr.trim() ? hdr.trim() : "usr_01_om_maurya";
   };
 
+  app.addHook("preHandler", async (req, reply) => {
+    const fwd = req.headers["x-user-id"];
+    if (typeof fwd === "string" && fwd.trim()) {
+      if (req.headers["x-internal-secret"] !== COPILOT_CONFIG.internalSecret) {
+        return reply.code(401).send({ error: "Untrusted forwarded user header" });
+      }
+    }
+  });
+
   app.get("/", async () => ({
     service: "apply-copilot-runner",
     status: "healthy",

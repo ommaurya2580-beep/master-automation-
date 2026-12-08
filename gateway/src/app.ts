@@ -484,13 +484,15 @@ export function buildGatewayApp(): FastifyInstance {
 
   // Daily Cloud Cron Orchestrator (secured by CRON_SECRET)
   app.post("/api/v1/cron/daily", async (req, reply) => {
-    const auth = req.headers.authorization;
-    if (auth !== `Bearer ${GATEWAY_CONFIG.cronSecret}`) {
+    const expected = `Bearer ${GATEWAY_CONFIG.cronSecret}`;
+    const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    const aHash = crypto.createHash("sha256").update(auth).digest();
+    const bHash = crypto.createHash("sha256").update(expected).digest();
+    if (!crypto.timingSafeEqual(aHash, bHash)) {
       return reply.code(401).send({ error: "Invalid CRON_SECRET" });
     }
 
-    const internalSecret =
-      process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1";
+    const internalSecret = GATEWAY_CONFIG.internalSecret;
     let userIds: string[] = ["usr_01_om_maurya"];
 
     try {
@@ -521,6 +523,7 @@ export function buildGatewayApp(): FastifyInstance {
             headers: {
               "content-type": "application/json",
               "x-user-id": uid,
+              "x-internal-secret": internalSecret,
             },
             body: JSON.stringify({ autoCommit: true }),
           }
@@ -535,7 +538,11 @@ export function buildGatewayApp(): FastifyInstance {
           joinServiceUrl(GATEWAY_CONFIG.services.jobsMail, "/discover"),
           {
             method: "POST",
-            headers: { "content-type": "application/json", "x-user-id": uid },
+            headers: {
+              "content-type": "application/json",
+              "x-user-id": uid,
+              "x-internal-secret": internalSecret,
+            },
             body: JSON.stringify({}),
           }
         );
@@ -543,7 +550,11 @@ export function buildGatewayApp(): FastifyInstance {
           joinServiceUrl(GATEWAY_CONFIG.services.jobsMail, "/send-batch"),
           {
             method: "POST",
-            headers: { "content-type": "application/json", "x-user-id": uid },
+            headers: {
+              "content-type": "application/json",
+              "x-user-id": uid,
+              "x-internal-secret": internalSecret,
+            },
             body: JSON.stringify({ dailyCap: 15 }),
           }
         );
