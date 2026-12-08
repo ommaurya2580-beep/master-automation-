@@ -4,7 +4,7 @@
   "private": true,
   "main": "dist/server.js",
   "scripts": {
-    "build": "tsc",
+    "compile": "tsc",
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
     "test": "node --test test/auth-vault.test.mjs"
