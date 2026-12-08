@@ -1,10 +1,88 @@
 import { SLM_CONFIG } from "./config.js";
 
+export type MaintenanceMode =
+  | "replace-fix"
+  | "inline-comments"
+  | "comment-replacement"
+  | "readme-only";
+
 export interface DiffLine {
   type: "context" | "removed" | "added";
   lineNumberOld?: number;
   lineNumberNew?: number;
   content: string;
+}
+
+function commentPrefixFor(filePath: string): string {
+  if (filePath.endsWith(".py") || filePath.endsWith(".sh") || filePath.endsWith(".yml")) {
+    return "#";
+  }
+  return "//";
+}
+
+function applyMaintenanceMode(
+  mode: MaintenanceMode,
+  filePath: string,
+  original: string,
+  result: CodeAnalysisResult
+): CodeAnalysisResult {
+  if (mode === "replace-fix" || result.patchedContent === original) {
+    return result;
+  }
+
+  const prefix = commentPrefixFor(filePath);
+  if (mode === "inline-comments") {
+    const commented =
+      filePath.endsWith(".md")
+        ? `<!-- Cadence Suggestion: ${result.summary} (${result.reason}) -->\n${original}`
+        : `${prefix} [Cadence Suggestion] ${result.summary}\n${prefix} Why: ${result.reason}\n${original}`;
+    return {
+      ...result,
+      issueFound: commented !== original,
+      patchedContent: commented,
+      commitMessage: `docs(review): add inline suggestion comment in ${filePath}`,
+      lines: buildDiffLines(original, commented),
+    };
+  }
+
+  if (mode === "comment-replacement") {
+    const oldLines = original.replace(/\r\n/g, "\n").split("\n");
+    const newLines = result.patchedContent.replace(/\r\n/g, "\n").split("\n");
+    const diffOut: string[] = [];
+    const removedPreview = oldLines
+      .filter((l, idx) => newLines[idx] !== l)
+      .slice(0, 8)
+      .map((l) => `${prefix} [Old] ${l}`);
+    if (removedPreview.length > 0 && !filePath.endsWith(".md")) {
+      diffOut.push(`${prefix} [Cadence Fix] ${result.summary}`);
+      diffOut.push(...removedPreview);
+      diffOut.push(...newLines);
+    } else {
+      diffOut.push(`${prefix} [Cadence Fix] ${result.summary}`, ...newLines);
+    }
+    const combined = diffOut.join("\n");
+    return {
+      ...result,
+      issueFound: combined !== original,
+      patchedContent: combined,
+      commitMessage: `refactor(safe): comment old code and add fix in ${filePath}`,
+      lines: buildDiffLines(original, combined),
+    };
+  }
+
+  // readme-only mode formats an audit note snippet; caller applies it to README.md
+  const noteBlock = [
+    `### Automated Review: \`${filePath}\``,
+    `- **Summary:** ${result.summary}`,
+    `- **Details:** ${result.reason}`,
+  ].join("\n");
+  return {
+    ...result,
+    issueFound: true,
+    patchedContent: noteBlock,
+    commitMessage: `docs(readme): add maintenance review notes for ${filePath}`,
+    lines: buildDiffLines("", noteBlock),
+  };
 }
 
 export interface CodeAnalysisResult {
@@ -323,9 +401,11 @@ export async function analyzeCodeWithRouter(params: {
   filePath: string;
   content: string;
   model?: string;
+  maintenanceMode?: MaintenanceMode;
   allowCloudFallback?: boolean;
 }): Promise<CodeAnalysisResult> {
   const model = params.model || SLM_CONFIG.defaultModel;
+  const mode = params.maintenanceMode || "replace-fix";
   const skipLocalOllama =
     Boolean(process.env.VERCEL || process.env.VERCEL_ENV) &&
     !process.env.OLLAMA_URL;
@@ -338,7 +418,9 @@ export async function analyzeCodeWithRouter(params: {
         params.content,
         model
       );
-  if (ollamaResult) return ollamaResult;
+  if (ollamaResult) {
+    return applyMaintenanceMode(mode, params.filePath, params.content, ollamaResult);
+  }
 
   if (params.allowCloudFallback !== false) {
     const groqResult = await tryCloudGroqAnalyze(
@@ -346,20 +428,25 @@ export async function analyzeCodeWithRouter(params: {
       params.filePath,
       params.content
     );
-    if (groqResult) return groqResult;
+    if (groqResult) {
+      return applyMaintenanceMode(mode, params.filePath, params.content, groqResult);
+    }
 
     const cloudResult = await tryCloudGeminiAnalyze(
       params.category,
       params.filePath,
       params.content
     );
-    if (cloudResult) return cloudResult;
+    if (cloudResult) {
+      return applyMaintenanceMode(mode, params.filePath, params.content, cloudResult);
+    }
   }
 
-  return deterministicRuleAnalyze(
+  const astResult = deterministicRuleAnalyze(
     params.category,
     params.filePath,
     params.content,
     model
   );
+  return applyMaintenanceMode(mode, params.filePath, params.content, astResult);
 }

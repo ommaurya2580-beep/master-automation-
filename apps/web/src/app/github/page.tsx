@@ -6,10 +6,12 @@ import {
   Clock,
   GitBranch,
   GitPullRequest,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
   Terminal,
+  X,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
 import {
@@ -29,6 +31,29 @@ const CATEGORIES: { value: "all" | RepoCategory; label: string }[] = [
   { value: "fullstack", label: "Fullstack Sweep" },
 ];
 
+const MAINTENANCE_MODES = [
+  {
+    value: "replace-fix" as const,
+    label: "Replace Code",
+    desc: "Fix issues directly in code",
+  },
+  {
+    value: "inline-comments" as const,
+    label: "Suggestion Comments",
+    desc: "Only add review comments above issues",
+  },
+  {
+    value: "comment-replacement" as const,
+    label: "Comment + Fix",
+    desc: "Keep old code as [Old] comment & add fix below",
+  },
+  {
+    value: "readme-only" as const,
+    label: "README.md Only",
+    desc: "Only update README.md notes (no source changes)",
+  },
+];
+
 export default function GitHubStudioPage() {
   const {
     repos,
@@ -39,6 +64,8 @@ export default function GitHubStudioPage() {
     enableAllRepos,
     toggleRepoEnabled,
     updateRepoPolicy,
+    updateRepoConfig,
+    bulkUpdateAllRepos,
     runRepoScan,
     approveRepoPatch,
   } = useApp();
@@ -50,6 +77,27 @@ export default function GitHubStudioPage() {
   const [newRepoCat, setNewRepoCat] = useState<RepoCategory>("fullstack");
   const [newRepoBranch, setNewRepoBranch] = useState("main");
   const [newRepoPolicy, setNewRepoPolicy] = useState<CommitPolicy>("pr-review");
+  const [newRepoMode, setNewRepoMode] = useState<
+    "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
+  >("replace-fix");
+  const [newRepoTimes, setNewRepoTimes] = useState<string[]>(["09:00"]);
+  const [savingManualRepo, setSavingManualRepo] = useState(false);
+  const [importingRepoName, setImportingRepoName] = useState<string | null>(null);
+  const [loadingRemoteRepos, setLoadingRemoteRepos] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: "loading" | "success" | "error";
+    text: string;
+  } | null>(null);
+  const [scanningRepo, setScanningRepo] = useState(false);
+  const [approvingRepoId, setApprovingRepoId] = useState<string | null>(null);
+  const [newScheduleTime, setNewScheduleTime] = useState("18:00");
+  const [bulkMode, setBulkMode] = useState<
+    "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
+  >("replace-fix");
+  const [bulkPolicy, setBulkPolicy] = useState<CommitPolicy>("pr-review");
+  const [bulkTimes, setBulkTimes] = useState<string[]>(["09:00", "21:00"]);
+  const [bulkTimeInput, setBulkTimeInput] = useState("14:00");
+  const [applyingBulk, setApplyingBulk] = useState(false);
 
   const filteredRepos = useMemo(() => {
     if (categoryFilter === "all") return repos;
@@ -63,15 +111,106 @@ export default function GitHubStudioPage() {
 
   const handleAddRepo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newRepoName.includes("/")) return;
-    await addManagedRepo(
-      newRepoName.trim(),
+    const target = newRepoName.trim();
+    if (!target.includes("/")) return;
+    setSavingManualRepo(true);
+    setStatusBanner({ type: "loading", text: `Importing ${target}...` });
+    const res = await addManagedRepo(
+      target,
       newRepoCat,
       newRepoBranch.trim() || "main",
-      newRepoPolicy
+      newRepoPolicy,
+      newRepoMode,
+      newRepoTimes
     );
-    setNewRepoName("");
-    setShowAddRepo(false);
+    setSavingManualRepo(false);
+    if (res.ok) {
+      setStatusBanner({ type: "success", text: `Successfully Added ${target}` });
+      setNewRepoName("");
+      setShowAddRepo(false);
+    } else {
+      setStatusBanner({
+        type: "error",
+        text: res.error || `Could not add ${target}`,
+      });
+    }
+  };
+
+  const handleLoadRemoteRepos = async () => {
+    setLoadingRemoteRepos(true);
+    setStatusBanner({ type: "loading", text: "Loading your GitHub repositories..." });
+    try {
+      await loadRemoteGitHubRepos();
+      setStatusBanner(null);
+    } finally {
+      setLoadingRemoteRepos(false);
+    }
+  };
+
+  const handleImportRemoteRepo = async (
+    fullName: string,
+    guessedCat: RepoCategory,
+    defaultBranch: string
+  ) => {
+    setImportingRepoName(fullName);
+    setStatusBanner({ type: "loading", text: `Importing ${fullName}...` });
+    const res = await addManagedRepo(fullName, guessedCat, defaultBranch, "pr-review");
+    setImportingRepoName(null);
+    if (res.ok) {
+      setStatusBanner({ type: "success", text: `Successfully Added ${fullName}` });
+    } else {
+      setStatusBanner({
+        type: "error",
+        text: res.error || `Could not import ${fullName}`,
+      });
+    }
+  };
+
+  const handleBulkApplyAll = async () => {
+    setApplyingBulk(true);
+    setStatusBanner({
+      type: "loading",
+      text: `Updating all ${repos.length} repositories...`,
+    });
+    await bulkUpdateAllRepos({
+      enabled: true,
+      maintenanceMode: bulkMode,
+      commitPolicy: bulkPolicy,
+      scheduleTimes: bulkTimes,
+    });
+    setApplyingBulk(false);
+    setStatusBanner({
+      type: "success",
+      text: `Updated settings across all ${repos.length} repositories`,
+    });
+  };
+
+  const handleScan = async (repoId?: string) => {
+    setScanningRepo(true);
+    try {
+      await runRepoScan(repoId);
+    } finally {
+      setScanningRepo(false);
+    }
+  };
+
+  const handleApprove = async (repoId: string) => {
+    setApprovingRepoId(repoId);
+    try {
+      await approveRepoPatch(repoId);
+    } finally {
+      setApprovingRepoId(null);
+    }
+  };
+
+  const toggleActiveRepoTime = async (time: string, add: boolean) => {
+    if (!activeRepo) return;
+    const current = activeRepo.scheduleTimes?.length ? activeRepo.scheduleTimes : ["09:00"];
+    const next = add
+      ? Array.from(new Set([...current, time])).sort()
+      : current.filter((t) => t !== time);
+    if (next.length === 0) return;
+    await updateRepoConfig(activeRepo.id, { scheduleTimes: next });
   };
 
   return (
@@ -89,11 +228,16 @@ export default function GitHubStudioPage() {
               Connect GitHub
             </button>
             <button
-              onClick={loadRemoteGitHubRepos}
-              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
+              onClick={handleLoadRemoteRepos}
+              disabled={loadingRemoteRepos}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors disabled:opacity-60"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Import My Repos
+              {loadingRemoteRepos ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {loadingRemoteRepos ? "Loading..." : "Import My Repos"}
             </button>
             <button
               onClick={() => setShowAddRepo((p) => !p)}
@@ -107,18 +251,52 @@ export default function GitHubStudioPage() {
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Enable All-Repo Sweep
+              Enable All
             </button>
             <button
-              onClick={() => runRepoScan()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 transition-opacity"
+              onClick={() => handleScan()}
+              disabled={scanningRepo}
+              className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 transition-opacity disabled:opacity-60"
             >
-              <Play className="h-3.5 w-3.5" />
-              Run Daily Scan Now
+              {scanningRepo ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {scanningRepo ? "Scanning..." : "Run Scan Now"}
             </button>
           </>
         }
       />
+
+      {statusBanner && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-[12px] font-medium ${
+            statusBanner.type === "success"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+              : statusBanner.type === "error"
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                : "border-line bg-subtle text-ink"
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {statusBanner.type === "loading" && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            )}
+            {statusBanner.type === "success" && (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            )}
+            {statusBanner.text}
+          </span>
+          <button
+            onClick={() => setStatusBanner(null)}
+            aria-label="Dismiss status"
+            className="text-muted hover:text-ink"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {remoteGitHubRepos.length > 0 && (
         <Panel className="p-4 space-y-2.5">
@@ -127,28 +305,39 @@ export default function GitHubStudioPage() {
               Your GitHub Repositories ({remoteGitHubRepos.length})
             </span>
             <span className="font-mono text-[11px] text-muted">
-              Click any repo to enable daily maintenance
+              Click any repo to import for daily maintenance
             </span>
           </div>
           <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto">
             {remoteGitHubRepos.map((rr) => {
               const alreadyAdded = repos.some((r) => r.fullName === rr.fullName);
+              const isImporting = importingRepoName === rr.fullName;
               const langLower = (rr.language || "").toLowerCase();
-              const guessedCat: RepoCategory = langLower.includes("typescript") || langLower.includes("javascript")
-                ? "javascript"
-                : "fullstack";
+              const guessedCat: RepoCategory =
+                langLower.includes("typescript") || langLower.includes("javascript")
+                  ? "javascript"
+                  : "fullstack";
               return (
                 <button
                   key={rr.id}
-                  disabled={alreadyAdded}
+                  disabled={alreadyAdded || isImporting}
                   onClick={() =>
-                    addManagedRepo(rr.fullName, guessedCat, rr.defaultBranch, "pr-review")
+                    handleImportRemoteRepo(rr.fullName, guessedCat, rr.defaultBranch)
                   }
                   className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1 font-mono text-[11px] text-ink hover:bg-subtle disabled:opacity-50"
                 >
-                  <Plus className="h-3 w-3" />
-                  {rr.fullName}
-                  {rr.language ? ` (${rr.language})` : ""}
+                  {isImporting ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : alreadyAdded ? (
+                    <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                  ) : (
+                    <Plus className="h-3 w-3" />
+                  )}
+                  {isImporting
+                    ? `Importing ${rr.fullName}...`
+                    : alreadyAdded
+                      ? `${rr.fullName} (Added)`
+                      : `${rr.fullName}${rr.language ? ` (${rr.language})` : ""}`}
                 </button>
               );
             })}
@@ -158,66 +347,204 @@ export default function GitHubStudioPage() {
 
       {showAddRepo && (
         <Panel className="p-4">
-          <form
-            onSubmit={handleAddRepo}
-            className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end"
-          >
-            <div className="sm:col-span-4">
-              <label className="block text-[11px] font-medium text-muted">
-                Repository (owner/name)
-              </label>
+          <form onSubmit={handleAddRepo} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end">
+              <div className="sm:col-span-4">
+                <label className="block text-[11px] font-medium text-muted">
+                  Repository (owner/name)
+                </label>
+                <input
+                  value={newRepoName}
+                  onChange={(e) => setNewRepoName(e.target.value)}
+                  placeholder="ommaurya2580-beep/master-automation-"
+                  required
+                  className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-muted">
+                  Category
+                </label>
+                <select
+                  value={newRepoCat}
+                  onChange={(e) => setNewRepoCat(e.target.value as RepoCategory)}
+                  className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
+                >
+                  <option value="leetcode">LeetCode DSA</option>
+                  <option value="javascript">JavaScript</option>
+                  <option value="react">React</option>
+                  <option value="fullstack">Fullstack Sweep</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-muted">
+                  Branch
+                </label>
+                <input
+                  value={newRepoBranch}
+                  onChange={(e) => setNewRepoBranch(e.target.value)}
+                  className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-muted">
+                  Commit Style
+                </label>
+                <select
+                  value={newRepoMode}
+                  onChange={(e) =>
+                    setNewRepoMode(e.target.value as typeof newRepoMode)
+                  }
+                  className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
+                >
+                  {MAINTENANCE_MODES.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2 flex items-center gap-2">
+                <select
+                  value={newRepoPolicy}
+                  onChange={(e) => setNewRepoPolicy(e.target.value as CommitPolicy)}
+                  className="flex-1 rounded border border-line bg-canvas px-2 py-1.5 text-[12px] text-ink outline-none"
+                >
+                  <option value="pr-review">Open PR</option>
+                  <option value="direct-commit">Direct</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={savingManualRepo}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-60"
+                >
+                  {savingManualRepo && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  {savingManualRepo ? "Adding..." : "Save"}
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+              <span>Daily Commit Times:</span>
+              {newRepoTimes.map((t) => (
+                <span
+                  key={t}
+                  className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-ink"
+                >
+                  {t}
+                  {newRepoTimes.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNewRepoTimes((prev) => prev.filter((x) => x !== t))
+                      }
+                      className="text-muted hover:text-ink"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              ))}
               <input
-                value={newRepoName}
-                onChange={(e) => setNewRepoName(e.target.value)}
-                placeholder="ommaurya2580-beep/master-automation-"
-                required
-                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+                type="time"
+                defaultValue="18:00"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val && !newRepoTimes.includes(val)) {
+                    setNewRepoTimes((prev) => [...prev, val].sort());
+                  }
+                }}
+                className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
               />
-            </div>
-            <div className="sm:col-span-3">
-              <label className="block text-[11px] font-medium text-muted">
-                Category
-              </label>
-              <select
-                value={newRepoCat}
-                onChange={(e) => setNewRepoCat(e.target.value as RepoCategory)}
-                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
-              >
-                <option value="leetcode">LeetCode DSA</option>
-                <option value="javascript">JavaScript</option>
-                <option value="react">React</option>
-                <option value="fullstack">Fullstack Sweep</option>
-              </select>
-            </div>
-            <div className="sm:col-span-2">
-              <label className="block text-[11px] font-medium text-muted">
-                Branch
-              </label>
-              <input
-                value={newRepoBranch}
-                onChange={(e) => setNewRepoBranch(e.target.value)}
-                className="mt-1 w-full rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
-              />
-            </div>
-            <div className="sm:col-span-3 flex items-center gap-2">
-              <select
-                value={newRepoPolicy}
-                onChange={(e) => setNewRepoPolicy(e.target.value as CommitPolicy)}
-                className="flex-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none"
-              >
-                <option value="pr-review">Open PR</option>
-                <option value="direct-commit">Direct Commit</option>
-              </select>
-              <button
-                type="submit"
-                className="shrink-0 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
-              >
-                Save
-              </button>
             </div>
           </form>
         </Panel>
       )}
+
+      {/* Simple Outside Bulk Settings Bar (All Repos at Once) */}
+      <Panel className="p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-[12px] font-semibold text-ink">
+              All Repos Setup:
+            </span>
+            <select
+              aria-label="Bulk commit style"
+              value={bulkMode}
+              onChange={(e) => setBulkMode(e.target.value as typeof bulkMode)}
+              className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
+            >
+              {MAINTENANCE_MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Bulk commit policy"
+              value={bulkPolicy}
+              onChange={(e) => setBulkPolicy(e.target.value as CommitPolicy)}
+              className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
+            >
+              <option value="pr-review">Open PR</option>
+              <option value="direct-commit">Direct Commit</option>
+            </select>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted">Times:</span>
+              {bulkTimes.map((t) => (
+                <span
+                  key={t}
+                  className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
+                >
+                  {t}
+                  {bulkTimes.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBulkTimes((prev) => prev.filter((x) => x !== t))
+                      }
+                      className="text-muted hover:text-ink"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              ))}
+              <input
+                type="time"
+                value={bulkTimeInput}
+                onChange={(e) => setBulkTimeInput(e.target.value)}
+                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (bulkTimeInput && !bulkTimes.includes(bulkTimeInput)) {
+                    setBulkTimes((prev) => [...prev, bulkTimeInput].sort());
+                  }
+                }}
+                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle"
+              >
+                + Time
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={applyingBulk || repos.length === 0}
+            onClick={handleBulkApplyAll}
+            className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+          >
+            {applyingBulk ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            )}
+            {applyingBulk ? "Applying..." : "Apply to All Repos"}
+          </button>
+        </div>
+      </Panel>
 
       {/* Category Filter Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -285,7 +612,7 @@ export default function GitHubStudioPage() {
                     />
                   </div>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between">
+                <div className="mt-2.5 flex items-center justify-between gap-2">
                   <StatusBadge
                     label={
                       repo.latestPatch.status === "pending-review"
@@ -300,8 +627,10 @@ export default function GitHubStudioPage() {
                         : "success"
                     }
                   />
-                  <span className="font-mono text-[11px] tabular-nums text-muted">
-                    {repo.scheduleCron}
+                  <span className="font-mono text-[10px] tabular-nums text-muted truncate">
+                    {repo.scheduleTimes?.length
+                      ? repo.scheduleTimes.join(", ")
+                      : repo.scheduleCron}
                   </span>
                 </div>
               </div>
@@ -361,6 +690,85 @@ export default function GitHubStudioPage() {
                 </div>
               </div>
 
+              {/* Commit Style & Daily Schedule Times */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-b border-line pb-4">
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                    Maintenance Style
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-1.5">
+                    {MAINTENANCE_MODES.map((m) => {
+                      const active =
+                        (activeRepo.maintenanceMode ?? "replace-fix") === m.value;
+                      return (
+                        <button
+                          key={m.value}
+                          type="button"
+                          title={m.desc}
+                          onClick={() =>
+                            updateRepoConfig(activeRepo.id, {
+                              maintenanceMode: m.value,
+                            })
+                          }
+                          className={`rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                            active
+                              ? "border-ink bg-ink text-canvas"
+                              : "border-line bg-canvas text-ink hover:bg-subtle"
+                          }`}
+                        >
+                          <div className="text-[11px] font-medium">{m.label}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                    Daily Commit Times
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {(activeRepo.scheduleTimes?.length
+                      ? activeRepo.scheduleTimes
+                      : ["09:00"]
+                    ).map((t) => (
+                      <span
+                        key={t}
+                        className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
+                      >
+                        <Clock className="h-3 w-3 text-muted" />
+                        {t}
+                        {(activeRepo.scheduleTimes?.length ?? 1) > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => toggleActiveRepoTime(t, false)}
+                            aria-label={`Remove ${t}`}
+                            className="text-muted hover:text-ink"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                    <div className="inline-flex items-center gap-1">
+                      <input
+                        type="time"
+                        value={newScheduleTime}
+                        onChange={(e) => setNewScheduleTime(e.target.value)}
+                        className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleActiveRepoTime(newScheduleTime, true)}
+                        className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
+                      >
+                        + Add
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Active Maintenance Rules */}
               <div>
                 <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
@@ -413,20 +821,32 @@ export default function GitHubStudioPage() {
                 </span>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => runRepoScan(activeRepo.id)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
+                    onClick={() => handleScan(activeRepo.id)}
+                    disabled={scanningRepo}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Re-scan File
+                    {scanningRepo ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {scanningRepo ? "Scanning..." : "Re-scan File"}
                   </button>
                   <button
-                    onClick={() => approveRepoPatch(activeRepo.id)}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
+                    onClick={() => handleApprove(activeRepo.id)}
+                    disabled={approvingRepoId === activeRepo.id}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-60"
                   >
-                    <GitPullRequest className="h-3.5 w-3.5" />
-                    {activeRepo.commitPolicy === "pr-review"
-                      ? "Approve & Open PR"
-                      : "Approve & Push Commit"}
+                    {approvingRepoId === activeRepo.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <GitPullRequest className="h-3.5 w-3.5" />
+                    )}
+                    {approvingRepoId === activeRepo.id
+                      ? "Pushing..."
+                      : activeRepo.commitPolicy === "pr-review"
+                        ? "Approve & Open PR"
+                        : "Approve & Push Commit"}
                   </button>
                 </div>
               </div>

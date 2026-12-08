@@ -4,12 +4,87 @@ import { GITHUB_CONFIG } from "./config.js";
 import {
   commitOrOpenPrOnGitHub,
   fetchRepoCandidateFile,
+  fetchRepoReadmeFile,
   fetchUserGitHubPat,
   isValidGitHubSlug,
   listUserGitHubRepos,
 } from "./github-client.js";
 import { createGitHubRepository } from "./pg-store.js";
-import { type ManagedRepoRecord } from "./store.js";
+import { type MaintenanceMode, type ManagedRepoRecord } from "./store.js";
+
+function sanitizeScheduleTimes(times?: unknown): string[] {
+  if (!Array.isArray(times)) return ["09:00"];
+  const valid = Array.from(
+    new Set(
+      times
+        .map((t) => String(t).trim())
+        .filter((t) => /^\d{2}:\d{2}$/.test(t))
+    )
+  ).slice(0, 8);
+  return valid.length > 0 ? valid : ["09:00"];
+}
+
+function isRepoScheduledNow(repo: ManagedRepoRecord): boolean {
+  const times = sanitizeScheduleTimes(repo.scheduleTimes);
+  const tzOffsetMin =
+    typeof repo.scheduleTzOffset === "number" ? repo.scheduleTzOffset : -330;
+  // Convert UTC now to user's local clock time (offset = UTC - local in minutes)
+  const localNow = new Date(Date.now() - tzOffsetMin * 60_000);
+  const currentMin = localNow.getUTCHours() * 60 + localNow.getUTCMinutes();
+  return times.some((slot) => {
+    const [hh, mm] = slot.split(":").map(Number);
+    const slotMin = hh * 60 + mm;
+    const diff = Math.abs(currentMin - slotMin);
+    return diff <= 30 || 1440 - diff <= 30;
+  });
+}
+
+function spliceReadmeAuditSection(existing: string, noteBlock: string): string {
+  const startMarker = "<!-- cadence-audit:start -->";
+  const endMarker = "<!-- cadence-audit:end -->";
+  const block = `${startMarker}\n## Cadence Maintenance Notes\n${noteBlock}\n${endMarker}`;
+  const startIdx = existing.indexOf(startMarker);
+  const endIdx = existing.indexOf(endMarker);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    return (
+      existing.slice(0, startIdx) +
+      block +
+      existing.slice(endIdx + endMarker.length)
+    );
+  }
+  const base = existing.trimEnd();
+  return `${base ? `${base}\n\n` : ""}${block}\n`;
+}
+
+function buildLineDiff(
+  oldText: string,
+  newText: string
+): ManagedRepoRecord["latestPatch"]["lines"] {
+  const oldLines = oldText.replace(/\r\n/g, "\n").split("\n");
+  const newLines = newText.replace(/\r\n/g, "\n").split("\n");
+  const out: ManagedRepoRecord["latestPatch"]["lines"] = [];
+  let i = 0;
+  let j = 0;
+  while (i < oldLines.length || j < newLines.length) {
+    if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
+      out.push({
+        type: "context",
+        lineNumberOld: i + 1,
+        lineNumberNew: j + 1,
+        content: oldLines[i],
+      });
+      i += 1;
+      j += 1;
+    } else if (i < oldLines.length) {
+      out.push({ type: "removed", lineNumberOld: i + 1, content: oldLines[i] });
+      i += 1;
+    } else if (j < newLines.length) {
+      out.push({ type: "added", lineNumberNew: j + 1, content: newLines[j] });
+      j += 1;
+    }
+  }
+  return out.slice(-40);
+}
 
 function stripInternal(repo: ManagedRepoRecord) {
   const { sampleSource: _s, userId: _u, ...publicFields } = repo;
@@ -241,7 +316,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       category?: "leetcode" | "javascript" | "react" | "fullstack";
       branch?: string;
       commitPolicy?: "pr-review" | "direct-commit";
+      maintenanceMode?: MaintenanceMode;
       scheduleCron?: string;
+      scheduleTimes?: string[];
+      scheduleTzOffset?: number;
     };
   }>("/repos", async (req, reply) => {
     const userId = getUserId(req.headers);
@@ -258,6 +336,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       return reply.code(409).send({ error: "Repository already added" });
     }
     const category = req.body?.category || "fullstack";
+    const scheduleTimes = sanitizeScheduleTimes(req.body?.scheduleTimes);
     const repo: ManagedRepoRecord = {
       id: `repo-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       userId,
@@ -266,7 +345,13 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       branch: req.body?.branch || "main",
       enabled: true,
       commitPolicy: req.body?.commitPolicy || "pr-review",
+      maintenanceMode: req.body?.maintenanceMode || "replace-fix",
       scheduleCron: req.body?.scheduleCron || "0 9 * * *",
+      scheduleTimes,
+      scheduleTzOffset:
+        typeof req.body?.scheduleTzOffset === "number"
+          ? req.body.scheduleTzOffset
+          : -330,
       lastCommitAt: "Pending first scan",
       lastCommitSha: "-------",
       openIssuesDetected: 1,
@@ -296,7 +381,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     Body: {
       enabled?: boolean;
       commitPolicy?: "pr-review" | "direct-commit";
+      maintenanceMode?: MaintenanceMode;
       scheduleCron?: string;
+      scheduleTimes?: string[];
+      scheduleTzOffset?: number;
     };
   }>("/repos/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
@@ -305,7 +393,16 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         ? { enabled: req.body.enabled }
         : {}),
       ...(req.body?.commitPolicy ? { commitPolicy: req.body.commitPolicy } : {}),
+      ...(req.body?.maintenanceMode
+        ? { maintenanceMode: req.body.maintenanceMode }
+        : {}),
       ...(req.body?.scheduleCron ? { scheduleCron: req.body.scheduleCron } : {}),
+      ...(Array.isArray(req.body?.scheduleTimes)
+        ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
+        : {}),
+      ...(typeof req.body?.scheduleTzOffset === "number"
+        ? { scheduleTzOffset: req.body.scheduleTzOffset }
+        : {}),
     });
     if (!updated) return reply.code(404).send({ error: "Repo not found" });
     return { repo: stripInternal(updated) };
@@ -317,16 +414,53 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     return { repos: repos.map(stripInternal) };
   });
 
-  app.post<{ Body: { repoId?: string; model?: string; autoCommit?: boolean } }>(
+  app.post<{
+    Body: {
+      enabled?: boolean;
+      commitPolicy?: "pr-review" | "direct-commit";
+      maintenanceMode?: MaintenanceMode;
+      scheduleTimes?: string[];
+      scheduleTzOffset?: number;
+    };
+  }>("/repos/bulk-update", async (req) => {
+    const userId = getUserId(req.headers);
+    const repos = await repoStore.bulkUpdateForUser(userId, {
+      ...(typeof req.body?.enabled === "boolean"
+        ? { enabled: req.body.enabled }
+        : {}),
+      ...(req.body?.commitPolicy ? { commitPolicy: req.body.commitPolicy } : {}),
+      ...(req.body?.maintenanceMode
+        ? { maintenanceMode: req.body.maintenanceMode }
+        : {}),
+      ...(Array.isArray(req.body?.scheduleTimes)
+        ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
+        : {}),
+      ...(typeof req.body?.scheduleTzOffset === "number"
+        ? { scheduleTzOffset: req.body.scheduleTzOffset }
+        : {}),
+    });
+    return { repos: repos.map(stripInternal) };
+  });
+
+  app.post<{
+    Body: {
+      repoId?: string;
+      model?: string;
+      autoCommit?: boolean;
+      scheduledOnly?: boolean;
+    };
+  }>(
     "/repos/scan",
     async (req) => {
       const userId = getUserId(req.headers);
-      const { repoId, model, autoCommit } = req.body || {};
+      const { repoId, model, autoCommit, scheduledOnly } = req.body || {};
       const pat = await fetchUserGitHubPat(userId);
       const repos = await repoStore.listForUser(userId);
       const targets = repoId
         ? repos.filter((r) => r.id === repoId)
-        : repos.filter((r) => r.enabled);
+        : repos.filter(
+            (r) => r.enabled && (!scheduledOnly || isRepoScheduledNow(r))
+          );
 
       const results = [];
       for (const repo of targets) {
@@ -357,6 +491,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           lines: ManagedRepoRecord["latestPatch"]["lines"];
         };
 
+        const mode = repo.maintenanceMode || "replace-fix";
         try {
           const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
             ? GITHUB_CONFIG.slmRouterUrl
@@ -369,6 +504,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
               filePath,
               content,
               model,
+              maintenanceMode: mode,
             }),
           });
           if (slmRes.ok) {
@@ -383,6 +519,24 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             patchedContent: content,
             slmModel: model || "ast-local-fallback",
             lines: repo.latestPatch.lines,
+          };
+        }
+
+        if (mode === "readme-only") {
+          const readmeInfo = pat
+            ? await fetchRepoReadmeFile(pat, repo.fullName, repo.branch)
+            : { filePath: "README.md", content: `# ${repo.fullName}\n` };
+          const nextReadme = spliceReadmeAuditSection(
+            readmeInfo.content,
+            analysis.patchedContent
+          );
+          filePath = readmeInfo.filePath;
+          remoteSha = readmeInfo.sha;
+          analysis = {
+            ...analysis,
+            summary: `README.md: ${analysis.summary}`,
+            patchedContent: nextReadme,
+            lines: buildLineDiff(readmeInfo.content, nextReadme),
           };
         }
 

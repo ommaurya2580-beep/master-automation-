@@ -154,6 +154,37 @@ export async function fetchRepoCandidateFile(
   }
 }
 
+export async function fetchRepoReadmeFile(
+  pat: string,
+  fullName: string,
+  branch: string
+): Promise<{ filePath: string; content: string; sha?: string }> {
+  if (!isValidGitHubSlug(fullName)) {
+    return { filePath: "README.md", content: `# ${fullName}\n` };
+  }
+  for (const candidate of ["README.md", "readme.md"]) {
+    try {
+      const res = await fetch(
+        `https://api.github.com/repos/${fullName}/contents/${candidate}?ref=${encodeURIComponent(branch)}`,
+        { headers: ghHeaders(pat) }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { content?: string; sha?: string };
+        if (data.content) {
+          return {
+            filePath: candidate,
+            content: Buffer.from(data.content, "base64").toString("utf8"),
+            sha: data.sha,
+          };
+        }
+      }
+    } catch {
+      // Try next README candidate
+    }
+  }
+  return { filePath: "README.md", content: `# ${fullName}\n` };
+}
+
 export async function commitOrOpenPrOnGitHub(params: {
   pat: string;
   fullName: string;

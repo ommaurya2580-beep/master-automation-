@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 
+export type MaintenanceMode =
+  | "replace-fix"
+  | "inline-comments"
+  | "comment-replacement"
+  | "readme-only";
+
 export interface DiffLine {
   type: "context" | "removed" | "added";
   lineNumberOld?: number;
@@ -16,7 +22,10 @@ export interface ManagedRepoRecord {
   branch: string;
   enabled: boolean;
   commitPolicy: "pr-review" | "direct-commit";
+  maintenanceMode: MaintenanceMode;
   scheduleCron: string;
+  scheduleTimes: string[];
+  scheduleTzOffset: number;
   lastCommitAt: string;
   lastCommitSha: string;
   openIssuesDetected: number;
@@ -44,7 +53,10 @@ const DEFAULT_REPOS: Omit<ManagedRepoRecord, "userId">[] = [
     branch: "main",
     enabled: true,
     commitPolicy: "direct-commit",
+    maintenanceMode: "replace-fix",
     scheduleCron: "0 9 * * *",
+    scheduleTimes: ["09:00"],
+    scheduleTzOffset: -330,
     lastCommitAt: "Today, 09:04 IST",
     lastCommitSha: "a4f9c12",
     openIssuesDetected: 3,
@@ -93,7 +105,10 @@ const DEFAULT_REPOS: Omit<ManagedRepoRecord, "userId">[] = [
     branch: "main",
     enabled: true,
     commitPolicy: "pr-review",
+    maintenanceMode: "inline-comments",
     scheduleCron: "30 21 * * *",
+    scheduleTimes: ["21:30"],
+    scheduleTzOffset: -330,
     lastCommitAt: "Yesterday, 21:31 IST",
     lastCommitSha: "e92b710",
     openIssuesDetected: 2,
@@ -129,7 +144,10 @@ const DEFAULT_REPOS: Omit<ManagedRepoRecord, "userId">[] = [
     branch: "develop",
     enabled: true,
     commitPolicy: "direct-commit",
+    maintenanceMode: "comment-replacement",
     scheduleCron: "0 18 * * *",
+    scheduleTimes: ["18:00"],
+    scheduleTzOffset: -330,
     lastCommitAt: "Today, 18:02 IST",
     lastCommitSha: "71d04cc",
     openIssuesDetected: 1,
@@ -165,7 +183,10 @@ const DEFAULT_REPOS: Omit<ManagedRepoRecord, "userId">[] = [
     branch: "main",
     enabled: true,
     commitPolicy: "pr-review",
+    maintenanceMode: "readme-only",
     scheduleCron: "0 22 * * *",
+    scheduleTimes: ["22:00"],
+    scheduleTzOffset: -330,
     lastCommitAt: "Connected",
     lastCommitSha: "fb00db0",
     openIssuesDetected: 1,
@@ -258,6 +279,24 @@ export class RepoStore {
     const refreshed = this.read();
     refreshed.repos = refreshed.repos.map((r) =>
       r.userId === userId ? { ...r, enabled: true } : r
+    );
+    this.write(refreshed);
+    return refreshed.repos.filter((r) => r.userId === userId);
+  }
+
+  bulkUpdateForUser(
+    userId: string,
+    patch: Partial<
+      Pick<
+        ManagedRepoRecord,
+        "enabled" | "commitPolicy" | "maintenanceMode" | "scheduleTimes" | "scheduleTzOffset" | "scheduleCron"
+      >
+    >
+  ): ManagedRepoRecord[] {
+    this.listForUser(userId);
+    const refreshed = this.read();
+    refreshed.repos = refreshed.repos.map((r) =>
+      r.userId === userId ? { ...r, ...patch } : r
     );
     this.write(refreshed);
     return refreshed.repos.filter((r) => r.userId === userId);

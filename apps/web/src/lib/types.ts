@@ -3,6 +3,11 @@ export type EnvironmentMode = "sandbox" | "gateway";
 
 export type RepoCategory = "leetcode" | "javascript" | "react" | "fullstack";
 export type CommitPolicy = "pr-review" | "direct-commit";
+export type MaintenanceMode =
+  | "replace-fix"
+  | "inline-comments"
+  | "comment-replacement"
+  | "readme-only";
 
 export interface RepoDiffLine {
   type: "context" | "removed" | "added";
@@ -18,7 +23,10 @@ export interface ManagedRepo {
   branch: string;
   enabled: boolean;
   commitPolicy: CommitPolicy;
+  maintenanceMode?: MaintenanceMode;
   scheduleCron: string;
+  scheduleTimes?: string[];
+  scheduleTzOffset?: number;
   lastCommitAt: string;
   lastCommitSha: string;
   openIssuesDetected: number;

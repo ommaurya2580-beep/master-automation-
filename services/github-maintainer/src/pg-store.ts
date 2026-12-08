@@ -13,6 +13,15 @@ export interface IRepoRepository {
     patch: Partial<ManagedRepoRecord>
   ): Promise<ManagedRepoRecord | null>;
   enableAllForUser(userId: string): Promise<ManagedRepoRecord[]>;
+  bulkUpdateForUser(
+    userId: string,
+    patch: Partial<
+      Pick<
+        ManagedRepoRecord,
+        "enabled" | "commitPolicy" | "maintenanceMode" | "scheduleTimes" | "scheduleTzOffset" | "scheduleCron"
+      >
+    >
+  ): Promise<ManagedRepoRecord[]>;
 }
 
 export function createGitHubRepository(dataFile: string): IRepoRepository {
@@ -34,6 +43,9 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       },
       async enableAllForUser(userId) {
         return jsonStore.enableAllForUser(userId);
+      },
+      async bulkUpdateForUser(userId, patch) {
+        return jsonStore.bulkUpdateForUser(userId, patch);
       },
     };
   }
@@ -64,11 +76,14 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
   });
   pool.on("error", () => {});
 
+  const knownUsers = new Set<string>();
   async function ensureUserRow(userId: string) {
+    if (knownUsers.has(userId)) return;
     await pool.query(
       `INSERT INTO users (id, email, name, role) VALUES ($1, $2, 'Developer', 'user') ON CONFLICT (id) DO NOTHING`,
       [userId, `${userId}@firebase.local`]
     ).catch(() => undefined);
+    knownUsers.add(userId);
   }
 
   let initPromise: Promise<void> | null = null;
@@ -92,7 +107,10 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         branch TEXT NOT NULL DEFAULT 'main',
         enabled BOOLEAN NOT NULL DEFAULT TRUE,
         commit_policy TEXT NOT NULL DEFAULT 'pr-review',
+        maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix',
         schedule_cron TEXT NOT NULL DEFAULT '0 9 * * *',
+        schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb,
+        schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
         last_commit_at TEXT NOT NULL DEFAULT 'Pending scan',
         last_commit_sha TEXT NOT NULL DEFAULT '-------',
         open_issues_detected INTEGER NOT NULL DEFAULT 0,
@@ -103,6 +121,9 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, id)
       );
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix';
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
     `)
         .then(() => undefined)
         .catch((err) => {
@@ -114,6 +135,11 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
   }
 
   function mapRow(row: Record<string, unknown>): ManagedRepoRecord {
+    const rawTimes = row.schedule_times;
+    const scheduleTimes =
+      Array.isArray(rawTimes) && rawTimes.length > 0
+        ? rawTimes.map(String)
+        : ["09:00"];
     return {
       id: String(row.id),
       userId: String(row.user_id),
@@ -122,7 +148,13 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       branch: String(row.branch),
       enabled: Boolean(row.enabled),
       commitPolicy: row.commit_policy as ManagedRepoRecord["commitPolicy"],
+      maintenanceMode:
+        (row.maintenance_mode as ManagedRepoRecord["maintenanceMode"]) ||
+        "replace-fix",
       scheduleCron: String(row.schedule_cron),
+      scheduleTimes,
+      scheduleTzOffset:
+        typeof row.schedule_tz_offset === "number" ? row.schedule_tz_offset : -330,
       lastCommitAt: String(row.last_commit_at),
       lastCommitSha: String(row.last_commit_sha),
       openIssuesDetected: Number(row.open_issues_detected),
@@ -155,13 +187,17 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       await ensureUserRow(repo.userId);
       await pool.query(
         `INSERT INTO managed_repos (
-          id, user_id, full_name, category, branch, enabled, commit_policy, schedule_cron,
+          id, user_id, full_name, category, branch, enabled, commit_policy, maintenance_mode,
+          schedule_cron, schedule_times, schedule_tz_offset,
           last_commit_at, last_commit_sha, open_issues_detected, commits_this_week,
           rules, sample_source, latest_patch, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::jsonb,$17,$18::jsonb,NOW())
         ON CONFLICT (user_id, id) DO UPDATE SET
           enabled = EXCLUDED.enabled,
           commit_policy = EXCLUDED.commit_policy,
+          maintenance_mode = EXCLUDED.maintenance_mode,
+          schedule_times = EXCLUDED.schedule_times,
+          schedule_tz_offset = EXCLUDED.schedule_tz_offset,
           updated_at = NOW()`,
         [
           repo.id,
@@ -171,7 +207,10 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           repo.branch,
           repo.enabled,
           repo.commitPolicy,
+          repo.maintenanceMode,
           repo.scheduleCron,
+          JSON.stringify(repo.scheduleTimes || ["09:00"]),
+          repo.scheduleTzOffset ?? -330,
           repo.lastCommitAt,
           repo.lastCommitSha,
           repo.openIssuesDetected,
@@ -192,12 +231,15 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         `UPDATE managed_repos SET
           enabled = $3,
           commit_policy = $4,
-          schedule_cron = $5,
-          last_commit_at = $6,
-          last_commit_sha = $7,
-          open_issues_detected = $8,
-          commits_this_week = $9,
-          latest_patch = $10::jsonb,
+          maintenance_mode = $5,
+          schedule_cron = $6,
+          schedule_times = $7::jsonb,
+          schedule_tz_offset = $8,
+          last_commit_at = $9,
+          last_commit_sha = $10,
+          open_issues_detected = $11,
+          commits_this_week = $12,
+          latest_patch = $13::jsonb,
           updated_at = NOW()
          WHERE user_id = $1 AND id = $2`,
         [
@@ -205,7 +247,10 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           repoId,
           merged.enabled,
           merged.commitPolicy,
+          merged.maintenanceMode,
           merged.scheduleCron,
+          JSON.stringify(merged.scheduleTimes || ["09:00"]),
+          merged.scheduleTzOffset ?? -330,
           merged.lastCommitAt,
           merged.lastCommitSha,
           merged.openIssuesDetected,
@@ -220,6 +265,40 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       await pool.query(
         `UPDATE managed_repos SET enabled = TRUE, updated_at = NOW() WHERE user_id = $1`,
         [userId]
+      );
+      return this.listForUser(userId);
+    },
+    async bulkUpdateForUser(userId, patch) {
+      await ensureSchema();
+      const sets: string[] = ["updated_at = NOW()"];
+      const params: unknown[] = [userId];
+      if (typeof patch.enabled === "boolean") {
+        params.push(patch.enabled);
+        sets.push(`enabled = $${params.length}`);
+      }
+      if (patch.commitPolicy) {
+        params.push(patch.commitPolicy);
+        sets.push(`commit_policy = $${params.length}`);
+      }
+      if (patch.maintenanceMode) {
+        params.push(patch.maintenanceMode);
+        sets.push(`maintenance_mode = $${params.length}`);
+      }
+      if (Array.isArray(patch.scheduleTimes) && patch.scheduleTimes.length > 0) {
+        params.push(JSON.stringify(patch.scheduleTimes));
+        sets.push(`schedule_times = $${params.length}::jsonb`);
+      }
+      if (typeof patch.scheduleTzOffset === "number") {
+        params.push(patch.scheduleTzOffset);
+        sets.push(`schedule_tz_offset = $${params.length}`);
+      }
+      if (patch.scheduleCron) {
+        params.push(patch.scheduleCron);
+        sets.push(`schedule_cron = $${params.length}`);
+      }
+      await pool.query(
+        `UPDATE managed_repos SET ${sets.join(", ")} WHERE user_id = $1`,
+        params
       );
       return this.listForUser(userId);
     },

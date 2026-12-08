@@ -1,5 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import { analyzeCodeWithRouter } from "./analyzer.js";
+import { analyzeCodeWithRouter, type MaintenanceMode } from "./analyzer.js";
 import { SLM_CONFIG } from "./config.js";
 
 export function buildSlmRouterApp(): FastifyInstance {
@@ -64,11 +64,18 @@ export function buildSlmRouterApp(): FastifyInstance {
       filePath?: string;
       content?: string;
       model?: string;
+      maintenanceMode?: MaintenanceMode;
       allowCloudFallback?: boolean;
     };
   }>("/analyze-code", async (req, reply) => {
-    const { category, filePath, content, model, allowCloudFallback } =
-      req.body || {};
+    const {
+      category,
+      filePath,
+      content,
+      model,
+      maintenanceMode,
+      allowCloudFallback,
+    } = req.body || {};
     if (!filePath || typeof content !== "string") {
       return reply
         .code(400)
@@ -80,6 +87,7 @@ export function buildSlmRouterApp(): FastifyInstance {
       filePath,
       content,
       model,
+      maintenanceMode,
       allowCloudFallback,
     });
     return result;

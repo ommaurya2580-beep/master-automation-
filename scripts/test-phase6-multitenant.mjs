@@ -6,6 +6,8 @@ import path from "node:path";
 
 import { buildAuthVaultApp } from "../services/auth-vault/dist/app.js";
 import { buildGitHubMaintainerApp } from "../services/github-maintainer/dist/app.js";
+import { GITHUB_CONFIG } from "../services/github-maintainer/dist/config.js";
+import { buildSlmRouterApp } from "../services/ai-slm-router/dist/app.js";
 import { buildJobsMailerApp } from "../services/jobs-resume-mailer/dist/app.js";
 import { buildCopilotApp } from "../services/apply-copilot-runner/dist/app.js";
 import { buildGatewayApp } from "../gateway/dist/app.js";
@@ -14,12 +16,14 @@ import { GATEWAY_CONFIG } from "../gateway/dist/config.js";
 test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cadence-p6-"));
   const authApp = buildAuthVaultApp(path.join(tempDir, "vault.json"));
+  const slmApp = buildSlmRouterApp();
   const ghApp = buildGitHubMaintainerApp(path.join(tempDir, "repos.json"));
   const jobsApp = buildJobsMailerApp(path.join(tempDir, "jobs"));
   const copilotApp = buildCopilotApp(path.join(tempDir, "copilot.json"));
 
   await Promise.all([
     authApp.listen({ port: 0, host: "127.0.0.1" }),
+    slmApp.listen({ port: 0, host: "127.0.0.1" }),
     ghApp.listen({ port: 0, host: "127.0.0.1" }),
     jobsApp.listen({ port: 0, host: "127.0.0.1" }),
     copilotApp.listen({ port: 0, host: "127.0.0.1" }),
@@ -27,6 +31,8 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
 
   GATEWAY_CONFIG.services.authVault = `http://127.0.0.1:${authApp.server.address().port}`;
   GATEWAY_CONFIG.services.github = `http://127.0.0.1:${ghApp.server.address().port}`;
+  GITHUB_CONFIG.slmRouterUrl = `http://127.0.0.1:${slmApp.server.address().port}`;
+  GATEWAY_CONFIG.services.slm = GITHUB_CONFIG.slmRouterUrl;
   GATEWAY_CONFIG.services.jobsMail = `http://127.0.0.1:${jobsApp.server.address().port}`;
   GATEWAY_CONFIG.services.copilot = `http://127.0.0.1:${copilotApp.server.address().port}`;
 
@@ -39,6 +45,7 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
     await copilotApp.close();
     await jobsApp.close();
     await ghApp.close();
+    await slmApp.close();
     await authApp.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
@@ -169,6 +176,47 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   });
   const bobRepos = (await bobReposRes.json()).repos;
   assert.ok(!bobRepos.some((r) => r.fullName === "alice/secret-saas-repo"));
+
+  // 2b. Bulk update Alice's repos (readme-only + multiple daily times), verify Bob unaffected, and scan README.md
+  const bulkAliceRes = await fetch(`${gwBase}/api/v1/github/repos/bulk-update`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({
+      maintenanceMode: "readme-only",
+      commitPolicy: "direct-commit",
+      scheduleTimes: ["09:00", "21:30"],
+    }),
+  });
+  assert.equal(bulkAliceRes.status, 200);
+  const bulkAliceJson = await bulkAliceRes.json();
+  const aliceSecret = bulkAliceJson.repos.find((r) => r.fullName === "alice/secret-saas-repo");
+  assert.equal(aliceSecret.maintenanceMode, "readme-only");
+  assert.equal(aliceSecret.commitPolicy, "direct-commit");
+  assert.deepEqual(aliceSecret.scheduleTimes, ["09:00", "21:30"]);
+
+  const scanReadmeRes = await fetch(`${gwBase}/api/v1/github/repos/scan`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({ repoId: aliceSecret.id }),
+  });
+  assert.equal(scanReadmeRes.status, 200);
+  const scanReadmeJson = await scanReadmeRes.json();
+  assert.equal(scanReadmeJson.scannedCount, 1);
+  const scannedAliceRepo = scanReadmeJson.repos.find((r) => r.id === aliceSecret.id);
+  assert.equal(scannedAliceRepo.latestPatch.filePath, "README.md");
+  assert.ok(scannedAliceRepo.latestPatch.patchedContent.includes("cadence-audit:start"));
+
+  const bobReposAfterBulkRes = await fetch(`${gwBase}/api/v1/github/repos`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  });
+  const bobReposAfterBulk = (await bobReposAfterBulkRes.json()).repos;
+  assert.ok(bobReposAfterBulk.every((r) => r.maintenanceMode !== "readme-only" || bobRepos.some((orig) => orig.id === r.id && orig.maintenanceMode === "readme-only")));
 
   // 3. Alice generates Chrome Extension Pairing Token & Extension syncs queue
   const pairRes = await fetch(`${gwBase}/api/v1/copilot/pair-token`, {

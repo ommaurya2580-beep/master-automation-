@@ -174,6 +174,13 @@ export function addGitHubRepo(
     category: "leetcode" | "javascript" | "react" | "fullstack";
     branch?: string;
     commitPolicy?: "pr-review" | "direct-commit";
+    maintenanceMode?:
+      | "replace-fix"
+      | "inline-comments"
+      | "comment-replacement"
+      | "readme-only";
+    scheduleTimes?: string[];
+    scheduleTzOffset?: number;
   }
 ) {
   return gatewayRequest<{ repo: ManagedRepo }>("/api/v1/github/repos", {
@@ -189,13 +196,44 @@ export function updateGitHubRepo(
   patch: {
     enabled?: boolean;
     commitPolicy?: "pr-review" | "direct-commit";
+    maintenanceMode?:
+      | "replace-fix"
+      | "inline-comments"
+      | "comment-replacement"
+      | "readme-only";
     scheduleCron?: string;
+    scheduleTimes?: string[];
+    scheduleTzOffset?: number;
   }
 ) {
   return gatewayRequest<{ repo: ManagedRepo }>(
     `/api/v1/github/repos/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function bulkUpdateGitHubRepos(
+  token: string,
+  patch: {
+    enabled?: boolean;
+    commitPolicy?: "pr-review" | "direct-commit";
+    maintenanceMode?:
+      | "replace-fix"
+      | "inline-comments"
+      | "comment-replacement"
+      | "readme-only";
+    scheduleTimes?: string[];
+    scheduleTzOffset?: number;
+  }
+) {
+  return gatewayRequest<{ repos: ManagedRepo[] }>(
+    "/api/v1/github/repos/bulk-update",
+    {
+      method: "POST",
       token,
       body: JSON.stringify(patch),
     }

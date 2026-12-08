@@ -515,6 +515,10 @@ export function buildGatewayApp(): FastifyInstance {
       let githubScanned = false;
       let mailBatchSent = false;
 
+      const bodyObj = (req.body as { force?: boolean } | undefined) || {};
+      const force =
+        Boolean(bodyObj.force) ||
+        (req.query as { force?: string } | undefined)?.force === "1";
       try {
         const scanRes = await fetch(
           joinServiceUrl(GATEWAY_CONFIG.services.github, "/repos/scan"),
@@ -525,7 +529,7 @@ export function buildGatewayApp(): FastifyInstance {
               "x-user-id": uid,
               "x-internal-secret": internalSecret,
             },
-            body: JSON.stringify({ autoCommit: true }),
+            body: JSON.stringify({ autoCommit: true, scheduledOnly: !force }),
           }
         );
         githubScanned = scanRes.ok;

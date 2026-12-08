@@ -12,6 +12,7 @@ import React, {
 import {
   addGitHubRepo,
   approveGitHubRepoPatch,
+  bulkUpdateGitHubRepos,
   createCopilotPairTokenApi,
   createRoleProfileApi,
   disconnectVaultCredential,
@@ -70,6 +71,7 @@ import {
   CopilotApplication,
   EnvironmentMode,
   InternshipOpportunity,
+  MaintenanceMode,
   ManagedRepo,
   RoleResumeProfile,
   ServiceHealth,
@@ -122,13 +124,30 @@ interface AppContextValue {
     fullName: string,
     category: "leetcode" | "javascript" | "react" | "fullstack",
     branch?: string,
-    commitPolicy?: CommitPolicy
-  ) => Promise<void>;
+    commitPolicy?: CommitPolicy,
+    maintenanceMode?: MaintenanceMode,
+    scheduleTimes?: string[]
+  ) => Promise<{ ok: boolean; error?: string }>;
   enableAllRepos: () => Promise<void>;
   toggleRepoEnabled: (repoId: string) => void;
   updateRepoPolicy: (repoId: string, policy: CommitPolicy) => void;
-  runRepoScan: (repoId?: string) => void;
-  approveRepoPatch: (repoId: string) => void;
+  updateRepoConfig: (
+    repoId: string,
+    patch: {
+      maintenanceMode?: MaintenanceMode;
+      commitPolicy?: CommitPolicy;
+      scheduleTimes?: string[];
+      enabled?: boolean;
+    }
+  ) => Promise<void>;
+  bulkUpdateAllRepos: (patch: {
+    enabled?: boolean;
+    commitPolicy?: CommitPolicy;
+    maintenanceMode?: MaintenanceMode;
+    scheduleTimes?: string[];
+  }) => Promise<void>;
+  runRepoScan: (repoId?: string) => Promise<void>;
+  approveRepoPatch: (repoId: string) => Promise<void>;
   internships: InternshipOpportunity[];
   roleProfiles: RoleResumeProfile[];
   addRoleProfile: (
@@ -787,23 +806,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       fullName: string,
       category: "leetcode" | "javascript" | "react" | "fullstack",
       branch = "main",
-      commitPolicy: CommitPolicy = "pr-review"
-    ) => {
+      commitPolicy: CommitPolicy = "pr-review",
+      maintenanceMode: MaintenanceMode = "replace-fix",
+      scheduleTimes: string[] = ["09:00"]
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const tzOffset = new Date().getTimezoneOffset();
       if (envMode === "gateway" && session?.accessToken) {
         const res = await addGitHubRepo(session.accessToken, {
           fullName,
           category,
           branch,
           commitPolicy,
+          maintenanceMode,
+          scheduleTimes,
+          scheduleTzOffset: tzOffset,
         });
         if (res.ok && res.data?.repo) {
           setRepos((prev) => [res.data!.repo, ...prev]);
           pushToast({
-            title: "Repository Added (:8002)",
-            detail: fullName,
+            title: `Successfully Added ${fullName}`,
+            detail: `${maintenanceMode} · ${scheduleTimes.join(", ")}`,
             tone: "success",
           });
-          return;
+          return { ok: true };
+        }
+        if (res.status) {
+          const errMsg = res.error || "Failed to add repository";
+          pushToast({
+            title: "Could Not Add Repository",
+            detail: errMsg,
+            tone: "warning",
+          });
+          return { ok: false, error: errMsg };
         }
       }
 
@@ -814,7 +848,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         branch,
         enabled: true,
         commitPolicy,
+        maintenanceMode,
         scheduleCron: "0 9 * * *",
+        scheduleTimes,
+        scheduleTzOffset: tzOffset,
         lastCommitAt: "Pending scan",
         lastCommitSha: "-------",
         openIssuesDetected: 1,
@@ -832,9 +869,85 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         },
       };
       setRepos((prev) => [fallbackRepo, ...prev]);
-      pushToast({ title: "Repository Added", detail: fullName, tone: "success" });
+      pushToast({ title: `Successfully Added ${fullName}`, detail: scheduleTimes.join(", "), tone: "success" });
+      return { ok: true };
     },
     [envMode, pushToast, session, slmPrimaryModel]
+  );
+
+  const updateRepoConfig = useCallback(
+    async (
+      repoId: string,
+      patch: {
+        maintenanceMode?: MaintenanceMode;
+        commitPolicy?: CommitPolicy;
+        scheduleTimes?: string[];
+        enabled?: boolean;
+      }
+    ) => {
+      const tzOffset = new Date().getTimezoneOffset();
+      setRepos((prev) =>
+        prev.map((r) =>
+          r.id === repoId ? { ...r, ...patch, scheduleTzOffset: tzOffset } : r
+        )
+      );
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await updateGitHubRepo(session.accessToken, repoId, {
+          ...patch,
+          scheduleTzOffset: tzOffset,
+        });
+        if (res.ok && res.data?.repo) {
+          setRepos((prev) =>
+            prev.map((r) => (r.id === repoId ? res.data!.repo : r))
+          );
+          pushToast({
+            title: "Schedule & Style Updated",
+            detail: res.data.repo.fullName,
+            tone: "success",
+          });
+        }
+      } else {
+        pushToast({
+          title: "Repository Settings Saved",
+          tone: "success",
+        });
+      }
+    },
+    [envMode, pushToast, session]
+  );
+
+  const bulkUpdateAllRepos = useCallback(
+    async (patch: {
+      enabled?: boolean;
+      commitPolicy?: CommitPolicy;
+      maintenanceMode?: MaintenanceMode;
+      scheduleTimes?: string[];
+    }) => {
+      const tzOffset = new Date().getTimezoneOffset();
+      setRepos((prev) =>
+        prev.map((r) => ({ ...r, ...patch, scheduleTzOffset: tzOffset }))
+      );
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await bulkUpdateGitHubRepos(session.accessToken, {
+          ...patch,
+          scheduleTzOffset: tzOffset,
+        });
+        if (res.ok && Array.isArray(res.data?.repos)) {
+          setRepos(res.data.repos);
+          pushToast({
+            title: `Updated All ${res.data.repos.length} Repositories`,
+            detail: `${patch.maintenanceMode || "updated"} · ${(patch.scheduleTimes || []).join(", ")}`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+      pushToast({
+        title: `Updated All ${repos.length} Repositories`,
+        tone: "success",
+      });
+    },
+    [envMode, pushToast, repos.length, session]
   );
 
   const enableAllRepos = useCallback(async () => {
@@ -977,6 +1090,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   : "Commit Recorded (:8002)",
             detail: `${updated.fullName} · ${updated.lastCommitSha}`,
             tone: "success",
+          });
+          return;
+        }
+        if (res.status) {
+          pushToast({
+            title: "GitHub Push Failed",
+            detail: res.error || "Check repository permissions or GitHub token",
+            tone: "warning",
           });
           return;
         }
@@ -1664,6 +1785,8 @@ github.com/om-maurya`,
       enableAllRepos,
       toggleRepoEnabled,
       updateRepoPolicy,
+      updateRepoConfig,
+      bulkUpdateAllRepos,
       runRepoScan,
       approveRepoPatch,
       internships,
@@ -1722,6 +1845,8 @@ github.com/om-maurya`,
       enableAllRepos,
       toggleRepoEnabled,
       updateRepoPolicy,
+      updateRepoConfig,
+      bulkUpdateAllRepos,
       runRepoScan,
       approveRepoPatch,
       internships,
