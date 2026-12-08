@@ -7,8 +7,19 @@ import {
   VaultCredential,
 } from "./types";
 
-const GATEWAY_URL =
-  process.env.NEXT_PUBLIC_GATEWAY_URL || "http://localhost:8000";
+function getGatewayUrl(): string {
+  if (process.env.NEXT_PUBLIC_GATEWAY_URL) {
+    return process.env.NEXT_PUBLIC_GATEWAY_URL.replace(/\/+$/, "");
+  }
+  if (
+    typeof window !== "undefined" &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1"
+  ) {
+    return "";
+  }
+  return "http://localhost:8000";
+}
 
 export interface GatewayRequestOptions extends RequestInit {
   token?: string;
@@ -20,7 +31,7 @@ export async function gatewayRequest<T>(
 ): Promise<{ ok: boolean; status?: number; data?: T; error?: string }> {
   const { token, headers, ...rest } = options;
   try {
-    const res = await fetch(`${GATEWAY_URL}${path}`, {
+    const res = await fetch(`${getGatewayUrl()}${path}`, {
       ...rest,
       headers: {
         ...(rest.body !== undefined ? { "Content-Type": "application/json" } : {}),

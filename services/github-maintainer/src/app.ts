@@ -166,7 +166,12 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         };
 
         try {
-          const slmRes = await fetch(`${GITHUB_CONFIG.slmRouterUrl}/analyze-code`, {
+          const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
+            ? GITHUB_CONFIG.slmRouterUrl
+            : `${GITHUB_CONFIG.slmRouterUrl}/`;
+          const slmRes = await fetch(
+            new URL("analyze-code", slmBase).toString(),
+            {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({

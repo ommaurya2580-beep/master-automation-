@@ -2,7 +2,11 @@ import { GITHUB_CONFIG } from "./config.js";
 
 export async function fetchUserGitHubPat(userId: string): Promise<string | null> {
   try {
-    const res = await fetch(`${GITHUB_CONFIG.authVaultUrl}/vault/internal/decrypt`, {
+    const base = GITHUB_CONFIG.authVaultUrl.endsWith("/")
+      ? GITHUB_CONFIG.authVaultUrl
+      : `${GITHUB_CONFIG.authVaultUrl}/`;
+    const url = new URL("vault/internal/decrypt", base).toString();
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",

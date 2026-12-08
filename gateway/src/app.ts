@@ -27,6 +27,12 @@ const PUBLIC_PREFIXES = [
   "/health",
 ];
 
+function joinServiceUrl(baseUrl: string, targetPath: string): string {
+  const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  const normalizedPath = targetPath.replace(/^\/+/, "");
+  return new URL(normalizedPath, normalizedBase).toString();
+}
+
 async function probeService(
   id: string,
   name: string,
@@ -71,7 +77,7 @@ async function proxyRequest(
   targetPath: string,
   serviceLabel: string
 ) {
-  const url = `${targetBase}${targetPath}`;
+  const url = joinServiceUrl(targetBase, targetPath);
   const hasBody =
     req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined;
   const headers: Record<string, string> = {};
@@ -114,7 +120,10 @@ export function buildGatewayApp(): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.register(cors, {
-    origin: [GATEWAY_CONFIG.corsOrigin, "http://127.0.0.1:3000"],
+    origin:
+      process.env.VERCEL || process.env.VERCEL_ENV
+        ? true
+        : [GATEWAY_CONFIG.corsOrigin, "http://127.0.0.1:3000"],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
   });
@@ -188,35 +197,35 @@ export function buildGatewayApp(): FastifyInstance {
         "auth-vault-service",
         8001,
         "Node / JWT + AES256",
-        `${GATEWAY_CONFIG.services.authVault}/health`
+        joinServiceUrl(GATEWAY_CONFIG.services.authVault, "/health")
       ),
       probeService(
         "svc-git",
         "github-maintainer",
         8002,
         "Node / GitHub API + Cron",
-        `${GATEWAY_CONFIG.services.github}/health`
+        joinServiceUrl(GATEWAY_CONFIG.services.github, "/health")
       ),
       probeService(
         "svc-mail",
         "jobs-resume-mailer",
         8003,
         "Node / Crawler + Mail",
-        `${GATEWAY_CONFIG.services.jobsMail}/health`
+        joinServiceUrl(GATEWAY_CONFIG.services.jobsMail, "/health")
       ),
       probeService(
         "svc-cop",
         "apply-copilot-runner",
         8004,
         "Node / Assisted Bridge",
-        `${GATEWAY_CONFIG.services.copilot}/health`
+        joinServiceUrl(GATEWAY_CONFIG.services.copilot, "/health")
       ),
       probeService(
         "svc-slm",
         "ai-slm-router",
         8005,
         "Ollama + Cloud + AST",
-        `${GATEWAY_CONFIG.services.slm}/health`
+        joinServiceUrl(GATEWAY_CONFIG.services.slm, "/health")
       ),
     ]);
 

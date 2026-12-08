@@ -11,7 +11,10 @@ export async function generateEmailWithSlm(params: {
   resumeFileName: string;
 }): Promise<{ subject: string; body: string }> {
   try {
-    const res = await fetch(`${JOBS_CONFIG.slmRouterUrl}/generate-email`, {
+    const slmBase = JOBS_CONFIG.slmRouterUrl.endsWith("/")
+      ? JOBS_CONFIG.slmRouterUrl
+      : `${JOBS_CONFIG.slmRouterUrl}/`;
+    const res = await fetch(new URL("generate-email", slmBase).toString(), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(params),
@@ -39,7 +42,12 @@ async function fetchSmtpConfig(userId: string): Promise<{
   pass: string;
 } | null> {
   try {
-    const res = await fetch(`${JOBS_CONFIG.authVaultUrl}/vault/internal/decrypt`, {
+    const vaultBase = JOBS_CONFIG.authVaultUrl.endsWith("/")
+      ? JOBS_CONFIG.authVaultUrl
+      : `${JOBS_CONFIG.authVaultUrl}/`;
+    const res = await fetch(
+      new URL("vault/internal/decrypt", vaultBase).toString(),
+      {
       method: "POST",
       headers: {
         "content-type": "application/json",
