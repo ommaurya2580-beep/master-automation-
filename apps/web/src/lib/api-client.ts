@@ -253,10 +253,21 @@ export function enableAllGitHubRepos(token: string) {
   );
 }
 
+export function deleteGitHubRepo(token: string, id: string) {
+  return gatewayRequest<{ ok: boolean; id: string }>(
+    `/api/v1/github/repos/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      token,
+    }
+  );
+}
+
 export function scanGitHubRepos(
   token: string,
   repoId?: string,
-  model?: string
+  model?: string,
+  autoCommit?: boolean
 ) {
   return gatewayRequest<{
     scannedCount: number;
@@ -265,7 +276,7 @@ export function scanGitHubRepos(
   }>("/api/v1/github/repos/scan", {
     method: "POST",
     token,
-    body: JSON.stringify({ repoId, model }),
+    body: JSON.stringify({ repoId, model, autoCommit }),
   });
 }
 

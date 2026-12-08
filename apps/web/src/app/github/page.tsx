@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
@@ -72,6 +73,17 @@ const RULE_PRESETS = [
   },
 ];
 
+function formatTime12h(hhmm: string): string {
+  const parts = hhmm.split(":");
+  if (parts.length !== 2) return hhmm;
+  const h24 = Number(parts[0]);
+  const mm = parts[1].padStart(2, "0");
+  if (Number.isNaN(h24)) return hhmm;
+  const period = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${mm} ${period}`;
+}
+
 export default function GitHubStudioPage() {
   const {
     isHydrating,
@@ -85,6 +97,7 @@ export default function GitHubStudioPage() {
     updateRepoPolicy,
     updateRepoConfig,
     bulkUpdateAllRepos,
+    removeManagedRepo,
     runRepoScan,
     approveRepoPatch,
   } = useApp();
@@ -100,6 +113,7 @@ export default function GitHubStudioPage() {
     "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
   >("replace-fix");
   const [newRepoTimes, setNewRepoTimes] = useState<string[]>(["09:00"]);
+  const [newRepoTimeInput, setNewRepoTimeInput] = useState("");
   const [newRepoPrompt, setNewRepoPrompt] = useState("");
   const [savingManualRepo, setSavingManualRepo] = useState(false);
   const [importingRepoName, setImportingRepoName] = useState<string | null>(null);
@@ -110,7 +124,8 @@ export default function GitHubStudioPage() {
   } | null>(null);
   const [scanningRepo, setScanningRepo] = useState(false);
   const [approvingRepoId, setApprovingRepoId] = useState<string | null>(null);
-  const [newScheduleTime, setNewScheduleTime] = useState("18:00");
+  const [removingRepoId, setRemovingRepoId] = useState<string | null>(null);
+  const [newScheduleTime, setNewScheduleTime] = useState("");
   const [repoPromptDrafts, setRepoPromptDrafts] = useState<Record<string, string>>({});
   const [savingRepoPrompt, setSavingRepoPrompt] = useState(false);
   const [bulkMode, setBulkMode] = useState<
@@ -118,7 +133,7 @@ export default function GitHubStudioPage() {
   >("replace-fix");
   const [bulkPolicy, setBulkPolicy] = useState<CommitPolicy>("pr-review");
   const [bulkTimes, setBulkTimes] = useState<string[]>(["09:00", "21:00"]);
-  const [bulkTimeInput, setBulkTimeInput] = useState("14:00");
+  const [bulkTimeInput, setBulkTimeInput] = useState("");
   const [bulkPrompt, setBulkPrompt] = useState("");
   const [applyingBulk, setApplyingBulk] = useState(false);
 
@@ -482,7 +497,7 @@ export default function GitHubStudioPage() {
                   key={t}
                   className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-ink"
                 >
-                  {t}
+                  {formatTime12h(t)}
                   {newRepoTimes.length > 1 && (
                     <button
                       type="button"
@@ -498,15 +513,23 @@ export default function GitHubStudioPage() {
               ))}
               <input
                 type="time"
-                defaultValue="18:00"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val && !newRepoTimes.includes(val)) {
-                    setNewRepoTimes((prev) => [...prev, val].sort());
-                  }
-                }}
+                value={newRepoTimeInput}
+                onChange={(e) => setNewRepoTimeInput(e.target.value)}
                 className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
               />
+              <button
+                type="button"
+                disabled={!newRepoTimeInput}
+                onClick={() => {
+                  if (newRepoTimeInput && !newRepoTimes.includes(newRepoTimeInput)) {
+                    setNewRepoTimes((prev) => [...prev, newRepoTimeInput].sort());
+                  }
+                  setNewRepoTimeInput("");
+                }}
+                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
+              >
+                + Add Time
+              </button>
             </div>
             <div>
               <input
@@ -549,13 +572,13 @@ export default function GitHubStudioPage() {
               <option value="direct-commit">Direct Commit</option>
             </select>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-muted">Times:</span>
+              <span className="text-[11px] text-muted">Scheduled:</span>
               {bulkTimes.map((t) => (
                 <span
                   key={t}
                   className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
                 >
-                  {t}
+                  {formatTime12h(t)}
                   {bulkTimes.length > 1 && (
                     <button
                       type="button"
@@ -571,20 +594,36 @@ export default function GitHubStudioPage() {
               ))}
               <input
                 type="time"
+                aria-label="Pick time for all repos"
                 value={bulkTimeInput}
                 onChange={(e) => setBulkTimeInput(e.target.value)}
                 className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
               />
               <button
                 type="button"
+                disabled={!bulkTimeInput}
                 onClick={() => {
                   if (bulkTimeInput && !bulkTimes.includes(bulkTimeInput)) {
                     setBulkTimes((prev) => [...prev, bulkTimeInput].sort());
                   }
+                  setBulkTimeInput("");
                 }}
-                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle"
+                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
               >
-                + Time
+                + Add
+              </button>
+              <button
+                type="button"
+                disabled={!bulkTimeInput}
+                onClick={() => {
+                  if (bulkTimeInput) {
+                    setBulkTimes([bulkTimeInput]);
+                  }
+                  setBulkTimeInput("");
+                }}
+                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
+              >
+                Set Only
               </button>
             </div>
           </div>
@@ -712,7 +751,7 @@ export default function GitHubStudioPage() {
                   />
                   <span className="font-mono text-[10px] tabular-nums text-muted truncate">
                     {repo.scheduleTimes?.length
-                      ? repo.scheduleTimes.join(", ")
+                      ? repo.scheduleTimes.map(formatTime12h).join(", ")
                       : repo.scheduleCron}
                   </span>
                 </div>
@@ -748,27 +787,52 @@ export default function GitHubStudioPage() {
                   </div>
                 </div>
 
-                {/* Commit Policy Segmented Control */}
-                <div className="flex items-center rounded-md border border-line bg-canvas p-0.5 text-[11px] shrink-0">
+                {/* Commit Policy & Remove Repo */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center rounded-md border border-line bg-canvas p-0.5 text-[11px]">
+                    <button
+                      onClick={() => updateRepoPolicy(activeRepo.id, "direct-commit")}
+                      className={`rounded px-2.5 py-1 font-medium transition-colors ${
+                        activeRepo.commitPolicy === "direct-commit"
+                          ? "bg-surface text-ink shadow-sm"
+                          : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      Direct Commit
+                    </button>
+                    <button
+                      onClick={() => updateRepoPolicy(activeRepo.id, "pr-review")}
+                      className={`rounded px-2.5 py-1 font-medium transition-colors ${
+                        activeRepo.commitPolicy === "pr-review"
+                          ? "bg-surface text-ink shadow-sm"
+                          : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      Open PR
+                    </button>
+                  </div>
                   <button
-                    onClick={() => updateRepoPolicy(activeRepo.id, "direct-commit")}
-                    className={`rounded px-2.5 py-1 font-medium transition-colors ${
-                      activeRepo.commitPolicy === "direct-commit"
-                        ? "bg-surface text-ink shadow-sm"
-                        : "text-muted hover:text-ink"
-                    }`}
+                    type="button"
+                    disabled={removingRepoId === activeRepo.id}
+                    onClick={async () => {
+                      setRemovingRepoId(activeRepo.id);
+                      const removedName = activeRepo.fullName;
+                      await removeManagedRepo(activeRepo.id);
+                      setRemovingRepoId(null);
+                      setStatusBanner({
+                        type: "info" as "success",
+                        text: `Removed ${removedName}`,
+                      });
+                    }}
+                    title="Remove this repository"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 disabled:opacity-50"
                   >
-                    Direct Commit
-                  </button>
-                  <button
-                    onClick={() => updateRepoPolicy(activeRepo.id, "pr-review")}
-                    className={`rounded px-2.5 py-1 font-medium transition-colors ${
-                      activeRepo.commitPolicy === "pr-review"
-                        ? "bg-surface text-ink shadow-sm"
-                        : "text-muted hover:text-ink"
-                    }`}
-                  >
-                    Open PR
+                    {removingRepoId === activeRepo.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    Remove
                   </button>
                 </div>
               </div>
@@ -807,8 +871,13 @@ export default function GitHubStudioPage() {
                 </div>
 
                 <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                    Daily Commit Times
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                      Daily Commit Times
+                    </span>
+                    <span className="text-[10px] text-muted">
+                      Auto-commits at exact time
+                    </span>
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     {(activeRepo.scheduleTimes?.length
@@ -820,12 +889,12 @@ export default function GitHubStudioPage() {
                         className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
                       >
                         <Clock className="h-3 w-3 text-muted" />
-                        {t}
+                        {formatTime12h(t)}
                         {(activeRepo.scheduleTimes?.length ?? 1) > 1 && (
                           <button
                             type="button"
                             onClick={() => toggleActiveRepoTime(t, false)}
-                            aria-label={`Remove ${t}`}
+                            aria-label={`Remove ${formatTime12h(t)}`}
                             className="text-muted hover:text-ink"
                           >
                             <X className="h-3 w-3" />
@@ -833,21 +902,43 @@ export default function GitHubStudioPage() {
                         )}
                       </span>
                     ))}
-                    <div className="inline-flex items-center gap-1">
-                      <input
-                        type="time"
-                        value={newScheduleTime}
-                        onChange={(e) => setNewScheduleTime(e.target.value)}
-                        className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => toggleActiveRepoTime(newScheduleTime, true)}
-                        className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
-                      >
-                        + Add
-                      </button>
-                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="time"
+                      aria-label="Pick schedule time"
+                      value={newScheduleTime}
+                      onChange={(e) => setNewScheduleTime(e.target.value)}
+                      className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newScheduleTime}
+                      onClick={() => {
+                        if (newScheduleTime) {
+                          void toggleActiveRepoTime(newScheduleTime, true);
+                          setNewScheduleTime("");
+                        }
+                      }}
+                      className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
+                    >
+                      + Add Time
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!newScheduleTime}
+                      onClick={() => {
+                        if (newScheduleTime) {
+                          void updateRepoConfig(activeRepo.id, {
+                            scheduleTimes: [newScheduleTime],
+                          });
+                          setNewScheduleTime("");
+                        }
+                      }}
+                      className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
+                    >
+                      Set Only This
+                    </button>
                   </div>
                 </div>
               </div>

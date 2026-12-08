@@ -7,6 +7,7 @@ export interface IRepoRepository {
   listForUser(userId: string): Promise<ManagedRepoRecord[]>;
   findById(userId: string, repoId: string): Promise<ManagedRepoRecord | undefined>;
   addRepo(repo: ManagedRepoRecord): Promise<ManagedRepoRecord>;
+  deleteRepo(userId: string, repoId: string): Promise<boolean>;
   updateRepo(
     userId: string,
     repoId: string,
@@ -43,6 +44,9 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       },
       async addRepo(repo) {
         return jsonStore.addRepo(repo);
+      },
+      async deleteRepo(userId, repoId) {
+        return jsonStore.deleteRepo(userId, repoId);
       },
       async updateRepo(userId, repoId, patch) {
         return jsonStore.updateRepo(userId, repoId, patch);
@@ -232,6 +236,14 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         ]
       );
       return repo;
+    },
+    async deleteRepo(userId, repoId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `DELETE FROM managed_repos WHERE user_id = $1 AND id = $2`,
+        [userId, repoId]
+      );
+      return (res.rowCount ?? 0) > 0;
     },
     async updateRepo(userId, repoId, patch) {
       await ensureSchema();

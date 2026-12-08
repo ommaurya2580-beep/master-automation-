@@ -228,6 +228,30 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const bobReposAfterBulk = (await bobReposAfterBulkRes.json()).repos;
   assert.ok(bobReposAfterBulk.every((r) => r.maintenanceMode !== "readme-only" || bobRepos.some((orig) => orig.id === r.id && orig.maintenanceMode === "readme-only")));
 
+  // 2c. Delete repo authorization & persistence
+  const bobDeleteAliceRepo = await fetch(
+    `${gwBase}/api/v1/github/repos/${encodeURIComponent(aliceSecret.id)}`,
+    {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${bobToken}` },
+    }
+  );
+  assert.equal(bobDeleteAliceRepo.status, 404);
+
+  const aliceDeleteOwnRepo = await fetch(
+    `${gwBase}/api/v1/github/repos/${encodeURIComponent(aliceSecret.id)}`,
+    {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${aliceToken}` },
+    }
+  );
+  assert.equal(aliceDeleteOwnRepo.status, 200);
+  const aliceReposAfterDelRes = await fetch(`${gwBase}/api/v1/github/repos`, {
+    headers: { authorization: `Bearer ${aliceToken}` },
+  });
+  const aliceReposAfterDel = (await aliceReposAfterDelRes.json()).repos;
+  assert.ok(!aliceReposAfterDel.some((r) => r.id === aliceSecret.id));
+
   // 3. Alice generates Chrome Extension Pairing Token & Extension syncs queue
   const pairRes = await fetch(`${gwBase}/api/v1/copilot/pair-token`, {
     method: "POST",

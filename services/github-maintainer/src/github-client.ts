@@ -102,7 +102,8 @@ export async function fetchRepoCandidateFile(
   pat: string,
   fullName: string,
   branch: string,
-  category: string
+  category: string,
+  lastFilePath?: string
 ): Promise<{ filePath: string; content: string; sha: string } | null> {
   if (!isValidGitHubSlug(fullName)) return null;
   try {
@@ -122,33 +123,48 @@ export async function fetchRepoCandidateFile(
         (p) =>
           !p.includes("node_modules/") &&
           !p.includes(".next/") &&
+          !p.includes("/dist/") &&
+          !p.startsWith("dist/") &&
+          !p.endsWith(".min.js") &&
           !p.endsWith("lock.json") &&
-          /\.(ts|tsx|js|jsx|py|md)$/.test(p)
+          /\.(ts|tsx|js|jsx|py|java|cpp|c|go|md)$/.test(p)
       );
 
     if (candidates.length === 0) return null;
 
-    const preferred =
-      candidates.find((p) => {
-        if (category === "react") return p.endsWith(".tsx") || p.endsWith(".jsx");
-        if (category === "leetcode") return /\.(ts|js|py)$/.test(p);
-        if (category === "javascript") return /\.(js|ts)$/.test(p);
-        return true;
-      }) || candidates[0];
-
-    const fileRes = await fetch(
-      `https://api.github.com/repos/${fullName}/contents/${encodeGitHubPath(preferred)}?ref=${encodeURIComponent(branch)}`,
-      { headers: ghHeaders(pat) }
-    );
-    if (!fileRes.ok) return null;
-    const fileData = (await fileRes.json()) as {
-      content?: string;
-      sha?: string;
+    // Rank candidates by category fit, rotating away from last scanned file when others exist
+    const matchesCategory = (p: string) => {
+      if (category === "react") return p.endsWith(".tsx") || p.endsWith(".jsx");
+      if (category === "leetcode") return /\.(ts|js|py|java|cpp)$/.test(p);
+      if (category === "javascript") return /\.(js|ts|jsx|tsx)$/.test(p);
+      return !p.endsWith(".md");
     };
-    if (!fileData.content || !fileData.sha) return null;
+    const nonReadme = candidates.filter((p) => !/^readme\.md$/i.test(p));
+    const pool = nonReadme.length > 0 ? nonReadme : candidates;
+    const rotated = pool.filter((p) => p !== lastFilePath);
+    const searchPool = rotated.length > 0 ? rotated : pool;
+    const ordered = [
+      ...searchPool.filter(matchesCategory),
+      ...searchPool.filter((p) => !matchesCategory(p)),
+    ].slice(0, 6);
 
-    const decoded = Buffer.from(fileData.content, "base64").toString("utf8");
-    return { filePath: preferred, content: decoded, sha: fileData.sha };
+    for (const candidate of ordered) {
+      const fileRes = await fetch(
+        `https://api.github.com/repos/${fullName}/contents/${encodeGitHubPath(candidate)}?ref=${encodeURIComponent(branch)}`,
+        { headers: ghHeaders(pat) }
+      );
+      if (!fileRes.ok) continue;
+      const fileData = (await fileRes.json()) as {
+        content?: string;
+        sha?: string;
+      };
+      if (!fileData.content || !fileData.sha) continue;
+      const decoded = Buffer.from(fileData.content, "base64").toString("utf8");
+      if (decoded.trim().length > 10) {
+        return { filePath: candidate, content: decoded, sha: fileData.sha };
+      }
+    }
+    return null;
   } catch {
     return null;
   }

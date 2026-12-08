@@ -259,6 +259,17 @@ export class RepoStore {
     return repo;
   }
 
+  deleteRepo(userId: string, repoId: string): boolean {
+    const data = this.read();
+    const before = data.repos.length;
+    data.repos = data.repos.filter(
+      (r) => !(r.id === repoId && r.userId === userId)
+    );
+    if (data.repos.length === before) return false;
+    this.write(data);
+    return true;
+  }
+
   updateRepo(
     userId: string,
     repoId: string,

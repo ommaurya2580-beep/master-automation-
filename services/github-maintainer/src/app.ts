@@ -34,8 +34,8 @@ function isRepoScheduledNow(repo: ManagedRepoRecord): boolean {
   return times.some((slot) => {
     const [hh, mm] = slot.split(":").map(Number);
     const slotMin = hh * 60 + mm;
-    const diff = Math.abs(currentMin - slotMin);
-    return diff <= 30 || 1440 - diff <= 30;
+    const elapsedAfter = (currentMin - slotMin + 1440) % 1440;
+    return elapsedAfter >= 0 && elapsedAfter <= 14;
   });
 }
 
@@ -420,6 +420,13 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     return { repo: stripInternal(updated) };
   });
 
+  app.delete<{ Params: { id: string } }>("/repos/:id", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const removed = await repoStore.deleteRepo(userId, req.params.id);
+    if (!removed) return reply.code(404).send({ error: "Repo not found" });
+    return { ok: true, id: req.params.id };
+  });
+
   app.post("/repos/enable-all", async (req) => {
     const userId = getUserId(req.headers);
     const repos = await repoStore.enableAllForUser(userId);
@@ -489,7 +496,8 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             pat,
             repo.fullName,
             repo.branch,
-            repo.category
+            repo.category,
+            repo.latestPatch.filePath
           );
           if (remoteFile) {
             filePath = remoteFile.filePath;

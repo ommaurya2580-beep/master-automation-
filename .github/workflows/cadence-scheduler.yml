@@ -1,0 +1,18 @@
+name: Cadence Scheduled Repo Maintenance
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-cadence-cron:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.CADENCE_GATEWAY_URL != '' && secrets.CRON_SECRET != '' }}
+    steps:
+      - name: Trigger Cadence Scheduled Scan & Auto-Commit
+        run: |
+          curl -fsS -X POST "${{ secrets.CADENCE_GATEWAY_URL }}/api/v1/cron/daily" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{"force":false}'

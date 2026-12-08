@@ -15,6 +15,7 @@ import {
   bulkUpdateGitHubRepos,
   createCopilotPairTokenApi,
   createRoleProfileApi,
+  deleteGitHubRepo,
   disconnectVaultCredential,
   discoverOpportunitiesApi,
   enableAllGitHubRepos,
@@ -150,6 +151,7 @@ interface AppContextValue {
     customPrompt?: string;
     scheduleTimes?: string[];
   }) => Promise<void>;
+  removeManagedRepo: (repoId: string) => Promise<void>;
   runRepoScan: (repoId?: string) => Promise<void>;
   approveRepoPatch: (repoId: string) => Promise<void>;
   internships: InternshipOpportunity[];
@@ -1033,6 +1035,103 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, [envMode, pushToast, repos.length, session]);
 
+  const removeManagedRepo = useCallback(
+    async (repoId: string) => {
+      const target = repos.find((r) => r.id === repoId);
+      setRepos((prev) => prev.filter((r) => r.id !== repoId));
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await deleteGitHubRepo(session.accessToken, repoId);
+        if (!res.ok && res.status !== 404 && target) {
+          setRepos((prev) => [target, ...prev]);
+          pushToast({
+            title: "Could Not Remove Repository",
+            detail: res.error || "Please try again",
+            tone: "warning",
+          });
+          return;
+        }
+      }
+      pushToast({
+        title: `Removed ${target?.fullName || "Repository"}`,
+        detail: "Automated commits stopped for this repo",
+        tone: "info",
+      });
+    },
+    [envMode, pushToast, repos, session]
+  );
+
+  // Live exact-minute scheduler while dashboard is open: scans & commits at scheduled HH:MM
+  const autoRunSlotsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (envMode !== "gateway" || !session?.accessToken || repos.length === 0) {
+      return;
+    }
+
+    const runDueRepos = async () => {
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const dateKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const hhmm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+
+      const due = repos.filter((r) => {
+        if (!r.enabled) return false;
+        const times = r.scheduleTimes?.length ? r.scheduleTimes : ["09:00"];
+        if (!times.includes(hhmm)) return false;
+        const slotKey = `${session.id}:${r.id}:${dateKey}:${hhmm}`;
+        if (autoRunSlotsRef.current.has(slotKey)) return false;
+        try {
+          if (window.localStorage.getItem(`cadence_slot_${slotKey}`) === "1") {
+            autoRunSlotsRef.current.add(slotKey);
+            return false;
+          }
+        } catch {
+          // Ignore storage read error
+        }
+        return true;
+      });
+
+      if (due.length === 0 || !session?.accessToken) return;
+
+      for (const repo of due) {
+        const slotKey = `${session.id}:${repo.id}:${dateKey}:${hhmm}`;
+        autoRunSlotsRef.current.add(slotKey);
+        try {
+          window.localStorage.setItem(`cadence_slot_${slotKey}`, "1");
+        } catch {
+          // Ignore storage quota error
+        }
+        const res = await scanGitHubRepos(
+          session.accessToken,
+          repo.id,
+          slmPrimaryModel,
+          true
+        );
+        if (res.ok && res.data?.repos) {
+          setRepos(res.data.repos);
+          appendActivity({
+            module: "github",
+            message: `Scheduled run (${hhmm}) completed for ${repo.fullName}`,
+            detail: res.data.usedGitHubApi
+              ? "Checked repository & triggered commit/PR"
+              : "Scanned repository rules & generated patch",
+            status: "success",
+          });
+          pushToast({
+            title: `Scheduled Run Complete: ${repo.fullName}`,
+            detail: `Checked repo and committed/opened PR at ${hhmm}`,
+            tone: "success",
+          });
+        }
+      }
+    };
+
+    void runDueRepos();
+    const timer = window.setInterval(() => {
+      void runDueRepos();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [appendActivity, envMode, pushToast, repos, session, slmPrimaryModel]);
+
   const toggleRepoEnabled = useCallback(
     async (repoId: string) => {
       const current = repos.find((r) => r.id === repoId);
@@ -1850,6 +1949,7 @@ github.com/om-maurya`,
       updateRepoPolicy,
       updateRepoConfig,
       bulkUpdateAllRepos,
+      removeManagedRepo,
       runRepoScan,
       approveRepoPatch,
       internships,
@@ -1911,6 +2011,7 @@ github.com/om-maurya`,
       updateRepoPolicy,
       updateRepoConfig,
       bulkUpdateAllRepos,
+      removeManagedRepo,
       runRepoScan,
       approveRepoPatch,
       internships,
