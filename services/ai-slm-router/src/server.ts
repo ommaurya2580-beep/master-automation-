@@ -19,3 +19,7 @@ export default async function handler(
   await app.ready();
   app.server.emit("request", req, res);
 }
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = Object.assign(handler, { default: handler });
+}

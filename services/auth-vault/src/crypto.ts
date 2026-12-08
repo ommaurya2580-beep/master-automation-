@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import { SignJWT, jwtVerify } from "jose";
 import { AUTH_CONFIG } from "./config.js";
 
 export interface EncryptedBlob {
@@ -68,41 +67,118 @@ export function maskSecret(value: string): string {
   return `${value.slice(0, 4)}••••••••••••${value.slice(-4)}`;
 }
 
+function parseTtlSeconds(ttl: string): number {
+  const m = /^(\d+)\s*([smhd]?)$/i.exec(ttl.trim());
+  if (!m) return 86400;
+  const val = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === "d") return val * 86400;
+  if (unit === "h") return val * 3600;
+  if (unit === "m") return val * 60;
+  return val;
+}
+
+function toBase64Url(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function fromBase64Url(input: string): Buffer {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/");
+  return Buffer.from(padded, "base64");
+}
+
+function signHs256(
+  payload: Record<string, unknown>,
+  secret: Uint8Array,
+  ttl: string
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fullPayload = {
+    ...payload,
+    iat: nowSec,
+    exp: nowSec + parseTtlSeconds(ttl),
+  };
+  const headerB64 = toBase64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payloadB64 = toBase64Url(JSON.stringify(fullPayload));
+  const sig = crypto
+    .createHmac("sha256", secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest();
+  return `${headerB64}.${payloadB64}.${toBase64Url(sig)}`;
+}
+
+function verifyHs256(
+  token: string,
+  secret: Uint8Array
+): Record<string, unknown> {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Malformed JWT");
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(fromBase64Url(headerB64).toString("utf8")) as {
+    alg?: string;
+  };
+  if (header.alg !== "HS256") throw new Error("Unsupported JWT alg");
+
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest();
+  const actualSig = fromBase64Url(sigB64);
+  if (
+    expectedSig.length !== actualSig.length ||
+    !crypto.timingSafeEqual(expectedSig, actualSig)
+  ) {
+    throw new Error("Invalid JWT signature");
+  }
+
+  const payload = JSON.parse(
+    fromBase64Url(payloadB64).toString("utf8")
+  ) as Record<string, unknown>;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === "number" && nowSec >= payload.exp) {
+    throw new Error("JWT expired");
+  }
+  return payload;
+}
+
 export async function signAccessToken(claims: Omit<JwtUserClaims, "exp">) {
-  return new SignJWT({
-    email: claims.email,
-    name: claims.name,
-    role: claims.role,
-  })
-    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
-    .setSubject(claims.sub)
-    .setIssuedAt()
-    .setExpirationTime(AUTH_CONFIG.accessTtl)
-    .sign(AUTH_CONFIG.jwtSecret);
+  return signHs256(
+    {
+      sub: claims.sub,
+      email: claims.email,
+      name: claims.name,
+      role: claims.role,
+    },
+    AUTH_CONFIG.jwtSecret,
+    AUTH_CONFIG.accessTtl
+  );
 }
 
 export async function signRefreshToken(sub: string) {
-  return new SignJWT({ type: "refresh" })
-    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
-    .setSubject(sub)
-    .setIssuedAt()
-    .setExpirationTime(AUTH_CONFIG.refreshTtl)
-    .sign(AUTH_CONFIG.refreshSecret);
+  return signHs256(
+    { sub, type: "refresh" },
+    AUTH_CONFIG.refreshSecret,
+    AUTH_CONFIG.refreshTtl
+  );
 }
 
 export async function verifyAccessToken(token: string): Promise<JwtUserClaims> {
-  const { payload } = await jwtVerify(token, AUTH_CONFIG.jwtSecret);
+  const payload = verifyHs256(token, AUTH_CONFIG.jwtSecret);
   return {
     sub: String(payload.sub || ""),
     email: String(payload.email || ""),
     name: String(payload.name || ""),
     role: String(payload.role || "user"),
-    exp: payload.exp,
+    exp: typeof payload.exp === "number" ? payload.exp : undefined,
   };
 }
 
 export async function verifyRefreshToken(token: string): Promise<string> {
-  const { payload } = await jwtVerify(token, AUTH_CONFIG.refreshSecret);
+  const payload = verifyHs256(token, AUTH_CONFIG.refreshSecret);
   if (payload.type !== "refresh" || !payload.sub) {
     throw new Error("Invalid refresh token");
   }

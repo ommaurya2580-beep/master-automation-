@@ -1,10 +1,10 @@
+import crypto from "node:crypto";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
 } from "fastify";
 import cors from "@fastify/cors";
-import { createRemoteJWKSet, jwtVerify } from "jose";
 import { GATEWAY_CONFIG } from "./config.js";
 
 interface VerifiedUser {
@@ -14,11 +14,121 @@ interface VerifiedUser {
   role: string;
 }
 
-const FIREBASE_JWKS = createRemoteJWKSet(
-  new URL(
-    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
-  )
-);
+const FIREBASE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+let cachedJwks: { keys: Record<string, unknown>[]; expiresAt: number } | null =
+  null;
+
+function decodeBase64UrlJson<T>(part: string): T {
+  const padded = part.replace(/-/g, "+").replace(/_/g, "/");
+  return JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as T;
+}
+
+function decodeBase64UrlBuffer(part: string): Buffer {
+  const padded = part.replace(/-/g, "+").replace(/_/g, "/");
+  return Buffer.from(padded, "base64");
+}
+
+function verifyHs256Jwt(
+  token: string,
+  secret: Uint8Array
+): Record<string, unknown> {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Malformed JWT");
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string }>(headerB64);
+  if (header.alg !== "HS256") throw new Error("Unsupported JWT alg");
+
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest();
+  const actualSig = decodeBase64UrlBuffer(sigB64);
+  if (
+    expectedSig.length !== actualSig.length ||
+    !crypto.timingSafeEqual(expectedSig, actualSig)
+  ) {
+    throw new Error("Invalid JWT signature");
+  }
+
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === "number" && nowSec >= payload.exp) {
+    throw new Error("JWT expired");
+  }
+  return payload;
+}
+
+async function getFirebaseJwkByKid(
+  kid: string
+): Promise<Record<string, unknown> | undefined> {
+  const now = Date.now();
+  if (!cachedJwks || now > cachedJwks.expiresAt) {
+    const res = await fetch(FIREBASE_JWKS_URL);
+    if (!res.ok) throw new Error("Failed to fetch Firebase JWKS");
+    const body = (await res.json()) as { keys?: Record<string, unknown>[] };
+    cachedJwks = {
+      keys: Array.isArray(body.keys) ? body.keys : [],
+      expiresAt: now + 3600_000,
+    };
+  }
+  let match = cachedJwks.keys.find((k) => k.kid === kid);
+  if (!match) {
+    // Key rotation fallback: refresh once
+    const res = await fetch(FIREBASE_JWKS_URL);
+    if (res.ok) {
+      const body = (await res.json()) as { keys?: Record<string, unknown>[] };
+      cachedJwks = {
+        keys: Array.isArray(body.keys) ? body.keys : [],
+        expiresAt: now + 3600_000,
+      };
+      match = cachedJwks.keys.find((k) => k.kid === kid);
+    }
+  }
+  return match;
+}
+
+async function verifyFirebaseIdToken(
+  token: string,
+  projectId: string
+): Promise<Record<string, unknown>> {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Malformed Firebase JWT");
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Invalid Firebase token header");
+  }
+
+  const jwk = await getFirebaseJwkByKid(header.kid);
+  if (!jwk) throw new Error("Unknown Firebase signing key");
+
+  const publicKey = crypto.createPublicKey({
+    key: jwk as crypto.JsonWebKeyInput["key"],
+    format: "jwk",
+  });
+  const ok = crypto.verify(
+    "RSA-SHA256",
+    Buffer.from(`${headerB64}.${payloadB64}`),
+    publicKey,
+    decodeBase64UrlBuffer(sigB64)
+  );
+  if (!ok) throw new Error("Invalid Firebase signature");
+
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || nowSec >= payload.exp) {
+    throw new Error("Firebase token expired");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error("Invalid Firebase issuer");
+  }
+  if (payload.aud !== projectId) {
+    throw new Error("Invalid Firebase audience");
+  }
+  return payload;
+}
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -195,7 +305,7 @@ export function buildGatewayApp(): FastifyInstance {
 
     const token = authHeader.slice(7);
     try {
-      const { payload } = await jwtVerify(token, GATEWAY_CONFIG.jwtSecret);
+      const payload = verifyHs256Jwt(token, GATEWAY_CONFIG.jwtSecret);
       req.authUser = {
         sub: String(payload.sub || ""),
         email: String(payload.email || ""),
@@ -209,10 +319,10 @@ export function buildGatewayApp(): FastifyInstance {
 
     if (GATEWAY_CONFIG.firebaseProjectId) {
       try {
-        const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
-          issuer: `https://securetoken.google.com/${GATEWAY_CONFIG.firebaseProjectId}`,
-          audience: GATEWAY_CONFIG.firebaseProjectId,
-        });
+        const payload = await verifyFirebaseIdToken(
+          token,
+          GATEWAY_CONFIG.firebaseProjectId
+        );
         const firebaseUid = String(payload.sub || payload.user_id || "").trim();
         if (!firebaseUid) {
           return reply.code(401).send({ error: "Firebase token missing subject" });
@@ -449,4 +559,14 @@ export function buildGatewayApp(): FastifyInstance {
   });
 
   return app;
+}
+
+let vercelApp: FastifyInstance | null = null;
+export default async function handler(
+  req: import("node:http").IncomingMessage,
+  res: import("node:http").ServerResponse
+) {
+  if (!vercelApp) vercelApp = buildGatewayApp();
+  await vercelApp.ready();
+  vercelApp.server.emit("request", req, res);
 }

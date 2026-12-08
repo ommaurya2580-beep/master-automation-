@@ -126,3 +126,13 @@ ${candidateName}`;
 
   return app;
 }
+
+let vercelApp: FastifyInstance | null = null;
+export default async function handler(
+  req: import("node:http").IncomingMessage,
+  res: import("node:http").ServerResponse
+) {
+  if (!vercelApp) vercelApp = buildSlmRouterApp();
+  await vercelApp.ready();
+  vercelApp.server.emit("request", req, res);
+}
