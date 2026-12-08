@@ -6,8 +6,9 @@ import {
   createUserWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  sendPasswordResetEmail,
   updateProfile,
-  onAuthStateChanged,
+  onIdTokenChanged,
   type Auth,
   type User,
 } from "firebase/auth";
@@ -78,12 +79,24 @@ export async function firebaseSignOut() {
   if (auth) await signOut(auth);
 }
 
+export async function firebaseRefreshToken(): Promise<string | null> {
+  const auth = getFirebaseAuth();
+  if (!auth?.currentUser) return null;
+  return auth.currentUser.getIdToken(true);
+}
+
+export async function firebaseResetPassword(email: string): Promise<void> {
+  const auth = getFirebaseAuth();
+  if (!auth) throw new Error("Firebase is not configured");
+  await sendPasswordResetEmail(auth, email);
+}
+
 export function subscribeFirebaseAuth(
   callback: (user: User | null, token?: string) => void
 ) {
   const auth = getFirebaseAuth();
   if (!auth) return () => {};
-  return onAuthStateChanged(auth, async (user) => {
+  return onIdTokenChanged(auth, async (user) => {
     if (user) {
       const token = await user.getIdToken();
       callback(user, token);

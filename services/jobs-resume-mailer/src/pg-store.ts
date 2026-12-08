@@ -122,10 +122,25 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
     max: 3,
   });
 
+  async function ensureUserRow(userId: string) {
+    await pool.query(
+      `INSERT INTO users (id, email, name, role) VALUES ($1, $2, 'Developer', 'user') ON CONFLICT (id) DO NOTHING`,
+      [userId, `${userId}@firebase.local`]
+    ).catch(() => undefined);
+  }
+
   let initialized = false;
   async function ensureSchema() {
     if (initialized) return;
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        password_hash TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS role_profiles (
         id TEXT NOT NULL,
         user_id TEXT NOT NULL,
@@ -214,6 +229,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
     },
     async saveRoleWithPdf(params) {
       await ensureSchema();
+      await ensureUserRow(params.userId);
       const id = params.roleId || `role-${Date.now()}`;
       const buf = params.pdfBase64
         ? Buffer.from(
@@ -281,6 +297,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
     async addOpportunities(items) {
       await ensureSchema();
       for (const o of items) {
+        await ensureUserRow(o.userId);
         await pool.query(
           `INSERT INTO internship_opportunities (
             id, user_id, role, company, location, stipend, source, source_url,

@@ -67,19 +67,30 @@ export function createVaultRepository(dataFile: string): IVaultRepo {
         return jsonStore.findUserById(id);
       },
       async ensureExternalUser(id, email, name) {
-        if (!jsonStore.findUserById(id)) {
-          jsonStore.createUser({
-            id,
-            email,
-            name,
-            role: "user",
-            passwordHash: hashPassword(id + "_firebase_external"),
-            createdAt: new Date().toISOString(),
-          });
+        const isSynthetic =
+          !email ||
+          email.endsWith("@oauth.user") ||
+          email.endsWith("@firebase.user") ||
+          email.endsWith("@firebase.local");
+        const existing = jsonStore.findUserById(id);
+        if (existing) {
+          return;
         }
+        const safeEmail =
+          !isSynthetic && !jsonStore.findUserByEmail(email)
+            ? email
+            : `${id}@firebase.local`;
+        jsonStore.createUser({
+          id,
+          email: safeEmail,
+          name: name || "Developer",
+          role: "user",
+          passwordHash: hashPassword(id + "_firebase_external"),
+          createdAt: new Date().toISOString(),
+        });
       },
       async listAllUserIds() {
-        return ["usr_01_om_maurya"];
+        return jsonStore.listUserIds();
       },
       async createUser(user) {
         return jsonStore.createUser(user);
@@ -190,10 +201,53 @@ export function createVaultRepository(dataFile: string): IVaultRepo {
     },
     async ensureExternalUser(id, email, name) {
       await ensureSchema();
+      const isSynthetic =
+        !email ||
+        email.endsWith("@oauth.user") ||
+        email.endsWith("@firebase.user") ||
+        email.endsWith("@firebase.local");
+
+      const byId = await pool.query(`SELECT id, email, name FROM users WHERE id = $1`, [id]);
+      if (byId.rows.length > 0) {
+        const current = byId.rows[0] as { id: string; email: string; name: string };
+        const currentIsSynthetic =
+          current.email.endsWith("@oauth.user") ||
+          current.email.endsWith("@firebase.user") ||
+          current.email.endsWith("@firebase.local");
+        const nextEmail = !isSynthetic && currentIsSynthetic ? email : current.email;
+        const nextName =
+          name && (!current.name || current.name === "Developer" || current.name === "User")
+            ? name
+            : current.name;
+
+        if (nextEmail !== current.email || nextName !== current.name) {
+          const emailTaken =
+            nextEmail !== current.email
+              ? (await pool.query(`SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2`, [nextEmail, id])).rows.length > 0
+              : false;
+          await pool.query(`UPDATE users SET email = $2, name = $3 WHERE id = $1`, [
+            id,
+            emailTaken ? current.email : nextEmail,
+            nextName || "Developer",
+          ]);
+        }
+        await seedUserDefaults(id);
+        return;
+      }
+
+      let safeEmail = isSynthetic ? `${id}@firebase.local` : email;
+      const emailOwner = await pool.query(
+        `SELECT id FROM users WHERE LOWER(email) = LOWER($1)`,
+        [safeEmail]
+      );
+      if (emailOwner.rows.length > 0) {
+        safeEmail = `${id}@firebase.local`;
+      }
+
       await pool.query(
         `INSERT INTO users (id, email, name, role) VALUES ($1, $2, $3, 'user')
-         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name`,
-        [id, email || `${id}@firebase.user`, name || "Developer"]
+         ON CONFLICT (id) DO NOTHING`,
+        [id, safeEmail, name || "Developer"]
       );
       await seedUserDefaults(id);
     },

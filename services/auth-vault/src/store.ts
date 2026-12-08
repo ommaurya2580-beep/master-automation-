@@ -130,6 +130,11 @@ export class VaultStore {
     return db.users.find((u) => u.id === id);
   }
 
+  listUserIds(): string[] {
+    const db = this.read();
+    return db.users.map((u) => u.id);
+  }
+
   createUser(user: StoredUser): StoredUser {
     const db = this.read();
     db.users.push(user);

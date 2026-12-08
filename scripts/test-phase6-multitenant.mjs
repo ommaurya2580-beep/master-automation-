@@ -53,7 +53,33 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
       name: "Alice",
     }),
   });
-  const aliceToken = (await regAlice.json()).accessToken;
+  const aliceAuth = await regAlice.json();
+  const aliceToken = aliceAuth.accessToken;
+
+  // 1b. Security check: direct x-user-id spoofing on auth-vault without internal secret must fail (401)
+  const authBase = GATEWAY_CONFIG.services.authVault;
+  const spoofRes = await fetch(`${authBase}/vault/credentials`, {
+    headers: { "x-user-id": aliceAuth.user.id },
+  });
+  assert.equal(spoofRes.status, 401);
+
+  // 1c. Auth verify + refresh token via gateway must succeed
+  const verifyRes = await fetch(`${gwBase}/api/v1/auth/verify`, {
+    headers: { authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(verifyRes.status, 200);
+  const verifyJson = await verifyRes.json();
+  assert.equal(verifyJson.valid, true);
+  assert.equal(verifyJson.user.id, aliceAuth.user.id);
+
+  const refreshRes = await fetch(`${gwBase}/api/v1/auth/refresh`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ refreshToken: aliceAuth.refreshToken }),
+  });
+  assert.equal(refreshRes.status, 200);
+  const refreshJson = await refreshRes.json();
+  assert.ok(typeof refreshJson.accessToken === "string" && refreshJson.accessToken.length > 20);
 
   const regBob = await fetch(`${gwBase}/api/v1/auth/register`, {
     method: "POST",

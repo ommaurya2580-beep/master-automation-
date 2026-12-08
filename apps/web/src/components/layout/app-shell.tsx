@@ -42,6 +42,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     signInDemo,
     signInWithGoogle,
     authenticateGateway,
+    resetPassword,
     signOut,
     commandOpen,
     setCommandOpen,
@@ -60,6 +61,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [loginName, setLoginName] = useState("");
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const pausedCount = useMemo(
     () => copilotQueue.filter((c) => c.status === "paused-captcha").length,
@@ -144,22 +147,44 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="mt-5 space-y-4"
             onSubmit={async (e) => {
               e.preventDefault();
-              if (loginEmail.trim() && loginPassword.trim()) {
-                await authenticateGateway(
-                  loginEmail.trim(),
-                  loginPassword,
-                  authMode,
-                  loginName.trim() || undefined
-                );
+              if (!loginEmail.trim() || loginPassword.length < 6) {
+                setAuthError("Enter a valid email and at least 6 character password.");
+                return;
+              }
+              setAuthBusy(true);
+              setAuthError(null);
+              const res = await authenticateGateway(
+                loginEmail.trim(),
+                loginPassword,
+                authMode,
+                loginName.trim() || undefined
+              );
+              setAuthBusy(false);
+              if (!res.ok && res.error) {
+                setAuthError(res.error);
               }
             }}
           >
+            {authError && (
+              <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-600 dark:text-rose-400">
+                {authError}
+              </div>
+            )}
             {firebaseEnabled && (
               <>
                 <button
                   type="button"
-                  onClick={signInWithGoogle}
-                  className="w-full rounded-md border border-line-strong bg-canvas px-3 py-2 text-[13px] font-medium text-ink hover:bg-subtle transition-colors"
+                  disabled={authBusy}
+                  onClick={async () => {
+                    setAuthBusy(true);
+                    setAuthError(null);
+                    const res = await signInWithGoogle();
+                    setAuthBusy(false);
+                    if (!res.ok && res.error) {
+                      setAuthError(res.error);
+                    }
+                  }}
+                  className="w-full rounded-md border border-line-strong bg-canvas px-3 py-2 text-[13px] font-medium text-ink hover:bg-subtle disabled:opacity-50 transition-colors"
                 >
                   Continue with Google (Firebase)
                 </button>
@@ -176,7 +201,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="flex rounded-md border border-line bg-canvas p-0.5 text-[12px]">
               <button
                 type="button"
-                onClick={() => setAuthMode("login")}
+                onClick={() => {
+                  setAuthMode("login");
+                  setAuthError(null);
+                }}
                 className={`flex-1 rounded py-1 font-medium ${
                   authMode === "login"
                     ? "bg-surface text-ink shadow-sm"
@@ -187,7 +215,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
               <button
                 type="button"
-                onClick={() => setAuthMode("register")}
+                onClick={() => {
+                  setAuthMode("register");
+                  setAuthError(null);
+                }}
                 className={`flex-1 rounded py-1 font-medium ${
                   authMode === "register"
                     ? "bg-surface text-ink shadow-sm"
@@ -225,25 +256,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               />
             </div>
             <div>
-              <label className="block text-[12px] font-medium text-ink">
-                Password
-              </label>
+              <div className="flex items-center justify-between">
+                <label className="block text-[12px] font-medium text-ink">
+                  Password
+                </label>
+                {firebaseEnabled && authMode === "login" && (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={async () => {
+                      if (!loginEmail.trim()) {
+                        setAuthError("Enter your Workspace Email first to reset password.");
+                        return;
+                      }
+                      setAuthBusy(true);
+                      setAuthError(null);
+                      const res = await resetPassword(loginEmail.trim());
+                      setAuthBusy(false);
+                      if (!res.ok && res.error) setAuthError(res.error);
+                    }}
+                    className="text-[11px] text-muted hover:text-ink underline underline-offset-2"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
                 placeholder="Min 6 characters"
+                minLength={6}
                 className="mt-1.5 w-full rounded-md border border-line bg-canvas px-3 py-2 text-[13px] text-ink outline-none focus:border-ink"
                 required
               />
             </div>
             <button
               type="submit"
-              className="w-full rounded-md bg-ink px-3 py-2 text-[13px] font-medium text-canvas hover:opacity-90 transition-opacity"
+              disabled={authBusy}
+              className="w-full rounded-md bg-ink px-3 py-2 text-[13px] font-medium text-canvas hover:opacity-90 disabled:opacity-50 transition-opacity"
             >
-              {authMode === "login"
-                ? "Sign In to My Workspace"
-                : "Create Isolated Workspace"}
+              {authBusy
+                ? "Verifying..."
+                : authMode === "login"
+                  ? "Sign In to My Workspace"
+                  : "Create Isolated Workspace"}
             </button>
 
             <div className="border-t border-line pt-3 flex items-center justify-between gap-2">

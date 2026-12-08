@@ -16,7 +16,7 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from "@/components/ui/primitives";
-import { GATEWAY_ENDPOINTS } from "@/lib/api-client";
+import { GATEWAY_ENDPOINTS, getPublicGatewayBase } from "@/lib/api-client";
 
 const SLM_MODELS = [
   {
@@ -49,11 +49,14 @@ export default function ArchitectureVaultPage() {
     slmFallbackEnabled,
     setSlmFallbackEnabled,
     session,
-    signInDemo,
+    rotateSessionToken,
   } = useApp();
 
   const [editingCredId, setEditingCredId] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
+  const gatewayDisplay =
+    getPublicGatewayBase() ||
+    (typeof window !== "undefined" ? window.location.host : "localhost:8000");
 
   return (
     <div className="space-y-6">
@@ -83,7 +86,7 @@ export default function ArchitectureVaultPage() {
               </h2>
             </div>
             <button
-              onClick={() => session && signInDemo(session.email)}
+              onClick={() => void rotateSessionToken()}
               className="rounded-md border border-line bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
             >
               Rotate JWT
@@ -95,7 +98,7 @@ export default function ArchitectureVaultPage() {
           <div className="grid grid-cols-2 gap-2 text-[12px]">
             <div className="rounded border border-line bg-subtle/50 px-3 py-2">
               <div className="text-[11px] text-muted">Gateway Base</div>
-              <div className="font-mono text-ink">localhost:8000</div>
+              <div className="truncate font-mono text-ink">{gatewayDisplay}</div>
             </div>
             <div className="rounded border border-line bg-subtle/50 px-3 py-2">
               <div className="text-[11px] text-muted">Token TTL</div>

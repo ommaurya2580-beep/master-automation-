@@ -146,7 +146,9 @@ export interface UserSession {
   email: string;
   name: string;
   role: string;
+  authProvider?: "firebase" | "gateway" | "sandbox";
   accessToken?: string;
+  refreshToken?: string;
   jwtTokenPreview: string;
   expiresIn: string;
 }

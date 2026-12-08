@@ -44,10 +44,25 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
     max: 3,
   });
 
+  async function ensureUserRow(userId: string) {
+    await pool.query(
+      `INSERT INTO users (id, email, name, role) VALUES ($1, $2, 'Developer', 'user') ON CONFLICT (id) DO NOTHING`,
+      [userId, `${userId}@firebase.local`]
+    ).catch(() => undefined);
+  }
+
   let initialized = false;
   async function ensureSchema() {
     if (initialized) return;
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        password_hash TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS managed_repos (
         id TEXT NOT NULL,
         user_id TEXT NOT NULL,
@@ -110,6 +125,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
     },
     async addRepo(repo) {
       await ensureSchema();
+      await ensureUserRow(repo.userId);
       await pool.query(
         `INSERT INTO managed_repos (
           id, user_id, full_name, category, branch, enabled, commit_policy, schedule_cron,

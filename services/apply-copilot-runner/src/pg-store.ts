@@ -48,10 +48,25 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
     max: 3,
   });
 
+  async function ensureUserRow(userId: string) {
+    await pool.query(
+      `INSERT INTO users (id, email, name, role) VALUES ($1, $2, 'Developer', 'user') ON CONFLICT (id) DO NOTHING`,
+      [userId, `${userId}@firebase.local`]
+    ).catch(() => undefined);
+  }
+
   let initialized = false;
   async function ensureSchema() {
     if (initialized) return;
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        password_hash TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS copilot_applications (
         id TEXT NOT NULL,
         user_id TEXT NOT NULL,
@@ -105,6 +120,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
     },
     async addForUser(record) {
       await ensureSchema();
+      await ensureUserRow(record.userId);
       await pool.query(
         `INSERT INTO copilot_applications (
           id, user_id, platform, role, company, location, stipend, match_score,
@@ -152,6 +168,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
     },
     async issuePairingToken(userId) {
       await ensureSchema();
+      await ensureUserRow(userId);
       const token = `cad_pair_${crypto.randomBytes(12).toString("hex")}`;
       await pool.query(
         `INSERT INTO copilot_pairing_tokens (token, user_id) VALUES ($1, $2)`,

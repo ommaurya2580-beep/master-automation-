@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -27,6 +28,7 @@ import {
   fetchVaultCredentials,
   getPublicGatewayBase,
   loginWithGateway,
+  refreshGatewayToken,
   registerWithGateway,
   resumeCopilotAppApi,
   runCopilotBatchApi,
@@ -40,8 +42,11 @@ import {
   updateGitHubRepo,
   updateOpportunityApi,
   uploadRoleResumeApi,
+  verifyAuthSessionApi,
 } from "@/lib/api-client";
 import {
+  firebaseRefreshToken,
+  firebaseResetPassword,
   firebaseSignInEmail,
   firebaseSignInGoogle,
   firebaseSignOut,
@@ -88,13 +93,15 @@ interface AppContextValue {
   session: UserSession | null;
   firebaseEnabled: boolean;
   signInDemo: (email: string) => void;
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
   authenticateGateway: (
     email: string,
     password: string,
     mode: "login" | "register",
     name?: string
-  ) => Promise<void>;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  resetPassword: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  rotateSessionToken: () => Promise<void>;
   signOut: () => void;
   remoteGitHubRepos: {
     id: number;
@@ -168,8 +175,12 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-const STORAGE_KEY = "cadence_workbench_state_v2";
+const STORAGE_PREFIX = "cadence_workbench_state_v2";
 const SESSION_KEY = "cadence_session_v2";
+
+function storageKeyForSession(sessionId?: string | null) {
+  return `${STORAGE_PREFIX}_${sessionId || "sandbox"}`;
+}
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>("light");
@@ -177,6 +188,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<UserSession | null>(null);
   const [firebaseEnabled] = useState<boolean>(() => isFirebaseConfigured());
   const [commandOpen, setCommandOpen] = useState(false);
+  const hydratedUidRef = useRef<string | null>(null);
 
   const [repos, setRepos] = useState<ManagedRepo[]>(INITIAL_REPOS);
   const [remoteGitHubRepos, setRemoteGitHubRepos] = useState<
@@ -207,6 +219,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
+        // Remove legacy shared cache key to avoid cross-user state leakage
+        window.localStorage.removeItem(STORAGE_PREFIX);
         const savedTheme = window.localStorage.getItem("cadence_theme") as ThemeMode | null;
         if (savedTheme === "dark" || savedTheme === "light") {
           setTheme(savedTheme);
@@ -214,20 +228,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const savedSessionRaw = window.localStorage.getItem(SESSION_KEY);
         if (savedSessionRaw) {
           const parsedSession = JSON.parse(savedSessionRaw) as UserSession;
-          if (parsedSession?.email) {
+          if (parsedSession?.email && parsedSession.authProvider !== "firebase") {
             setSession(parsedSession);
-          }
-        }
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed.repos)) setRepos(parsed.repos);
-          if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
-          if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
-          if (Array.isArray(parsed.copilotQueue)) setCopilotQueue(parsed.copilotQueue);
-          if (Array.isArray(parsed.activities)) setActivities(parsed.activities);
-          if (typeof parsed.slmPrimaryModel === "string") {
-            setSlmPrimaryModel(parsed.slmPrimaryModel);
+            const raw = window.localStorage.getItem(
+              storageKeyForSession(parsedSession.id)
+            );
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed.repos)) setRepos(parsed.repos);
+              if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
+              if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
+              if (Array.isArray(parsed.copilotQueue)) setCopilotQueue(parsed.copilotQueue);
+              if (Array.isArray(parsed.activities)) setActivities(parsed.activities);
+              if (typeof parsed.slmPrimaryModel === "string") {
+                setSlmPrimaryModel(parsed.slmPrimaryModel);
+              }
+            }
           }
         }
       } catch {
@@ -260,9 +276,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [theme]);
 
   useEffect(() => {
+    if (!session) return;
     try {
       window.localStorage.setItem(
-        STORAGE_KEY,
+        storageKeyForSession(session.id),
         JSON.stringify({
           repos,
           roleProfiles,
@@ -275,7 +292,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage quota errors
     }
-  }, [repos, roleProfiles, internships, copilotQueue, activities, slmPrimaryModel]);
+  }, [session, repos, roleProfiles, internships, copilotQueue, activities, slmPrimaryModel]);
 
   // Global Cmd/Ctrl + K shortcut
   useEffect(() => {
@@ -324,37 +341,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }, []);
 
-  const hydrateFromGateway = useCallback(async (token: string) => {
-    const [vaultRes, ghRes, rolesRes, oppsRes, copRes, healthRes] =
+  const hydrateFromGateway = useCallback(async (token: string, userId?: string) => {
+    // Ensure user row & default vault rows exist before querying downstream tables
+    const [, vaultRes] = await Promise.all([
+      verifyAuthSessionApi(token),
+      fetchVaultCredentials(token),
+    ]);
+    if (vaultRes.ok && vaultRes.data?.credentials) {
+      setCredentials(vaultRes.data.credentials);
+    }
+
+    const [ghRes, rolesRes, oppsRes, copRes, healthRes] =
       await Promise.all([
-        fetchVaultCredentials(token),
         fetchGitHubRepos(token),
         fetchRoleProfiles(token),
         fetchOpportunitiesApi(token),
         fetchCopilotApplicationsApi(token),
         fetchGatewayHealth(),
       ]);
-    if (vaultRes.ok && vaultRes.data?.credentials) {
-      setCredentials(vaultRes.data.credentials);
-    }
     if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
       setRepos(ghRes.data.repos);
+    } else {
+      setRepos([]);
     }
     if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
       setRoleProfiles(rolesRes.data.roles);
+    } else {
+      setRoleProfiles([]);
     }
     if (oppsRes.ok && Array.isArray(oppsRes.data?.opportunities)) {
       setInternships(oppsRes.data.opportunities);
+    } else {
+      setInternships([]);
     }
     if (copRes.ok && Array.isArray(copRes.data?.applications)) {
       setCopilotQueue(copRes.data.applications);
+    } else {
+      setCopilotQueue([]);
     }
     if (healthRes.ok && healthRes.data) {
       setServices([healthRes.data.gateway, ...healthRes.data.services]);
     }
+    if (userId) {
+      hydratedUidRef.current = userId;
+    }
   }, []);
 
-  // Listen to Firebase Auth state when configured
+  // Listen to Firebase ID Token state when configured (handles auto-refresh every ~55m)
   useEffect(() => {
     if (!firebaseEnabled) return;
     return subscribeFirebaseAuth(async (fbUser, fbToken) => {
@@ -364,12 +397,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           email: fbUser.email || "",
           name: fbUser.displayName || fbUser.email?.split("@")[0] || "Developer",
           role: "user",
+          authProvider: "firebase",
           accessToken: fbToken,
           jwtTokenPreview: `${fbToken.slice(0, 34)}...${fbToken.slice(-6)}`,
           expiresIn: "1h (Firebase)",
         });
         setEnvMode("gateway");
-        await hydrateFromGateway(fbToken);
+        if (hydratedUidRef.current !== fbUser.uid) {
+          hydratedUidRef.current = fbUser.uid;
+          await hydrateFromGateway(fbToken, fbUser.uid);
+        }
+      } else {
+        setSession((prev) => (prev?.authProvider === "firebase" ? null : prev));
+        if (hydratedUidRef.current) {
+          hydratedUidRef.current = null;
+        }
       }
     });
   }, [firebaseEnabled, hydrateFromGateway]);
@@ -396,9 +438,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const signInDemo = useCallback(
     (email: string) => {
       const namePart = email.split("@")[0] || "Developer";
+      hydratedUidRef.current = null;
       setEnvMode("sandbox");
       setSession({
         ...DEFAULT_USER_SESSION,
+        authProvider: "sandbox",
         email,
         name: namePart
           .split(/[._-]/)
@@ -425,28 +469,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = useCallback(async () => {
     try {
       const { user, token } = await firebaseSignInGoogle();
+      hydratedUidRef.current = user.uid;
+      setRepos([]);
+      setRoleProfiles([]);
+      setInternships([]);
+      setCopilotQueue([]);
       setSession({
         id: user.uid,
         email: user.email || "",
         name: user.displayName || "Developer",
         role: "user",
+        authProvider: "firebase",
         accessToken: token,
         jwtTokenPreview: `${token.slice(0, 34)}...${token.slice(-6)}`,
         expiresIn: "1h (Firebase)",
       });
       setEnvMode("gateway");
-      await hydrateFromGateway(token);
+      await hydrateFromGateway(token, user.uid);
       pushToast({
         title: "Signed In with Google (Firebase)",
         detail: user.email || "",
         tone: "success",
       });
+      return { ok: true };
     } catch (err) {
+      const message = err instanceof Error ? err.message : "Check Firebase config";
       pushToast({
         title: "Google Sign-In Failed",
-        detail: err instanceof Error ? err.message : "Check Firebase config",
+        detail: message,
         tone: "warning",
       });
+      return { ok: false, error: message };
     }
   }, [hydrateFromGateway, pushToast]);
 
@@ -468,30 +521,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 )
               : await firebaseSignInEmail(email, password);
 
+          hydratedUidRef.current = user.uid;
+          setRepos([]);
+          setRoleProfiles([]);
+          setInternships([]);
+          setCopilotQueue([]);
           setSession({
             id: user.uid,
             email: user.email || email,
             name: user.displayName || name || email.split("@")[0] || "Developer",
             role: "user",
+            authProvider: "firebase",
             accessToken: token,
             jwtTokenPreview: `${token.slice(0, 34)}...${token.slice(-6)}`,
             expiresIn: "1h (Firebase)",
           });
           setEnvMode("gateway");
-          await hydrateFromGateway(token);
+          await hydrateFromGateway(token, user.uid);
           pushToast({
             title: "Firebase Auth Verified",
             detail: user.email || email,
             tone: "success",
           });
-          return;
+          return { ok: true };
         } catch (err) {
+          const message =
+            err instanceof Error ? err.message : "Check email/password";
           pushToast({
             title: "Firebase Auth Failed",
-            detail: err instanceof Error ? err.message : "Check email/password",
+            detail: message,
             tone: "warning",
           });
-          return;
+          return { ok: false, error: message };
         }
       }
 
@@ -506,17 +567,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       if (res.ok && res.data) {
         const token = res.data.accessToken;
+        hydratedUidRef.current = res.data.user.id;
+        setRepos([]);
+        setRoleProfiles([]);
+        setInternships([]);
+        setCopilotQueue([]);
         setSession({
           id: res.data.user.id,
           email: res.data.user.email,
           name: res.data.user.name,
           role: res.data.user.role,
+          authProvider: "gateway",
           accessToken: token,
+          refreshToken: res.data.refreshToken,
           jwtTokenPreview: `${token.slice(0, 38)}...${token.slice(-6)}`,
           expiresIn: res.data.expiresIn,
         });
         setEnvMode("gateway");
-        await hydrateFromGateway(token);
+        await hydrateFromGateway(token, res.data.user.id);
         appendActivity({
           module: "auth",
           message: `Authenticated ${res.data.user.email} via Gateway`,
@@ -528,28 +596,114 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           detail: res.data.user.email,
           tone: "success",
         });
-        return;
+        return { ok: true };
       }
 
       if (res.status === 401 || res.status === 409 || res.status === 400) {
+        const message = res.error || "Check credentials";
         pushToast({
           title: "Authentication Failed",
-          detail: res.error || "Check credentials",
+          detail: message,
           tone: "warning",
         });
-        return;
+        return { ok: false, error: message };
       }
 
+      const offlineMsg =
+        "Gateway unreachable. Check deployment or click Preview Demo Sandbox.";
       pushToast({
         title: "Gateway Offline",
-        detail: "Start backend (`npm start`) or click Preview UI Sandbox",
+        detail: offlineMsg,
         tone: "warning",
       });
+      return { ok: false, error: offlineMsg };
     },
     [appendActivity, firebaseEnabled, hydrateFromGateway, pushToast]
   );
 
+  const resetPassword = useCallback(
+    async (email: string) => {
+      if (!firebaseEnabled) {
+        return {
+          ok: false,
+          error: "Password reset email requires Firebase Auth to be configured.",
+        };
+      }
+      try {
+        await firebaseResetPassword(email);
+        pushToast({
+          title: "Password Reset Email Sent",
+          detail: `Check inbox for ${email}`,
+          tone: "success",
+        });
+        return { ok: true };
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Could not send reset email";
+        pushToast({
+          title: "Reset Failed",
+          detail: message,
+          tone: "warning",
+        });
+        return { ok: false, error: message };
+      }
+    },
+    [firebaseEnabled, pushToast]
+  );
+
+  const rotateSessionToken = useCallback(async () => {
+    if (!session) return;
+    if (session.authProvider === "firebase") {
+      const nextToken = await firebaseRefreshToken();
+      if (nextToken) {
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                accessToken: nextToken,
+                jwtTokenPreview: `${nextToken.slice(0, 34)}...${nextToken.slice(-6)}`,
+              }
+            : prev
+        );
+        pushToast({
+          title: "Firebase ID Token Refreshed",
+          detail: "Live session token rotated via Google JWKS",
+          tone: "success",
+        });
+      }
+      return;
+    }
+
+    if (session.authProvider === "gateway" && session.refreshToken) {
+      const res = await refreshGatewayToken(session.refreshToken);
+      if (res.ok && res.data?.accessToken) {
+        const nextToken = res.data.accessToken;
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                accessToken: nextToken,
+                jwtTokenPreview: `${nextToken.slice(0, 38)}...${nextToken.slice(-6)}`,
+                expiresIn: res.data?.expiresIn || prev.expiresIn,
+              }
+            : prev
+        );
+        pushToast({
+          title: "Gateway JWT Rotated",
+          detail: "Fresh HS256 token issued",
+          tone: "success",
+        });
+        return;
+      }
+    }
+
+    if (session.authProvider === "sandbox" || envMode === "sandbox") {
+      signInDemo(session.email);
+    }
+  }, [envMode, pushToast, session, signInDemo]);
+
   const signOut = useCallback(async () => {
+    hydratedUidRef.current = null;
     await firebaseSignOut();
     setSession(null);
     setRepos([]);
@@ -1494,6 +1648,8 @@ github.com/om-maurya`,
       signInDemo,
       signInWithGoogle,
       authenticateGateway,
+      resetPassword,
+      rotateSessionToken,
       signOut,
       remoteGitHubRepos,
       loadRemoteGitHubRepos,
@@ -1551,6 +1707,8 @@ github.com/om-maurya`,
       signInDemo,
       signInWithGoogle,
       authenticateGateway,
+      resetPassword,
+      rotateSessionToken,
       signOut,
       remoteGitHubRepos,
       loadRemoteGitHubRepos,

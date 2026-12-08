@@ -10,6 +10,8 @@ export const GATEWAY_CONFIG = {
     process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
     "",
   cronSecret: process.env.CRON_SECRET || "cadence_dev_cron_secret",
+  internalSecret:
+    process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
   rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 120),
   rateLimitWindowMs: 60_000,
   services: {

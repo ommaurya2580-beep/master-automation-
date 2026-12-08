@@ -100,6 +100,23 @@ export function registerWithGateway(
   });
 }
 
+export function refreshGatewayToken(refreshToken: string) {
+  return gatewayRequest<{ accessToken: string; expiresIn: string }>(
+    "/api/v1/auth/refresh",
+    {
+      method: "POST",
+      body: JSON.stringify({ refreshToken }),
+    }
+  );
+}
+
+export function verifyAuthSessionApi(token: string) {
+  return gatewayRequest<{
+    valid: boolean;
+    user?: { id: string; email: string; name: string; role: string };
+  }>(GATEWAY_ENDPOINTS.authVerify, { token });
+}
+
 export function fetchGatewayHealth() {
   return gatewayRequest<{
     gateway: ServiceHealth;

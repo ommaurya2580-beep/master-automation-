@@ -20,7 +20,12 @@ async function resolveUserIdentity(req: FastifyRequest): Promise<{
   name: string;
 } | null> {
   const forwardedUserId = req.headers["x-user-id"];
-  if (typeof forwardedUserId === "string" && forwardedUserId.trim()) {
+  const internalSecret = req.headers["x-internal-secret"];
+  if (
+    typeof forwardedUserId === "string" &&
+    forwardedUserId.trim() &&
+    internalSecret === AUTH_CONFIG.internalSecret
+  ) {
     const email =
       typeof req.headers["x-user-email"] === "string"
         ? req.headers["x-user-email"]
@@ -155,16 +160,26 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
   );
 
   app.get("/auth/verify", async (req, reply) => {
-    const authHeader = req.headers.authorization;
-    if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
-      return reply.code(401).send({ valid: false, error: "Missing Bearer token" });
+    const identity = await resolveUserIdentity(req);
+    if (!identity) {
+      return reply.code(401).send({ valid: false, error: "Invalid or missing token" });
     }
-    try {
-      const claims = await verifyAccessToken(authHeader.slice(7));
-      return { valid: true, claims };
-    } catch {
-      return reply.code(401).send({ valid: false, error: "Invalid JWT" });
-    }
+    await repo.ensureExternalUser(identity.userId, identity.email, identity.name);
+    return {
+      valid: true,
+      user: {
+        id: identity.userId,
+        email: identity.email,
+        name: identity.name,
+        role: "user",
+      },
+      claims: {
+        sub: identity.userId,
+        email: identity.email,
+        name: identity.name,
+        role: "user",
+      },
+    };
   });
 
   app.get("/vault/credentials", async (req, reply) => {

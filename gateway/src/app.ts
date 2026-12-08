@@ -104,6 +104,7 @@ async function proxyRequest(
     headers["x-user-email"] = req.authUser.email;
     headers["x-user-name"] = req.authUser.name;
     headers["x-user-role"] = req.authUser.role;
+    headers["x-internal-secret"] = GATEWAY_CONFIG.internalSecret;
   }
   const pairingHeader = req.headers["x-pairing-token"];
   if (typeof pairingHeader === "string") {
@@ -141,7 +142,7 @@ export function buildGatewayApp(): FastifyInstance {
         ? true
         : [GATEWAY_CONFIG.corsOrigin, "http://127.0.0.1:3000"],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Pairing-Token"],
   });
 
   // In-memory sliding window rate limiter per IP
@@ -199,8 +200,12 @@ export function buildGatewayApp(): FastifyInstance {
           issuer: `https://securetoken.google.com/${GATEWAY_CONFIG.firebaseProjectId}`,
           audience: GATEWAY_CONFIG.firebaseProjectId,
         });
+        const firebaseUid = String(payload.sub || payload.user_id || "").trim();
+        if (!firebaseUid) {
+          return reply.code(401).send({ error: "Firebase token missing subject" });
+        }
         req.authUser = {
-          sub: String(payload.sub || payload.user_id || ""),
+          sub: firebaseUid,
           email: String(payload.email || ""),
           name: String(payload.name || payload.email || "Developer"),
           role: "user",
