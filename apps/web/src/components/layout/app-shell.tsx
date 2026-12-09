@@ -38,6 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     envMode,
     setEnvMode,
     session,
+    authReady,
     firebaseEnabled,
     signInDemo,
     signInWithGoogle,
@@ -118,6 +119,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q)
     );
   }, [cmdQuery, commandActions]);
+
+  if (!authReady && !session) {
+    return (
+      <div className="min-h-screen bg-canvas flex items-center justify-center p-4">
+        <div className="flex items-center gap-2.5 rounded-lg border border-line bg-surface px-4 py-3 text-xs text-muted">
+          <div className="flex h-6 w-6 items-center justify-center rounded border border-line-strong bg-subtle font-mono text-[11px] font-semibold text-ink">
+            CD
+          </div>
+          <span>Opening workspace...</span>
+        </div>
+      </div>
+    );
+  }
 
   if (!session) {
     return (

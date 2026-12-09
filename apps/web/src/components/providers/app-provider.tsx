@@ -94,6 +94,7 @@ interface AppContextValue {
   envMode: EnvironmentMode;
   setEnvMode: (mode: EnvironmentMode) => void;
   session: UserSession | null;
+  authReady: boolean;
   firebaseEnabled: boolean;
   signInDemo: (email: string) => void;
   signInWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
@@ -217,10 +218,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [envMode, setEnvMode] = useState<EnvironmentMode>("gateway");
   const [session, setSession] = useState<UserSession | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [firebaseEnabled] = useState<boolean>(() => isFirebaseConfigured());
   const [commandOpen, setCommandOpen] = useState(false);
   const [isHydrating, setIsHydrating] = useState(false);
   const hydratedUidRef = useRef<string | null>(null);
+  const didRestoreRef = useRef(false);
 
   const [repos, setRepos] = useState<ManagedRepo[]>(INITIAL_REPOS);
   const [remoteGitHubRepos, setRemoteGitHubRepos] = useState<
@@ -247,9 +250,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [activities, setActivities] = useState<ActivityEvent[]>(INITIAL_ACTIVITY);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  // Hydrate persisted preferences & restore active session if present
+  // Hydrate persisted preferences & restore active session immediately without login flash
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      didRestoreRef.current = true;
+      let restoredSession = false;
       try {
         // Remove legacy shared cache key to avoid cross-user state leakage
         window.localStorage.removeItem(STORAGE_PREFIX);
@@ -260,8 +267,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const savedSessionRaw = window.localStorage.getItem(SESSION_KEY);
         if (savedSessionRaw) {
           const parsedSession = JSON.parse(savedSessionRaw) as UserSession;
-          if (parsedSession?.email && parsedSession.authProvider !== "firebase") {
-            setSession(parsedSession);
+          if (parsedSession?.email && parsedSession.id) {
             const raw = window.localStorage.getItem(
               storageKeyForSession(parsedSession.id)
             );
@@ -271,31 +277,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
               if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
               if (Array.isArray(parsed.copilotQueue)) setCopilotQueue(parsed.copilotQueue);
+              if (Array.isArray(parsed.credentials)) setCredentials(parsed.credentials);
               if (Array.isArray(parsed.activities)) setActivities(parsed.activities);
               if (typeof parsed.slmPrimaryModel === "string") {
                 setSlmPrimaryModel(parsed.slmPrimaryModel);
               }
+            }
+            setSession(parsedSession);
+            setEnvMode(parsedSession.authProvider === "sandbox" ? "sandbox" : "gateway");
+            setAuthReady(true);
+            restoredSession = true;
+            if (
+              parsedSession.authProvider === "gateway" &&
+              parsedSession.accessToken
+            ) {
+              hydratedUidRef.current = parsedSession.id;
+              void fetchGitHubRepos(parsedSession.accessToken).then((ghRes) => {
+                if (ghRes.ok && Array.isArray(ghRes.data?.repos)) {
+                  setRepos(ghRes.data.repos);
+                }
+              });
             }
           }
         }
       } catch {
         // Ignore corrupted local storage
       }
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, []);
+      if (!restoredSession && !firebaseEnabled) {
+        setAuthReady(true);
+      }
+    });
+
+    const fallbackTimer = window.setTimeout(() => {
+      if (active) setAuthReady(true);
+    }, 2200);
+
+    return () => {
+      active = false;
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [firebaseEnabled]);
 
   useEffect(() => {
+    if (!didRestoreRef.current) return;
     try {
       if (session) {
         window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
-      } else {
+      } else if (authReady) {
         window.localStorage.removeItem(SESSION_KEY);
       }
     } catch {
       // Ignore storage quota errors
     }
-  }, [session]);
+  }, [authReady, session]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -496,12 +530,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           expiresIn: "1h (Firebase)",
         });
         setEnvMode("gateway");
+        setAuthReady(true);
         if (!alreadyHydrated) {
           hydratedUidRef.current = fbUser.uid;
           await hydrateFromGateway(fbToken, fbUser.uid, hadCache);
         }
       } else {
         setSession((prev) => (prev?.authProvider === "firebase" ? null : prev));
+        setAuthReady(true);
         if (hydratedUidRef.current) {
           hydratedUidRef.current = null;
         }
@@ -788,8 +824,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     hydratedUidRef.current = null;
+    try {
+      window.localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // Ignore storage error
+    }
     await firebaseSignOut();
     setSession(null);
+    setAuthReady(true);
     setRepos([]);
     setRoleProfiles([]);
     setInternships([]);
@@ -1944,6 +1986,7 @@ github.com/om-maurya`,
       envMode,
       setEnvMode,
       session,
+      authReady,
       firebaseEnabled,
       signInDemo,
       signInWithGoogle,
@@ -2007,6 +2050,7 @@ github.com/om-maurya`,
       toggleTheme,
       envMode,
       session,
+      authReady,
       firebaseEnabled,
       signInDemo,
       signInWithGoogle,
