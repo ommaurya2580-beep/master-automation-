@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS managed_repos (
   custom_prompt TEXT NOT NULL DEFAULT '',
   min_commits_per_run INTEGER NOT NULL DEFAULT 1,
   max_commits_per_run INTEGER NOT NULL DEFAULT 1,
+  last_auto_slot TEXT NOT NULL DEFAULT '',
   schedule_cron TEXT NOT NULL DEFAULT '0 9 * * *',
   schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb,
   schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
@@ -114,3 +115,4 @@ ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS min_commits_per_run INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS max_commits_per_run INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS last_auto_slot TEXT NOT NULL DEFAULT '';

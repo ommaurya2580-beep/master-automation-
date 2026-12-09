@@ -26,6 +26,8 @@ export interface ManagedRepoRecord {
   customPrompt?: string;
   minCommitsPerRun?: number;
   maxCommitsPerRun?: number;
+  lastAutoSlot?: string;
+  updatedAt?: string;
   scheduleCron: string;
   scheduleTimes: string[];
   scheduleTzOffset: number;
@@ -282,7 +284,11 @@ export class RepoStore {
       (r) => r.id === repoId && r.userId === userId
     );
     if (idx < 0) return null;
-    data.repos[idx] = { ...data.repos[idx], ...patch };
+    data.repos[idx] = {
+      ...data.repos[idx],
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
     this.write(data);
     return data.repos[idx];
   }
@@ -309,6 +315,7 @@ export class RepoStore {
         | "customPrompt"
         | "minCommitsPerRun"
         | "maxCommitsPerRun"
+        | "lastAutoSlot"
         | "scheduleTimes"
         | "scheduleTzOffset"
         | "scheduleCron"

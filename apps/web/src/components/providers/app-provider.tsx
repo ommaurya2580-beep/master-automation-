@@ -225,7 +225,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const hydratedUidRef = useRef<string | null>(null);
   const didRestoreRef = useRef(false);
 
-  const [repos, setRepos] = useState<ManagedRepo[]>(INITIAL_REPOS);
+  const [repos, setRepos] = useState<ManagedRepo[]>([]);
   const [remoteGitHubRepos, setRemoteGitHubRepos] = useState<
     {
       id: number;
@@ -236,13 +236,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }[]
   >([]);
   const [pairingToken, setPairingToken] = useState<string | null>(null);
-  const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>(
-    INITIAL_ROLE_PROFILES
-  );
-  const [internships, setInternships] = useState<InternshipOpportunity[]>(INITIAL_INTERNSHIPS);
+  const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>([]);
+  const [internships, setInternships] = useState<InternshipOpportunity[]>([]);
   const [autoSendDailyMail, setAutoSendDailyMail] = useState(false);
   const [dailyMailCap, setDailyMailCap] = useState(15);
-  const [copilotQueue, setCopilotQueue] = useState<CopilotApplication[]>(INITIAL_COPILOT_QUEUE);
+  const [copilotQueue, setCopilotQueue] = useState<CopilotApplication[]>([]);
   const [services, setServices] = useState<ServiceHealth[]>(INITIAL_SERVICES);
   const [credentials, setCredentials] = useState<VaultCredential[]>(INITIAL_CREDENTIALS);
   const [slmPrimaryModel, setSlmPrimaryModel] = useState("qwen2.5-coder:7b");
@@ -1007,9 +1005,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     ) => {
       const tzOffset = new Date().getTimezoneOffset();
+      const nowIso = new Date().toISOString();
       setRepos((prev) =>
         prev.map((r) =>
-          r.id === repoId ? { ...r, ...patch, scheduleTzOffset: tzOffset } : r
+          r.id === repoId
+            ? {
+                ...r,
+                ...patch,
+                scheduleTzOffset: tzOffset,
+                updatedAt: nowIso,
+                ...(patch.scheduleTimes ? { lastAutoSlot: "" } : {}),
+              }
+            : r
         )
       );
       if (envMode === "gateway" && session?.accessToken) {
@@ -1048,8 +1055,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       scheduleTimes?: string[];
     }) => {
       const tzOffset = new Date().getTimezoneOffset();
+      const nowIso = new Date().toISOString();
       setRepos((prev) =>
-        prev.map((r) => ({ ...r, ...patch, scheduleTzOffset: tzOffset }))
+        prev.map((r) => ({
+          ...r,
+          ...patch,
+          scheduleTzOffset: tzOffset,
+          updatedAt: nowIso,
+          ...(patch.scheduleTimes ? { lastAutoSlot: "" } : {}),
+        }))
       );
       if (envMode === "gateway" && session?.accessToken) {
         const res = await bulkUpdateGitHubRepos(session.accessToken, {
@@ -1120,43 +1134,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [envMode, pushToast, repos, session]
   );
 
-  // Live exact-minute scheduler while dashboard is open: scans & commits at scheduled HH:MM
+  // Live scheduler while dashboard is open: runs at exact HH:MM AND catches up missed slots
   const autoRunSlotsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (envMode !== "gateway" || !session?.accessToken || repos.length === 0) {
       return;
     }
 
-    const runDueRepos = async () => {
-      const now = new Date();
+    const findDueSlot = (repo: ManagedRepo): string | null => {
+      if (!repo.enabled) return null;
+      const nowMs = Date.now();
+      const now = new Date(nowMs);
+      const currentMin = now.getHours() * 60 + now.getMinutes();
+      const repoUpdatedMs = repo.updatedAt ? Date.parse(repo.updatedAt) : 0;
       const pad = (n: number) => String(n).padStart(2, "0");
-      const dateKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-      const hhmm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const times = repo.scheduleTimes?.length ? repo.scheduleTimes : ["09:00"];
 
-      const due = repos.filter((r) => {
-        if (!r.enabled) return false;
-        const times = r.scheduleTimes?.length ? r.scheduleTimes : ["09:00"];
-        if (!times.includes(hhmm)) return false;
-        const slotKey = `${session.id}:${r.id}:${dateKey}:${hhmm}`;
-        if (autoRunSlotsRef.current.has(slotKey)) return false;
+      for (const slot of times) {
+        const [hh, mm] = slot.split(":").map(Number);
+        if (Number.isNaN(hh) || Number.isNaN(mm)) continue;
+        const slotMin = hh * 60 + mm;
+        const elapsedAfter = (currentMin - slotMin + 1440) % 1440;
+        if (elapsedAfter < 0 || elapsedAfter > 180) continue;
+
+        const slotUtcMs = nowMs - elapsedAfter * 60_000;
+        const slotLocal = new Date(slotUtcMs);
+        const slotKey = `${slotLocal.getFullYear()}-${pad(slotLocal.getMonth() + 1)}-${pad(slotLocal.getDate())} ${slot}`;
+        if (repo.lastAutoSlot === slotKey) continue;
+
+        const memKey = `${session.id}:${repo.id}:${slotKey}`;
+        if (autoRunSlotsRef.current.has(memKey)) continue;
         try {
-          if (window.localStorage.getItem(`cadence_slot_${slotKey}`) === "1") {
-            autoRunSlotsRef.current.add(slotKey);
-            return false;
+          if (window.localStorage.getItem(`cadence_slot_${memKey}`) === "1") {
+            autoRunSlotsRef.current.add(memKey);
+            continue;
           }
         } catch {
           // Ignore storage read error
         }
-        return true;
-      });
 
-      if (due.length === 0 || !session?.accessToken) return;
+        if (!repoUpdatedMs || slotUtcMs + 90_000 >= repoUpdatedMs) {
+          return slotKey;
+        }
+      }
+      return null;
+    };
 
-      for (const repo of due) {
-        const slotKey = `${session.id}:${repo.id}:${dateKey}:${hhmm}`;
-        autoRunSlotsRef.current.add(slotKey);
+    const runDueRepos = async () => {
+      const dueEntries = repos
+        .map((repo) => ({ repo, slotKey: findDueSlot(repo) }))
+        .filter((item): item is { repo: ManagedRepo; slotKey: string } => Boolean(item.slotKey));
+
+      if (dueEntries.length === 0 || !session?.accessToken) return;
+
+      for (const { repo, slotKey } of dueEntries) {
+        const memKey = `${session.id}:${repo.id}:${slotKey}`;
+        autoRunSlotsRef.current.add(memKey);
         try {
-          window.localStorage.setItem(`cadence_slot_${slotKey}`, "1");
+          window.localStorage.setItem(`cadence_slot_${memKey}`, "1");
         } catch {
           // Ignore storage quota error
         }
@@ -1170,7 +1205,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setRepos(res.data.repos);
           appendActivity({
             module: "github",
-            message: `Scheduled run (${hhmm}) completed for ${repo.fullName}`,
+            message: `Scheduled run (${slotKey.split(" ")[1]}) completed for ${repo.fullName}`,
             detail: res.data.usedGitHubApi
               ? "Checked repository & triggered commit/PR"
               : "Scanned repository rules & generated patch",
@@ -1178,7 +1213,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
           pushToast({
             title: `Scheduled Run Complete: ${repo.fullName}`,
-            detail: `Checked repo and committed/opened PR at ${hhmm}`,
+            detail: `Checked repo and triggered ${res.data.commitsTriggered || 0} commit/PR(s)`,
             tone: "success",
           });
         }

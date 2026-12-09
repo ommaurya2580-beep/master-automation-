@@ -24,19 +24,33 @@ function sanitizeScheduleTimes(times?: unknown): string[] {
   return valid.length > 0 ? valid : ["09:00"];
 }
 
-function isRepoScheduledNow(repo: ManagedRepoRecord): boolean {
+function getDueSlotForRepo(repo: ManagedRepoRecord): string | null {
   const times = sanitizeScheduleTimes(repo.scheduleTimes);
   const tzOffsetMin =
     typeof repo.scheduleTzOffset === "number" ? repo.scheduleTzOffset : -330;
-  // Convert UTC now to user's local clock time (offset = UTC - local in minutes)
-  const localNow = new Date(Date.now() - tzOffsetMin * 60_000);
+  const nowMs = Date.now();
+  const localNow = new Date(nowMs - tzOffsetMin * 60_000);
   const currentMin = localNow.getUTCHours() * 60 + localNow.getUTCMinutes();
-  return times.some((slot) => {
+  const repoUpdatedMs = repo.updatedAt ? Date.parse(repo.updatedAt) : 0;
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  for (const slot of times) {
     const [hh, mm] = slot.split(":").map(Number);
     const slotMin = hh * 60 + mm;
     const elapsedAfter = (currentMin - slotMin + 1440) % 1440;
-    return elapsedAfter >= 0 && elapsedAfter <= 14;
-  });
+    if (elapsedAfter < 0 || elapsedAfter > 180) continue;
+
+    const slotUtcMs = nowMs - elapsedAfter * 60_000;
+    const slotLocal = new Date(slotUtcMs - tzOffsetMin * 60_000);
+    const slotKey = `${slotLocal.getUTCFullYear()}-${pad(slotLocal.getUTCMonth() + 1)}-${pad(slotLocal.getUTCDate())} ${slot}`;
+    if (repo.lastAutoSlot === slotKey) continue;
+
+    // Fire if scheduled before/at this slot (allow 90s grace if user saved mid-minute)
+    if (!repoUpdatedMs || slotUtcMs + 90_000 >= repoUpdatedMs) {
+      return slotKey;
+    }
+  }
+  return null;
 }
 
 function spliceReadmeAuditSection(existing: string, noteBlock: string): string {
@@ -450,7 +464,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       ...(bounds ?? {}),
       ...(req.body?.scheduleCron ? { scheduleCron: req.body.scheduleCron } : {}),
       ...(Array.isArray(req.body?.scheduleTimes)
-        ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
+        ? {
+            scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes),
+            lastAutoSlot: "",
+          }
         : {}),
       ...(typeof req.body?.scheduleTzOffset === "number"
         ? { scheduleTzOffset: req.body.scheduleTzOffset }
@@ -508,7 +525,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         : {}),
       ...(bounds ?? {}),
       ...(Array.isArray(req.body?.scheduleTimes)
-        ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
+        ? {
+            scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes),
+            lastAutoSlot: "",
+          }
         : {}),
       ...(typeof req.body?.scheduleTzOffset === "number"
         ? { scheduleTzOffset: req.body.scheduleTzOffset }
@@ -534,12 +554,13 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       const targets = repoId
         ? repos.filter((r) => r.id === repoId)
         : repos.filter(
-            (r) => r.enabled && (!scheduledOnly || isRepoScheduledNow(r))
+            (r) => r.enabled && (!scheduledOnly || Boolean(getDueSlotForRepo(r)))
           );
 
       const results = [];
       let totalCommitsTriggered = 0;
       for (const repo of targets) {
+        const dueSlotForRepo = getDueSlotForRepo(repo);
         const { minCommitsPerRun, maxCommitsPerRun } = sanitizeCommitBounds(
           repo.minCommitsPerRun,
           repo.maxCommitsPerRun
@@ -667,6 +688,9 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             lastCommitAt: nextCommitAt,
             lastCommitSha: nextSha,
             commitsThisWeek: repo.commitsThisWeek + pushedCount,
+            ...(autoCommit && pushedCount > 0 && dueSlotForRepo
+              ? { lastAutoSlot: dueSlotForRepo }
+              : {}),
             latestPatch: {
               filePath,
               summary: analysis.summary,
@@ -720,6 +744,9 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             lastCommitAt: nextCommitAt,
             lastCommitSha: nextSha,
             commitsThisWeek: repo.commitsThisWeek + pushedCount,
+            ...(autoCommit && pushedCount > 0 && dueSlotForRepo
+              ? { lastAutoSlot: dueSlotForRepo }
+              : {}),
             latestPatch: {
               filePath: readmeInfo.filePath,
               summary: `README.md: ${lastSummary}`,

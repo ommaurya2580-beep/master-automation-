@@ -92,7 +92,6 @@ export default function GitHubStudioPage() {
     loadRemoteGitHubRepos,
     connectGitHubOAuth,
     addManagedRepo,
-    enableAllRepos,
     toggleRepoEnabled,
     updateRepoPolicy,
     updateRepoConfig,
@@ -134,12 +133,18 @@ export default function GitHubStudioPage() {
     "replace-fix" | "inline-comments" | "comment-replacement" | "readme-only"
   >("replace-fix");
   const [bulkPolicy, setBulkPolicy] = useState<CommitPolicy>("pr-review");
-  const [bulkTimes, setBulkTimes] = useState<string[]>(["09:00", "21:00"]);
+  const [bulkTimes, setBulkTimes] = useState<string[]>([]);
   const [bulkTimeInput, setBulkTimeInput] = useState("");
   const [bulkPrompt, setBulkPrompt] = useState("");
   const [bulkMinCommits, setBulkMinCommits] = useState(1);
   const [bulkMaxCommits, setBulkMaxCommits] = useState(1);
   const [applyingBulk, setApplyingBulk] = useState(false);
+
+  const enabledRepoCount = useMemo(
+    () => repos.filter((r) => r.enabled).length,
+    [repos]
+  );
+  const allReposEnabled = repos.length > 0 && enabledRepoCount === repos.length;
 
   const filteredRepos = useMemo(() => {
     if (categoryFilter === "all") return repos;
@@ -223,12 +228,11 @@ export default function GitHubStudioPage() {
       text: `Updating all ${repos.length} repositories...`,
     });
     await bulkUpdateAllRepos({
-      enabled: true,
       maintenanceMode: bulkMode,
       commitPolicy: bulkPolicy,
-      scheduleTimes: bulkTimes,
       minCommitsPerRun: bulkMinCommits,
       maxCommitsPerRun: bulkMaxCommits,
+      ...(bulkTimes.length > 0 ? { scheduleTimes: bulkTimes } : {}),
       ...(bulkPrompt.trim() ? { customPrompt: bulkPrompt.trim() } : {}),
     });
     if (bulkPrompt.trim()) {
@@ -238,6 +242,17 @@ export default function GitHubStudioPage() {
     setStatusBanner({
       type: "success",
       text: `Updated settings across all ${repos.length} repositories`,
+    });
+  };
+
+  const handleToggleAllAutomation = async () => {
+    const nextEnabled = !allReposEnabled;
+    await bulkUpdateAllRepos({ enabled: nextEnabled });
+    setStatusBanner({
+      type: "success",
+      text: nextEnabled
+        ? `Automation turned ON for all ${repos.length} repositories`
+        : `Automation paused for all ${repos.length} repositories`,
     });
   };
 
@@ -318,13 +333,6 @@ export default function GitHubStudioPage() {
             >
               <Plus className="h-3.5 w-3.5" />
               Add Repo
-            </button>
-            <button
-              onClick={enableAllRepos}
-              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle transition-colors"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              Enable All
             </button>
             <button
               onClick={() => handleScan()}
@@ -584,88 +592,69 @@ export default function GitHubStudioPage() {
         </Panel>
       )}
 
-      {/* Simple Outside Bulk Settings Bar (All Repos at Once) */}
-      <Panel className="p-3.5 space-y-2.5">
+      {/* Clean Master Control & Bulk Settings Bar (All Repos) */}
+      <Panel className="p-4 space-y-3">
+        {/* Row 1: All-Repo Automation Master Switch */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-[13px] font-semibold text-ink">
+              All-Repo Automation
+            </span>
+            <ToggleSwitch
+              checked={allReposEnabled}
+              onChange={() => void handleToggleAllAutomation()}
+              label="Toggle automation for all repositories"
+            />
+            <StatusBadge
+              label={
+                allReposEnabled
+                  ? `ON (${enabledRepoCount}/${repos.length} Active)`
+                  : enabledRepoCount > 0
+                    ? `Partial (${enabledRepoCount}/${repos.length} ON)`
+                    : "OFF (All Paused)"
+              }
+              tone={allReposEnabled ? "success" : enabledRepoCount > 0 ? "info" : "neutral"}
+            />
+          </div>
+          <a
+            href="https://github.com/ommaurya2580-beep/master-automation-/settings/secrets/actions"
+            target="_blank"
+            rel="noreferrer"
+            className="text-[11px] font-mono text-muted hover:text-ink underline underline-offset-2"
+          >
+            24x7 Cloud Cron: Set CADENCE_GATEWAY_URL &amp; CRON_SECRET in GitHub Secrets
+          </a>
+        </div>
+
+        {/* Row 2: Shared Style, Policy, Commits/Run & Apply Button */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-[12px] font-semibold text-ink">
-              All Repos Setup:
-            </span>
-            <select
-              aria-label="Bulk commit style"
-              value={bulkMode}
-              onChange={(e) => setBulkMode(e.target.value as typeof bulkMode)}
-              className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
-            >
-              {MAINTENANCE_MODES.map((m) => (
-                <option key={m.value} value={m.value}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Bulk commit policy"
-              value={bulkPolicy}
-              onChange={(e) => setBulkPolicy(e.target.value as CommitPolicy)}
-              className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
-            >
-              <option value="pr-review">Open PR</option>
-              <option value="direct-commit">Direct Commit</option>
-            </select>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-muted">Scheduled:</span>
-              {bulkTimes.map((t) => (
-                <span
-                  key={t}
-                  className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
-                >
-                  {formatTime12h(t)}
-                  {bulkTimes.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setBulkTimes((prev) => prev.filter((x) => x !== t))
-                      }
-                      className="text-muted hover:text-ink"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
-                </span>
-              ))}
-              <input
-                type="time"
-                aria-label="Pick time for all repos"
-                value={bulkTimeInput}
-                onChange={(e) => setBulkTimeInput(e.target.value)}
-                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
-              />
-              <button
-                type="button"
-                disabled={!bulkTimeInput}
-                onClick={() => {
-                  if (bulkTimeInput && !bulkTimes.includes(bulkTimeInput)) {
-                    setBulkTimes((prev) => [...prev, bulkTimeInput].sort());
-                  }
-                  setBulkTimeInput("");
-                }}
-                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
+            <div className="flex items-center gap-1.5 text-[11px] text-muted">
+              <span>Style:</span>
+              <select
+                aria-label="Bulk commit style"
+                value={bulkMode}
+                onChange={(e) => setBulkMode(e.target.value as typeof bulkMode)}
+                className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
               >
-                + Add
-              </button>
-              <button
-                type="button"
-                disabled={!bulkTimeInput}
-                onClick={() => {
-                  if (bulkTimeInput) {
-                    setBulkTimes([bulkTimeInput]);
-                  }
-                  setBulkTimeInput("");
-                }}
-                className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
+                {MAINTENANCE_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-muted">
+              <span>Policy:</span>
+              <select
+                aria-label="Bulk commit policy"
+                value={bulkPolicy}
+                onChange={(e) => setBulkPolicy(e.target.value as CommitPolicy)}
+                className="rounded border border-line bg-canvas px-2.5 py-1 text-[12px] text-ink outline-none"
               >
-                Set Only
-              </button>
+                <option value="pr-review">Open PR</option>
+                <option value="direct-commit">Direct Commit</option>
+              </select>
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-muted">
               <span>Commits/run:</span>
@@ -677,7 +666,7 @@ export default function GitHubStudioPage() {
                   setBulkMinCommits(val);
                   if (bulkMaxCommits < val) setBulkMaxCommits(val);
                 }}
-                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+                className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
               >
                 {[1, 2, 3, 4, 5].map((n) => (
                   <option key={n} value={n}>
@@ -692,7 +681,7 @@ export default function GitHubStudioPage() {
                 onChange={(e) =>
                   setBulkMaxCommits(Math.max(bulkMinCommits, Number(e.target.value)))
                 }
-                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+                className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
               >
                 {[1, 2, 3, 4, 5].map((n) => (
                   <option key={n} value={n} disabled={n < bulkMinCommits}>
@@ -702,6 +691,7 @@ export default function GitHubStudioPage() {
               </select>
             </div>
           </div>
+
           <button
             type="button"
             disabled={applyingBulk || repos.length === 0}
@@ -713,9 +703,92 @@ export default function GitHubStudioPage() {
             ) : (
               <CheckCircle2 className="h-3.5 w-3.5" />
             )}
-            {applyingBulk ? "Applying..." : "Apply to All Repos"}
+            {applyingBulk ? "Applying..." : "Apply Settings to All"}
           </button>
         </div>
+
+        {/* Row 3: Separate Bulk Set Times Box vs Add Bulk Time Box */}
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+          <div className="rounded-md border border-line bg-subtle/40 px-3 py-2 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-muted mr-1">
+              Bulk Set Times:
+            </span>
+            {bulkTimes.length === 0 ? (
+              <span className="text-[11px] text-muted">
+                Keeping each repo&apos;s own time
+              </span>
+            ) : (
+              <>
+                {bulkTimes.map((t) => (
+                  <span
+                    key={t}
+                    className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
+                  >
+                    {formatTime12h(t)}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBulkTimes((prev) => prev.filter((x) => x !== t))
+                      }
+                      aria-label={`Remove ${formatTime12h(t)}`}
+                      className="text-muted hover:text-ink"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setBulkTimes([])}
+                  className="ml-auto text-[10px] text-muted hover:text-ink underline"
+                >
+                  Keep Individual
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="rounded-md border border-line bg-canvas px-3 py-2 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-muted mr-1">
+              Add Time for All:
+            </span>
+            <input
+              type="time"
+              aria-label="Pick time for all repos"
+              value={bulkTimeInput}
+              onChange={(e) => setBulkTimeInput(e.target.value)}
+              className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink"
+            />
+            <button
+              type="button"
+              disabled={!bulkTimeInput}
+              onClick={() => {
+                if (bulkTimeInput && !bulkTimes.includes(bulkTimeInput)) {
+                  setBulkTimes((prev) => [...prev, bulkTimeInput].sort());
+                }
+                setBulkTimeInput("");
+              }}
+              className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
+            >
+              + Add
+            </button>
+            <button
+              type="button"
+              disabled={!bulkTimeInput}
+              onClick={() => {
+                if (bulkTimeInput) {
+                  setBulkTimes([bulkTimeInput]);
+                }
+                setBulkTimeInput("");
+              }}
+              className="rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
+            >
+              Set Only
+            </button>
+          </div>
+        </div>
+
+        {/* Row 4: Bulk Custom Rule Prompt */}
         <div className="flex flex-wrap items-center gap-2">
           <input
             aria-label="Bulk custom rule prompt"
@@ -945,77 +1018,89 @@ export default function GitHubStudioPage() {
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                      Daily Commit Times
-                    </span>
-                    <span className="text-[10px] text-muted">
-                      Auto-commits at exact time
-                    </span>
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {(activeRepo.scheduleTimes?.length
-                      ? activeRepo.scheduleTimes
-                      : ["09:00"]
-                    ).map((t) => (
-                      <span
-                        key={t}
-                        className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
-                      >
-                        <Clock className="h-3 w-3 text-muted" />
-                        {formatTime12h(t)}
-                        {(activeRepo.scheduleTimes?.length ?? 1) > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => toggleActiveRepoTime(t, false)}
-                            aria-label={`Remove ${formatTime12h(t)}`}
-                            className="text-muted hover:text-ink"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        )}
+                <div className="space-y-2.5">
+                  {/* Box 1: Currently Set Times (Active) */}
+                  <div className="rounded-md border border-line bg-subtle/40 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-ink">
+                        Set Times (Active Schedule)
                       </span>
-                    ))}
+                      <span className="text-[10px] text-muted">
+                        Commits at exact time
+                      </span>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {(activeRepo.scheduleTimes?.length
+                        ? activeRepo.scheduleTimes
+                        : ["09:00"]
+                      ).map((t) => (
+                        <span
+                          key={t}
+                          className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] font-medium text-ink"
+                        >
+                          <Clock className="h-3 w-3 text-emerald-600" />
+                          {formatTime12h(t)}
+                          {(activeRepo.scheduleTimes?.length ?? 1) > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleActiveRepoTime(t, false)}
+                              aria-label={`Remove ${formatTime12h(t)}`}
+                              className="text-muted hover:text-ink"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="time"
-                      aria-label="Pick schedule time"
-                      value={newScheduleTime}
-                      onChange={(e) => setNewScheduleTime(e.target.value)}
-                      className="rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[11px] text-ink"
-                    />
-                    <button
-                      type="button"
-                      disabled={!newScheduleTime}
-                      onClick={() => {
-                        if (newScheduleTime) {
-                          void toggleActiveRepoTime(newScheduleTime, true);
-                          setNewScheduleTime("");
-                        }
-                      }}
-                      className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
-                    >
-                      + Add Time
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!newScheduleTime}
-                      onClick={() => {
-                        if (newScheduleTime) {
-                          void updateRepoConfig(activeRepo.id, {
-                            scheduleTimes: [newScheduleTime],
-                          });
-                          setNewScheduleTime("");
-                        }
-                      }}
-                      className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
-                    >
-                      Set Only This
-                    </button>
+
+                  {/* Box 2: Add or Change Time (Separate) */}
+                  <div className="rounded-md border border-line bg-canvas p-2.5">
+                    <div className="text-[11px] font-medium uppercase tracking-wider text-muted mb-1.5">
+                      Add / Change Time
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="time"
+                        aria-label="Pick schedule time"
+                        value={newScheduleTime}
+                        onChange={(e) => setNewScheduleTime(e.target.value)}
+                        className="rounded border border-line bg-surface px-1.5 py-1 font-mono text-[11px] text-ink"
+                      />
+                      <button
+                        type="button"
+                        disabled={!newScheduleTime}
+                        onClick={() => {
+                          if (newScheduleTime) {
+                            void toggleActiveRepoTime(newScheduleTime, true);
+                            setNewScheduleTime("");
+                          }
+                        }}
+                        className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-40"
+                      >
+                        + Add Time
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!newScheduleTime}
+                        onClick={() => {
+                          if (newScheduleTime) {
+                            void updateRepoConfig(activeRepo.id, {
+                              scheduleTimes: [newScheduleTime],
+                            });
+                            setNewScheduleTime("");
+                          }
+                        }}
+                        className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-40"
+                      >
+                        Replace Set Times
+                      </button>
+                    </div>
                   </div>
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-muted">
+
+                  {/* Commits Per Run */}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted pt-0.5">
                     <span>Commits per run:</span>
                     <select
                       aria-label="Min commits per run"

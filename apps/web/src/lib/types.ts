@@ -27,6 +27,8 @@ export interface ManagedRepo {
   customPrompt?: string;
   minCommitsPerRun?: number;
   maxCommitsPerRun?: number;
+  lastAutoSlot?: string;
+  updatedAt?: string;
   scheduleCron: string;
   scheduleTimes?: string[];
   scheduleTzOffset?: number;

@@ -25,6 +25,7 @@ export interface IRepoRepository {
         | "customPrompt"
         | "minCommitsPerRun"
         | "maxCommitsPerRun"
+        | "lastAutoSlot"
         | "scheduleTimes"
         | "scheduleTzOffset"
         | "scheduleCron"
@@ -123,6 +124,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         custom_prompt TEXT NOT NULL DEFAULT '',
         min_commits_per_run INTEGER NOT NULL DEFAULT 1,
         max_commits_per_run INTEGER NOT NULL DEFAULT 1,
+        last_auto_slot TEXT NOT NULL DEFAULT '',
         schedule_cron TEXT NOT NULL DEFAULT '0 9 * * *',
         schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb,
         schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
@@ -140,6 +142,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT '';
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS min_commits_per_run INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS max_commits_per_run INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS last_auto_slot TEXT NOT NULL DEFAULT '';
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
     `)
@@ -174,6 +177,11 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         typeof row.min_commits_per_run === "number" ? row.min_commits_per_run : 1,
       maxCommitsPerRun:
         typeof row.max_commits_per_run === "number" ? row.max_commits_per_run : 1,
+      lastAutoSlot:
+        typeof row.last_auto_slot === "string" ? row.last_auto_slot : "",
+      updatedAt: row.updated_at
+        ? new Date(row.updated_at as string | Date).toISOString()
+        : undefined,
       scheduleCron: String(row.schedule_cron),
       scheduleTimes,
       scheduleTzOffset:
@@ -273,14 +281,15 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           custom_prompt = $6,
           min_commits_per_run = $7,
           max_commits_per_run = $8,
-          schedule_cron = $9,
-          schedule_times = $10::jsonb,
-          schedule_tz_offset = $11,
-          last_commit_at = $12,
-          last_commit_sha = $13,
-          open_issues_detected = $14,
-          commits_this_week = $15,
-          latest_patch = $16::jsonb,
+          last_auto_slot = $9,
+          schedule_cron = $10,
+          schedule_times = $11::jsonb,
+          schedule_tz_offset = $12,
+          last_commit_at = $13,
+          last_commit_sha = $14,
+          open_issues_detected = $15,
+          commits_this_week = $16,
+          latest_patch = $17::jsonb,
           updated_at = NOW()
          WHERE user_id = $1 AND id = $2`,
         [
@@ -292,6 +301,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           merged.customPrompt || "",
           merged.minCommitsPerRun ?? 1,
           merged.maxCommitsPerRun ?? 1,
+          merged.lastAutoSlot || "",
           merged.scheduleCron,
           JSON.stringify(merged.scheduleTimes || ["09:00"]),
           merged.scheduleTzOffset ?? -330,
@@ -302,7 +312,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           JSON.stringify(merged.latestPatch),
         ]
       );
-      return merged;
+      return { ...merged, updatedAt: new Date().toISOString() };
     },
     async enableAllForUser(userId) {
       await ensureSchema();
@@ -343,6 +353,10 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       if (Array.isArray(patch.scheduleTimes) && patch.scheduleTimes.length > 0) {
         params.push(JSON.stringify(patch.scheduleTimes));
         sets.push(`schedule_times = $${params.length}::jsonb`);
+      }
+      if (typeof patch.lastAutoSlot === "string") {
+        params.push(patch.lastAutoSlot);
+        sets.push(`last_auto_slot = $${params.length}`);
       }
       if (typeof patch.scheduleTzOffset === "number") {
         params.push(patch.scheduleTzOffset);
