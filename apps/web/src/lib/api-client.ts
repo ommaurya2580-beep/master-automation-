@@ -1,4 +1,5 @@
 import {
+  AutomationRun,
   CopilotApplication,
   InternshipOpportunity,
   ManagedRepo,
@@ -296,6 +297,15 @@ export function approveGitHubRepoPatch(token: string, id: string) {
     method: "POST",
     token,
   });
+}
+
+export function fetchGitHubRuns(token: string) {
+  return gatewayRequest<{ runs: AutomationRun[] }>(
+    "/api/v1/github/repos/runs",
+    {
+      token,
+    }
+  );
 }
 
 export function fetchRoleProfiles(token: string) {

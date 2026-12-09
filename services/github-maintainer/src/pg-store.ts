@@ -1,10 +1,15 @@
 import pg from "pg";
-import { type ManagedRepoRecord, RepoStore } from "./store.js";
+import {
+  type AutomationRunRecord,
+  type ManagedRepoRecord,
+  RepoStore,
+} from "./store.js";
 
 const { Pool } = pg;
 
 export interface IRepoRepository {
   listForUser(userId: string): Promise<ManagedRepoRecord[]>;
+  listAllEnabledRepos(): Promise<ManagedRepoRecord[]>;
   findById(userId: string, repoId: string): Promise<ManagedRepoRecord | undefined>;
   addRepo(repo: ManagedRepoRecord): Promise<ManagedRepoRecord>;
   deleteRepo(userId: string, repoId: string): Promise<boolean>;
@@ -32,6 +37,8 @@ export interface IRepoRepository {
       >
     >
   ): Promise<ManagedRepoRecord[]>;
+  insertRun(run: Omit<AutomationRunRecord, "createdAt">): Promise<AutomationRunRecord>;
+  listRunsForUser(userId: string, limit?: number): Promise<AutomationRunRecord[]>;
 }
 
 export function createGitHubRepository(dataFile: string): IRepoRepository {
@@ -41,6 +48,9 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
     return {
       async listForUser(userId) {
         return jsonStore.listForUser(userId);
+      },
+      async listAllEnabledRepos() {
+        return jsonStore.listAllEnabledRepos();
       },
       async findById(userId, repoId) {
         return jsonStore.findById(userId, repoId);
@@ -59,6 +69,12 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       },
       async bulkUpdateForUser(userId, patch) {
         return jsonStore.bulkUpdateForUser(userId, patch);
+      },
+      async insertRun(run) {
+        return jsonStore.insertRun(run);
+      },
+      async listRunsForUser(userId, limit) {
+        return jsonStore.listRunsForUser(userId, limit);
       },
     };
   }
@@ -143,6 +159,24 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS min_commits_per_run INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS max_commits_per_run INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS last_auto_slot TEXT NOT NULL DEFAULT '';
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        repo_id TEXT NOT NULL,
+        repo_full_name TEXT NOT NULL,
+        trigger_source TEXT NOT NULL DEFAULT 'scheduled-cron',
+        scheduled_slot TEXT NOT NULL DEFAULT '',
+        maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix',
+        file_path TEXT NOT NULL,
+        commit_policy TEXT NOT NULL DEFAULT 'pr-review',
+        status TEXT NOT NULL DEFAULT 'pushed',
+        commit_sha TEXT NOT NULL DEFAULT '',
+        pr_url TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_user_created ON automation_runs (user_id, created_at DESC);
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
     `)
@@ -202,6 +236,13 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       const res = await pool.query(
         `SELECT * FROM managed_repos WHERE user_id = $1 ORDER BY updated_at DESC`,
         [userId]
+      );
+      return res.rows.map(mapRow);
+    },
+    async listAllEnabledRepos() {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM managed_repos WHERE enabled = TRUE ORDER BY updated_at DESC`
       );
       return res.rows.map(mapRow);
     },
@@ -371,6 +412,65 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         params
       );
       return this.listForUser(userId);
+    },
+    async insertRun(run) {
+      await ensureSchema();
+      await ensureUserRow(run.userId);
+      const res = await pool.query(
+        `INSERT INTO automation_runs (
+          id, user_id, repo_id, repo_full_name, trigger_source, scheduled_slot,
+          maintenance_mode, file_path, commit_policy, status, commit_sha, pr_url, summary, error_message
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        RETURNING created_at`,
+        [
+          run.id,
+          run.userId,
+          run.repoId,
+          run.repoFullName,
+          run.triggerSource,
+          run.scheduledSlot,
+          run.maintenanceMode,
+          run.filePath,
+          run.commitPolicy,
+          run.status,
+          run.commitSha,
+          run.prUrl,
+          run.summary,
+          run.errorMessage,
+        ]
+      );
+      const createdAt = res.rows[0]?.created_at
+        ? new Date(res.rows[0].created_at as string | Date).toISOString()
+        : new Date().toISOString();
+      return { ...run, createdAt };
+    },
+    async listRunsForUser(userId, limit = 30) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM automation_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        [userId, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        repoId: String(r.repo_id),
+        repoFullName: String(r.repo_full_name),
+        triggerSource: r.trigger_source as AutomationRunRecord["triggerSource"],
+        scheduledSlot: String(r.scheduled_slot || ""),
+        maintenanceMode:
+          (r.maintenance_mode as AutomationRunRecord["maintenanceMode"]) ||
+          "replace-fix",
+        filePath: String(r.file_path || ""),
+        commitPolicy: r.commit_policy as AutomationRunRecord["commitPolicy"],
+        status: r.status as AutomationRunRecord["status"],
+        commitSha: String(r.commit_sha || ""),
+        prUrl: String(r.pr_url || ""),
+        summary: String(r.summary || ""),
+        errorMessage: String(r.error_message || ""),
+        createdAt: r.created_at
+          ? new Date(r.created_at as string | Date).toISOString()
+          : new Date().toISOString(),
+      }));
     },
   };
 }

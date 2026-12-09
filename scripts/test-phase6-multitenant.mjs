@@ -286,4 +286,95 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const cronJson = await okCron.json();
   assert.equal(cronJson.ok, true);
   assert.ok(cronJson.processedUsers >= 1);
+
+  // 5. Option B: .jsx / .cpp inline-comments analysis + /api/v1/cron/tick + isolated /repos/runs
+  const jsxSample = "export function App() {\n  return <div>Hello Cadence</div>;\n}\n";
+  const slmJsxRes = await fetch(`${gwBase}/api/v1/slm/analyze-code`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({
+      filePath: "client/src/App.jsx",
+      category: "react",
+      content: jsxSample,
+      maintenanceMode: "inline-comments",
+    }),
+  });
+  assert.equal(slmJsxRes.status, 200);
+  const slmJsxData = await slmJsxRes.json();
+  assert.notEqual(slmJsxData.patchedContent, jsxSample);
+  assert.ok(slmJsxData.patchedContent.includes("//"));
+
+  const cppSample = "#include <iostream>\nint main() {\n  return 0;\n}\n";
+  const slmCppRes = await fetch(`${gwBase}/api/v1/slm/analyze-code`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({
+      filePath: "bubble_sort.cpp",
+      category: "leetcode",
+      content: cppSample,
+      maintenanceMode: "inline-comments",
+    }),
+  });
+  assert.equal(slmCppRes.status, 200);
+  const slmCppData = await slmCppRes.json();
+  assert.notEqual(slmCppData.patchedContent, cppSample);
+  assert.ok(slmCppData.patchedContent.includes("//"));
+
+  const badTick = await fetch(`${gwBase}/api/v1/cron/tick`, { method: "POST" });
+  assert.equal(badTick.status, 401);
+
+  const aliceRemainingRepo = aliceReposAfterDel[0];
+  assert.ok(aliceRemainingRepo);
+  const nowUtcHHMM = new Date().toISOString().slice(11, 16);
+  const patchAliceDue = await fetch(
+    `${gwBase}/api/v1/github/repos/${encodeURIComponent(aliceRemainingRepo.id)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${aliceToken}`,
+      },
+      body: JSON.stringify({
+        enabled: true,
+        maintenanceMode: "inline-comments",
+        scheduleTimes: [nowUtcHHMM],
+        scheduleTzOffset: 0,
+      }),
+    }
+  );
+  assert.equal(patchAliceDue.status, 200);
+
+  const okTick = await fetch(`${gwBase}/api/v1/cron/tick`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${GATEWAY_CONFIG.cronSecret}` },
+  });
+  assert.equal(okTick.status, 200);
+  const tickJson = await okTick.json();
+  assert.equal(tickJson.ok, true);
+  assert.ok(tickJson.dueCount >= 1);
+
+  const aliceRunsRes = await fetch(`${gwBase}/api/v1/github/repos/runs`, {
+    headers: { authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(aliceRunsRes.status, 200);
+  const aliceRuns = (await aliceRunsRes.json()).runs;
+  assert.ok(
+    aliceRuns.some(
+      (run) =>
+        run.repoId === aliceRemainingRepo.id && run.triggerSource === "scheduled-cron"
+    )
+  );
+
+  const bobRunsRes = await fetch(`${gwBase}/api/v1/github/repos/runs`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  });
+  assert.equal(bobRunsRes.status, 200);
+  const bobRuns = (await bobRunsRes.json()).runs;
+  assert.ok(bobRuns.every((run) => run.repoId !== aliceRemainingRepo.id));
 });

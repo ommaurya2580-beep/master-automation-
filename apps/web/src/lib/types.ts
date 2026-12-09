@@ -47,6 +47,23 @@ export interface ManagedRepo {
   };
 }
 
+export interface AutomationRun {
+  id: string;
+  repoId: string;
+  repoFullName: string;
+  triggerSource: "scheduled-cron" | "browser-scheduler" | "manual-scan" | "manual-approve";
+  scheduledSlot: string;
+  maintenanceMode: MaintenanceMode;
+  filePath: string;
+  commitPolicy: "pr-review" | "direct-commit";
+  status: "pushed" | "pr-opened" | "skipped" | "error";
+  commitSha: string;
+  prUrl: string;
+  summary: string;
+  errorMessage: string;
+  createdAt: string;
+}
+
 export type JobSource =
   | "Official Site"
   | "Startup Career"

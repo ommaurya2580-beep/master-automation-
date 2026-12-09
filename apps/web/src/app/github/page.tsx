@@ -84,10 +84,39 @@ function formatTime12h(hhmm: string): string {
   return `${String(h12).padStart(2, "0")}:${mm} ${period}`;
 }
 
+function formatRunTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+function formatTriggerLabel(
+  trigger: "scheduled-cron" | "browser-scheduler" | "manual-scan" | "manual-approve"
+): string {
+  switch (trigger) {
+    case "scheduled-cron":
+      return "24x7 Cron";
+    case "browser-scheduler":
+      return "Browser Auto";
+    case "manual-approve":
+      return "Manual Push";
+    default:
+      return "Manual Scan";
+  }
+}
+
 export default function GitHubStudioPage() {
   const {
     isHydrating,
     repos,
+    automationRuns,
+    refreshGitHubRuns,
     remoteGitHubRepos,
     loadRemoteGitHubRepos,
     connectGitHubOAuth,
@@ -124,6 +153,7 @@ export default function GitHubStudioPage() {
     text: string;
   } | null>(null);
   const [scanningRepo, setScanningRepo] = useState(false);
+  const [refreshingRuns, setRefreshingRuns] = useState(false);
   const [approvingRepoId, setApprovingRepoId] = useState<string | null>(null);
   const [removingRepoId, setRemovingRepoId] = useState<string | null>(null);
   const [newScheduleTime, setNewScheduleTime] = useState("");
@@ -1287,6 +1317,141 @@ export default function GitHubStudioPage() {
           </div>
         )}
       </div>
+
+      {/* Automation Execution History Panel (PostgreSQL 24x7 Cron & Manual Logs) */}
+      <Panel className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-ink">
+              Automation Execution History
+            </h2>
+            <p className="text-[12px] text-muted">
+              Server-side 24x7 cron &amp; manual commit runs saved per account in PostgreSQL
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="hidden rounded border border-line bg-subtle px-2 py-1 font-mono text-[11px] text-muted md:inline-block">
+              24x7 Endpoint: POST /api/v1/cron/tick
+            </span>
+            <button
+              onClick={async () => {
+                setRefreshingRuns(true);
+                try {
+                  await refreshGitHubRuns();
+                } finally {
+                  setRefreshingRuns(false);
+                }
+              }}
+              disabled={refreshingRuns}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
+            >
+              {refreshingRuns ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              Refresh Logs
+            </button>
+          </div>
+        </div>
+
+        {automationRuns.length === 0 ? (
+          <div className="px-4 py-6 text-center text-[12px] text-muted">
+            No automation runs recorded yet. Wait for your scheduled time (24x7 cron), click{" "}
+            <strong className="font-medium text-ink">Run Scan Now</strong>, or approve a patch above.
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {automationRuns.slice(0, 15).map((run) => {
+              const tone =
+                run.status === "pushed"
+                  ? "success"
+                  : run.status === "pr-opened"
+                    ? "info"
+                    : run.status === "error"
+                      ? "danger"
+                      : "warning";
+              const statusLabel =
+                run.status === "pushed"
+                  ? "Committed"
+                  : run.status === "pr-opened"
+                    ? "PR Opened"
+                    : run.status === "error"
+                      ? "Error"
+                      : "Skipped";
+              const isLiveCommit =
+                run.status === "pushed" &&
+                Boolean(run.commitSha) &&
+                !run.summary.toLowerCase().includes("dry-run");
+
+              return (
+                <div
+                  key={run.id}
+                  className="flex flex-col gap-2 px-4 py-3 text-[12px] sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge tone={tone} label={statusLabel} />
+                      <span className="font-mono font-medium text-ink">
+                        {run.repoFullName}
+                      </span>
+                      <span className="rounded border border-line bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                        {formatTriggerLabel(run.triggerSource)}
+                        {run.scheduledSlot ? ` · ${formatTime12h(run.scheduledSlot)}` : ""}
+                      </span>
+                      {run.filePath && (
+                        <span className="font-mono text-[11px] text-muted">
+                          {run.filePath}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className={`text-[12px] ${
+                        run.status === "error"
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-muted"
+                      }`}
+                    >
+                      {run.errorMessage || run.summary}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-3 sm:text-right">
+                    {run.prUrl ? (
+                      <a
+                        href={run.prUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 hover:underline dark:text-sky-400"
+                      >
+                        Open PR
+                      </a>
+                    ) : run.commitSha ? (
+                      isLiveCommit ? (
+                        <a
+                          href={`https://github.com/${run.repoFullName}/commit/${run.commitSha}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 hover:underline dark:text-emerald-400"
+                        >
+                          {run.commitSha.slice(0, 7)}
+                        </a>
+                      ) : (
+                        <span className="rounded border border-line bg-subtle px-2 py-0.5 font-mono text-[11px] text-muted">
+                          {run.commitSha.slice(0, 7)}
+                        </span>
+                      )
+                    ) : null}
+                    <span className="font-mono text-[11px] text-muted">
+                      {formatRunTimestamp(run.createdAt)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Panel>
     </div>
   );
 }

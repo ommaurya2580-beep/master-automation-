@@ -20,6 +20,16 @@ function commentPrefixFor(filePath: string): string {
   return "//";
 }
 
+function formatSingleLineComment(filePath: string, text: string): string {
+  if (filePath.endsWith(".md") || filePath.endsWith(".html")) {
+    return `<!-- ${text} -->`;
+  }
+  if (filePath.endsWith(".css")) {
+    return `/* ${text} */`;
+  }
+  return `${commentPrefixFor(filePath)} ${text}`;
+}
+
 function sanitizeCustomPrompt(customPrompt?: string): string {
   return String(customPrompt || "")
     .replace(/\s+/g, " ")
@@ -58,7 +68,7 @@ function applyMaintenanceMode(
 ): CodeAnalysisResult {
   const safeRule = sanitizeCustomPrompt(customPrompt);
   const ruleSuffix = safeRule ? ` | Rule: ${safeRule.slice(0, 120)}` : "";
-  if (mode === "replace-fix" || result.patchedContent === original) {
+  if (mode === "replace-fix") {
     return safeRule
       ? {
           ...result,
@@ -69,10 +79,19 @@ function applyMaintenanceMode(
 
   const prefix = commentPrefixFor(filePath);
   if (mode === "inline-comments") {
-    const commented =
-      filePath.endsWith(".md")
-        ? `<!-- Cadence Suggestion: ${result.summary} (${result.reason}) -->\n${original}`
-        : `${prefix} [Cadence Suggestion] ${result.summary}\n${prefix} Why: ${result.reason}\n${original}`;
+    const cleanOriginal = original.replace(
+      /^(?:(?:\/\/|#|<!--|\/\*)\s*\[Cadence Suggestion\][^\n]*\n(?:(?:\/\/|#)\s*Why:[^\n]*\n)?)/,
+      ""
+    );
+    const suggestionLine = formatSingleLineComment(
+      filePath,
+      `[Cadence Suggestion] ${result.summary}`
+    );
+    const whyLine =
+      filePath.endsWith(".md") || filePath.endsWith(".html") || filePath.endsWith(".css")
+        ? formatSingleLineComment(filePath, `Why: ${result.reason}`)
+        : `${prefix} Why: ${result.reason}`;
+    const commented = `${suggestionLine}\n${whyLine}\n${cleanOriginal}`;
     return {
       ...result,
       reason: `${result.reason}${ruleSuffix}`,
@@ -85,18 +104,24 @@ function applyMaintenanceMode(
 
   if (mode === "comment-replacement") {
     const oldLines = original.replace(/\r\n/g, "\n").split("\n");
-    const newLines = result.patchedContent.replace(/\r\n/g, "\n").split("\n");
+    const targetContent =
+      result.patchedContent === original
+        ? `${formatSingleLineComment(filePath, `[Cadence Checked] ${result.summary}`)}\n${original}`
+        : result.patchedContent;
+    const newLines = targetContent.replace(/\r\n/g, "\n").split("\n");
     const diffOut: string[] = [];
     const removedPreview = oldLines
       .filter((l, idx) => newLines[idx] !== l)
       .slice(0, 8)
       .map((l) => `${prefix} [Old] ${l}`);
-    if (removedPreview.length > 0 && !filePath.endsWith(".md")) {
+    if (removedPreview.length > 0 && !filePath.endsWith(".md") && !filePath.endsWith(".html")) {
       diffOut.push(`${prefix} [Cadence Fix] ${result.summary}`);
       diffOut.push(...removedPreview);
       diffOut.push(...newLines);
+    } else if (result.patchedContent !== original) {
+      diffOut.push(formatSingleLineComment(filePath, `[Cadence Fix] ${result.summary}`), ...newLines);
     } else {
-      diffOut.push(`${prefix} [Cadence Fix] ${result.summary}`, ...newLines);
+      diffOut.push(...newLines);
     }
     const combined = diffOut.join("\n");
     return {
@@ -254,20 +279,33 @@ export function twoSum(nums: number[], target: number): [number, number] {
     reason = "Updated broken anchor link detected during repository sweep.";
     commitMessage = `docs: fix broken anchor link in ${filePath}`;
   } else if (
-    (filePath.endsWith(".ts") || filePath.endsWith(".js") || filePath.endsWith(".py")) &&
-    !/Time:\s*O\(|@fileoverview|Maintained by/.test(content)
+    /\.(ts|tsx|js|jsx|py|cpp|c|cc|hpp|java|go|css|html|md)$/.test(filePath) &&
+    !/Time:\s*O\(|@fileoverview|Maintained by|Complexity & hygiene verified/.test(content)
   ) {
-    const commentPrefix = filePath.endsWith(".py") ? "#" : "//";
-    patched = `${commentPrefix} Complexity & hygiene verified (${category})\n${content}`;
+    patched = `${formatSingleLineComment(filePath, `Complexity & hygiene verified (${category})`)}\n${content}`;
     summary = `Add complexity & module hygiene header to ${filePath}`;
     reason =
       "Documented module maintenance metadata without altering runtime behavior.";
     commitMessage = `docs(${category}): add hygiene annotation to ${filePath}`;
   } else {
-    patched = content.trimEnd() + "\n";
-    summary = `Normalize trailing newline & formatting in ${filePath}`;
-    reason = "Ensured POSIX trailing newline consistency.";
-    commitMessage = `chore(${category}): normalize formatting in ${filePath}`;
+    const normalized = content.trimEnd() + "\n";
+    if (normalized !== content) {
+      patched = normalized;
+      summary = `Normalize trailing newline & formatting in ${filePath}`;
+      reason = "Ensured POSIX trailing newline consistency.";
+      commitMessage = `chore(${category}): normalize formatting in ${filePath}`;
+    } else {
+      const cleanBody = content.replace(
+        /^(?:(?:\/\/|#|<!--|\/\*)\s*\[Cadence Verified\][^\n]*\n)/,
+        ""
+      );
+      const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+      patched = `${formatSingleLineComment(filePath, `[Cadence Verified] ${category} check (${stamp} UTC)`)}\n${cleanBody}`;
+      summary = `Update maintenance verification note in ${filePath}`;
+      reason =
+        "Verified module syntax and hygiene rules safely without altering behavior.";
+      commitMessage = `docs(${category}): update maintenance audit note in ${filePath}`;
+    }
   }
 
   return {

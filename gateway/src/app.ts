@@ -482,13 +482,49 @@ export function buildGatewayApp(): FastifyInstance {
     )
   );
 
-  // Daily Cloud Cron Orchestrator (secured by CRON_SECRET)
-  app.post("/api/v1/cron/daily", async (req, reply) => {
+  const isAuthorizedCron = (req: FastifyRequest): boolean => {
     const expected = `Bearer ${GATEWAY_CONFIG.cronSecret}`;
     const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const aHash = crypto.createHash("sha256").update(auth).digest();
     const bHash = crypto.createHash("sha256").update(expected).digest();
-    if (!crypto.timingSafeEqual(aHash, bHash)) {
+    return crypto.timingSafeEqual(aHash, bHash);
+  };
+
+  // Fast 1-minute GitHub Auto-Commit Tick (single DB sweep across all due users)
+  app.route({
+    method: ["GET", "POST"],
+    url: "/api/v1/cron/tick",
+    handler: async (req, reply) => {
+      if (!isAuthorizedCron(req)) {
+        return reply.code(401).send({ error: "Invalid CRON_SECRET" });
+      }
+      try {
+        const res = await fetch(
+          joinServiceUrl(GATEWAY_CONFIG.services.github, "/repos/cron-tick"),
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-internal-secret": GATEWAY_CONFIG.internalSecret,
+            },
+            body: "{}",
+          }
+        );
+        const text = await res.text();
+        try {
+          return reply.code(res.status).send(JSON.parse(text));
+        } catch {
+          return reply.code(res.status).send({ ok: res.ok, raw: text });
+        }
+      } catch {
+        return reply.code(503).send({ error: "github-maintainer unreachable" });
+      }
+    },
+  });
+
+  // Daily Cloud Cron Orchestrator (secured by CRON_SECRET)
+  app.post("/api/v1/cron/daily", async (req, reply) => {
+    if (!isAuthorizedCron(req)) {
       return reply.code(401).send({ error: "Invalid CRON_SECRET" });
     }
 

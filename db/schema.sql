@@ -116,3 +116,24 @@ ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NO
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS min_commits_per_run INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS max_commits_per_run INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS last_auto_slot TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  repo_id TEXT NOT NULL,
+  repo_full_name TEXT NOT NULL,
+  trigger_source TEXT NOT NULL DEFAULT 'scheduled-cron',
+  scheduled_slot TEXT NOT NULL DEFAULT '',
+  maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix',
+  file_path TEXT NOT NULL,
+  commit_policy TEXT NOT NULL DEFAULT 'pr-review',
+  status TEXT NOT NULL DEFAULT 'pushed',
+  commit_sha TEXT NOT NULL DEFAULT '',
+  pr_url TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_runs_user_created
+  ON automation_runs (user_id, created_at DESC);

@@ -12,7 +12,7 @@ jobs:
     steps:
       - name: Trigger Cadence Scheduled Scan & Auto-Commit
         run: |
-          curl -fsS -X POST "${{ secrets.CADENCE_GATEWAY_URL }}/api/v1/cron/daily" \
+          curl -fsS -X POST "${{ secrets.CADENCE_GATEWAY_URL }}/api/v1/cron/tick" \
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
             -H "Content-Type: application/json" \
-            -d '{"force":false}'
+            -d '{}'

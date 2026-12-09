@@ -50,6 +50,24 @@ export interface ManagedRepoRecord {
   };
 }
 
+export interface AutomationRunRecord {
+  id: string;
+  userId: string;
+  repoId: string;
+  repoFullName: string;
+  triggerSource: "scheduled-cron" | "browser-scheduler" | "manual-scan" | "manual-approve";
+  scheduledSlot: string;
+  maintenanceMode: MaintenanceMode;
+  filePath: string;
+  commitPolicy: "pr-review" | "direct-commit";
+  status: "pushed" | "pr-opened" | "skipped" | "error";
+  commitSha: string;
+  prUrl: string;
+  summary: string;
+  errorMessage: string;
+  createdAt: string;
+}
+
 const DEFAULT_REPOS: Omit<ManagedRepoRecord, "userId">[] = [
   {
     id: "repo-leetcode",
@@ -231,14 +249,19 @@ export class RepoStore {
     }
   }
 
-  private read(): { repos: ManagedRepoRecord[] } {
+  private read(): { repos: ManagedRepoRecord[]; runs?: AutomationRunRecord[] } {
     return JSON.parse(fs.readFileSync(this.filePath, "utf8")) as {
       repos: ManagedRepoRecord[];
+      runs?: AutomationRunRecord[];
     };
   }
 
-  private write(data: { repos: ManagedRepoRecord[] }): void {
+  private write(data: { repos: ManagedRepoRecord[]; runs?: AutomationRunRecord[] }): void {
     fs.writeFileSync(this.filePath, JSON.stringify(data, null, 2), "utf8");
+  }
+
+  listAllEnabledRepos(): ManagedRepoRecord[] {
+    return this.read().repos.filter((r) => r.enabled);
   }
 
   listForUser(userId: string): ManagedRepoRecord[] {
@@ -324,10 +347,28 @@ export class RepoStore {
   ): ManagedRepoRecord[] {
     this.listForUser(userId);
     const refreshed = this.read();
+    const nowIso = new Date().toISOString();
     refreshed.repos = refreshed.repos.map((r) =>
-      r.userId === userId ? { ...r, ...patch } : r
+      r.userId === userId ? { ...r, ...patch, updatedAt: nowIso } : r
     );
     this.write(refreshed);
     return refreshed.repos.filter((r) => r.userId === userId);
+  }
+
+  insertRun(run: Omit<AutomationRunRecord, "createdAt">): AutomationRunRecord {
+    const data = this.read();
+    const created: AutomationRunRecord = {
+      ...run,
+      createdAt: new Date().toISOString(),
+    };
+    const nextRuns = [created, ...(data.runs || [])].slice(0, 200);
+    this.write({ ...data, runs: nextRuns });
+    return created;
+  }
+
+  listRunsForUser(userId: string, limit = 30): AutomationRunRecord[] {
+    return (this.read().runs || [])
+      .filter((r) => r.userId === userId)
+      .slice(0, limit);
   }
 }

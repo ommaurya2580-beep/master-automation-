@@ -23,6 +23,7 @@ import {
   fetchGatewayHealth,
   fetchGitHubOAuthUrlApi,
   fetchGitHubRepos,
+  fetchGitHubRuns,
   fetchGmailOAuthUrlApi,
   fetchOpportunitiesApi,
   fetchRemoteGitHubReposApi,
@@ -68,6 +69,7 @@ import {
 } from "@/lib/mock-data";
 import {
   ActivityEvent,
+  AutomationRun,
   CommitPolicy,
   CopilotApplication,
   EnvironmentMode,
@@ -123,6 +125,8 @@ interface AppContextValue {
   setCommandOpen: (open: boolean) => void;
   isHydrating: boolean;
   repos: ManagedRepo[];
+  automationRuns: AutomationRun[];
+  refreshGitHubRuns: () => Promise<void>;
   addManagedRepo: (
     fullName: string,
     category: "leetcode" | "javascript" | "react" | "fullstack",
@@ -226,6 +230,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const didRestoreRef = useRef(false);
 
   const [repos, setRepos] = useState<ManagedRepo[]>([]);
+  const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
   const [remoteGitHubRepos, setRemoteGitHubRepos] = useState<
     {
       id: number;
@@ -342,6 +347,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const restoreUserCache = useCallback((uid?: string | null): boolean => {
     if (!uid || typeof window === "undefined") {
       setRepos([]);
+      setAutomationRuns([]);
       setRoleProfiles([]);
       setInternships([]);
       setCopilotQueue([]);
@@ -353,6 +359,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.repos)) setRepos(parsed.repos);
         else setRepos([]);
+        if (Array.isArray(parsed.automationRuns)) setAutomationRuns(parsed.automationRuns);
+        else setAutomationRuns([]);
         if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
         else setRoleProfiles([]);
         if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
@@ -370,6 +378,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Ignore storage read errors
     }
     setRepos([]);
+    setAutomationRuns([]);
     setRoleProfiles([]);
     setInternships([]);
     setCopilotQueue([]);
@@ -383,6 +392,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         storageKeyForSession(session.id),
         JSON.stringify({
           repos,
+          automationRuns: automationRuns.slice(0, 30),
           roleProfiles,
           internships,
           copilotQueue,
@@ -394,7 +404,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage quota errors
     }
-  }, [session, repos, roleProfiles, internships, copilotQueue, credentials, activities, slmPrimaryModel]);
+  }, [session, repos, automationRuns, roleProfiles, internships, copilotQueue, credentials, activities, slmPrimaryModel]);
 
   // Global Cmd/Ctrl + K shortcut
   useEffect(() => {
@@ -468,6 +478,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .finally(() => {
           setIsHydrating(false);
         });
+      const runsTask = fetchGitHubRuns(token).then((runsRes) => {
+        if (runsRes.ok && Array.isArray(runsRes.data?.runs)) {
+          setAutomationRuns(runsRes.data.runs);
+        } else if (!hadCache) {
+          setAutomationRuns([]);
+        }
+      });
       const rolesTask = fetchRoleProfiles(token).then((rolesRes) => {
         if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
           setRoleProfiles(rolesRes.data.roles);
@@ -501,6 +518,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         authTask,
         vaultTask,
         ghTask,
+        runsTask,
         rolesTask,
         oppsTask,
         copTask,
@@ -831,6 +849,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setSession(null);
     setAuthReady(true);
     setRepos([]);
+    setAutomationRuns([]);
     setRoleProfiles([]);
     setInternships([]);
     setCopilotQueue([]);
@@ -1216,6 +1235,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             detail: `Checked repo and triggered ${res.data.commitsTriggered || 0} commit/PR(s)`,
             tone: "success",
           });
+          const runsRes = await fetchGitHubRuns(session.accessToken);
+          if (runsRes.ok && Array.isArray(runsRes.data?.runs)) {
+            setAutomationRuns(runsRes.data.runs);
+          }
         }
       }
     };
@@ -1256,6 +1279,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [envMode, session]
   );
 
+  const refreshGitHubRuns = useCallback(async () => {
+    if (!session?.accessToken || envMode !== "gateway") return;
+    const res = await fetchGitHubRuns(session.accessToken);
+    if (res.ok && Array.isArray(res.data?.runs)) {
+      setAutomationRuns(res.data.runs);
+    }
+  }, [envMode, session]);
+
   const runRepoScan = useCallback(
     async (repoId?: string) => {
       const target = repoId
@@ -1270,6 +1301,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
         if (res.ok && res.data?.repos) {
           setRepos(res.data.repos);
+          void refreshGitHubRuns();
           appendActivity({
             module: "github",
             message: `Scanned ${res.data.scannedCount} repo(s) via github-maintainer:8002`,
@@ -1313,7 +1345,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "info",
       });
     },
-    [appendActivity, envMode, pushToast, repos, session, slmPrimaryModel]
+    [appendActivity, envMode, pushToast, refreshGitHubRuns, repos, session, slmPrimaryModel]
   );
 
   const approveRepoPatch = useCallback(
@@ -1328,6 +1360,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setRepos((prev) =>
             prev.map((r) => (r.id === repoId ? updated : r))
           );
+          void refreshGitHubRuns();
           appendActivity({
             module: "github",
             message: `${updated.latestPatch.status === "pr-opened" ? "Opened PR on" : "Committed patch to"} ${updated.fullName} (${updated.lastCommitSha})`,
@@ -1387,7 +1420,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tone: "success",
       });
     },
-    [appendActivity, envMode, pushToast, repos, session]
+    [appendActivity, envMode, pushToast, refreshGitHubRuns, repos, session]
   );
 
   const addRoleProfile = useCallback(
@@ -2039,6 +2072,8 @@ github.com/om-maurya`,
       setCommandOpen,
       isHydrating,
       repos,
+      automationRuns,
+      refreshGitHubRuns,
       addManagedRepo,
       enableAllRepos,
       toggleRepoEnabled,
@@ -2102,6 +2137,8 @@ github.com/om-maurya`,
       commandOpen,
       isHydrating,
       repos,
+      automationRuns,
+      refreshGitHubRuns,
       addManagedRepo,
       enableAllRepos,
       toggleRepoEnabled,
