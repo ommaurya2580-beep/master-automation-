@@ -359,6 +359,22 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   assert.equal(tickJson.ok, true);
   assert.ok(tickJson.dueCount >= 1);
 
+  const formTick = await fetch(`${gwBase}/api/v1/cron/tick`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      authorization: `Bearer ${GATEWAY_CONFIG.cronSecret}`,
+    },
+    body: "",
+  });
+  assert.equal(formTick.status, 200);
+
+  const getTick = await fetch(`${gwBase}/api/v1/cron/tick`, {
+    method: "GET",
+    headers: { authorization: `Bearer ${GATEWAY_CONFIG.cronSecret}` },
+  });
+  assert.equal(getTick.status, 200);
+
   const aliceRunsRes = await fetch(`${gwBase}/api/v1/github/repos/runs`, {
     headers: { authorization: `Bearer ${aliceToken}` },
   });

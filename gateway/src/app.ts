@@ -259,6 +259,19 @@ async function proxyRequest(
 export function buildGatewayApp(): FastifyInstance {
   const app = Fastify({ logger: false });
 
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_req, body, done) => {
+      try {
+        const text = typeof body === "string" ? body.trim() : "";
+        done(null, text ? Object.fromEntries(new URLSearchParams(text)) : {});
+      } catch (err) {
+        done(err as Error);
+      }
+    }
+  );
+
   app.register(cors, {
     origin:
       process.env.VERCEL || process.env.VERCEL_ENV
