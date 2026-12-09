@@ -23,6 +23,8 @@ export interface IRepoRepository {
         | "commitPolicy"
         | "maintenanceMode"
         | "customPrompt"
+        | "minCommitsPerRun"
+        | "maxCommitsPerRun"
         | "scheduleTimes"
         | "scheduleTzOffset"
         | "scheduleCron"
@@ -119,6 +121,8 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         commit_policy TEXT NOT NULL DEFAULT 'pr-review',
         maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix',
         custom_prompt TEXT NOT NULL DEFAULT '',
+        min_commits_per_run INTEGER NOT NULL DEFAULT 1,
+        max_commits_per_run INTEGER NOT NULL DEFAULT 1,
         schedule_cron TEXT NOT NULL DEFAULT '0 9 * * *',
         schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb,
         schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
@@ -134,6 +138,8 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       );
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS maintenance_mode TEXT NOT NULL DEFAULT 'replace-fix';
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT '';
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS min_commits_per_run INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS max_commits_per_run INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
     `)
@@ -164,6 +170,10 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         (row.maintenance_mode as ManagedRepoRecord["maintenanceMode"]) ||
         "replace-fix",
       customPrompt: typeof row.custom_prompt === "string" ? row.custom_prompt : "",
+      minCommitsPerRun:
+        typeof row.min_commits_per_run === "number" ? row.min_commits_per_run : 1,
+      maxCommitsPerRun:
+        typeof row.max_commits_per_run === "number" ? row.max_commits_per_run : 1,
       scheduleCron: String(row.schedule_cron),
       scheduleTimes,
       scheduleTzOffset:
@@ -201,15 +211,18 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       await pool.query(
         `INSERT INTO managed_repos (
           id, user_id, full_name, category, branch, enabled, commit_policy, maintenance_mode, custom_prompt,
+          min_commits_per_run, max_commits_per_run,
           schedule_cron, schedule_times, schedule_tz_offset,
           last_commit_at, last_commit_sha, open_issues_detected, commits_this_week,
           rules, sample_source, latest_patch, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17::jsonb,$18,$19::jsonb,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20,$21::jsonb,NOW())
         ON CONFLICT (user_id, id) DO UPDATE SET
           enabled = EXCLUDED.enabled,
           commit_policy = EXCLUDED.commit_policy,
           maintenance_mode = EXCLUDED.maintenance_mode,
           custom_prompt = EXCLUDED.custom_prompt,
+          min_commits_per_run = EXCLUDED.min_commits_per_run,
+          max_commits_per_run = EXCLUDED.max_commits_per_run,
           schedule_times = EXCLUDED.schedule_times,
           schedule_tz_offset = EXCLUDED.schedule_tz_offset,
           updated_at = NOW()`,
@@ -223,6 +236,8 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           repo.commitPolicy,
           repo.maintenanceMode,
           repo.customPrompt || "",
+          repo.minCommitsPerRun ?? 1,
+          repo.maxCommitsPerRun ?? 1,
           repo.scheduleCron,
           JSON.stringify(repo.scheduleTimes || ["09:00"]),
           repo.scheduleTzOffset ?? -330,
@@ -256,14 +271,16 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           commit_policy = $4,
           maintenance_mode = $5,
           custom_prompt = $6,
-          schedule_cron = $7,
-          schedule_times = $8::jsonb,
-          schedule_tz_offset = $9,
-          last_commit_at = $10,
-          last_commit_sha = $11,
-          open_issues_detected = $12,
-          commits_this_week = $13,
-          latest_patch = $14::jsonb,
+          min_commits_per_run = $7,
+          max_commits_per_run = $8,
+          schedule_cron = $9,
+          schedule_times = $10::jsonb,
+          schedule_tz_offset = $11,
+          last_commit_at = $12,
+          last_commit_sha = $13,
+          open_issues_detected = $14,
+          commits_this_week = $15,
+          latest_patch = $16::jsonb,
           updated_at = NOW()
          WHERE user_id = $1 AND id = $2`,
         [
@@ -273,6 +290,8 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
           merged.commitPolicy,
           merged.maintenanceMode,
           merged.customPrompt || "",
+          merged.minCommitsPerRun ?? 1,
+          merged.maxCommitsPerRun ?? 1,
           merged.scheduleCron,
           JSON.stringify(merged.scheduleTimes || ["09:00"]),
           merged.scheduleTzOffset ?? -330,
@@ -312,6 +331,14 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       if (typeof patch.customPrompt === "string") {
         params.push(patch.customPrompt);
         sets.push(`custom_prompt = $${params.length}`);
+      }
+      if (typeof patch.minCommitsPerRun === "number") {
+        params.push(patch.minCommitsPerRun);
+        sets.push(`min_commits_per_run = $${params.length}`);
+      }
+      if (typeof patch.maxCommitsPerRun === "number") {
+        params.push(patch.maxCommitsPerRun);
+        sets.push(`max_commits_per_run = $${params.length}`);
       }
       if (Array.isArray(patch.scheduleTimes) && patch.scheduleTimes.length > 0) {
         params.push(JSON.stringify(patch.scheduleTimes));

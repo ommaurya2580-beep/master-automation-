@@ -129,7 +129,9 @@ interface AppContextValue {
     commitPolicy?: CommitPolicy,
     maintenanceMode?: MaintenanceMode,
     scheduleTimes?: string[],
-    customPrompt?: string
+    customPrompt?: string,
+    minCommitsPerRun?: number,
+    maxCommitsPerRun?: number
   ) => Promise<{ ok: boolean; error?: string }>;
   enableAllRepos: () => Promise<void>;
   toggleRepoEnabled: (repoId: string) => void;
@@ -139,6 +141,8 @@ interface AppContextValue {
     patch: {
       maintenanceMode?: MaintenanceMode;
       customPrompt?: string;
+      minCommitsPerRun?: number;
+      maxCommitsPerRun?: number;
       commitPolicy?: CommitPolicy;
       scheduleTimes?: string[];
       enabled?: boolean;
@@ -149,6 +153,8 @@ interface AppContextValue {
     commitPolicy?: CommitPolicy;
     maintenanceMode?: MaintenanceMode;
     customPrompt?: string;
+    minCommitsPerRun?: number;
+    maxCommitsPerRun?: number;
     scheduleTimes?: string[];
   }) => Promise<void>;
   removeManagedRepo: (repoId: string) => Promise<void>;
@@ -868,9 +874,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       commitPolicy: CommitPolicy = "pr-review",
       maintenanceMode: MaintenanceMode = "replace-fix",
       scheduleTimes: string[] = ["09:00"],
-      customPrompt = ""
+      customPrompt = "",
+      minCommitsPerRun = 1,
+      maxCommitsPerRun = 1
     ): Promise<{ ok: boolean; error?: string }> => {
       const tzOffset = new Date().getTimezoneOffset();
+      const safeMin = Math.max(1, Math.min(5, Math.floor(minCommitsPerRun || 1)));
+      const safeMax = Math.max(safeMin, Math.min(5, Math.floor(maxCommitsPerRun || safeMin)));
       if (envMode === "gateway" && session?.accessToken) {
         const res = await addGitHubRepo(session.accessToken, {
           fullName,
@@ -879,6 +889,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           commitPolicy,
           maintenanceMode,
           customPrompt,
+          minCommitsPerRun: safeMin,
+          maxCommitsPerRun: safeMax,
           scheduleTimes,
           scheduleTzOffset: tzOffset,
         });
@@ -886,7 +898,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setRepos((prev) => [res.data!.repo, ...prev]);
           pushToast({
             title: `Successfully Added ${fullName}`,
-            detail: `${maintenanceMode} · ${scheduleTimes.join(", ")}`,
+            detail: `${maintenanceMode} · ${safeMin}-${safeMax} commit/run`,
             tone: "success",
           });
           return { ok: true };
@@ -911,6 +923,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         commitPolicy,
         maintenanceMode,
         customPrompt,
+        minCommitsPerRun: safeMin,
+        maxCommitsPerRun: safeMax,
         scheduleCron: "0 9 * * *",
         scheduleTimes,
         scheduleTzOffset: tzOffset,
@@ -943,6 +957,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       patch: {
         maintenanceMode?: MaintenanceMode;
         customPrompt?: string;
+        minCommitsPerRun?: number;
+        maxCommitsPerRun?: number;
         commitPolicy?: CommitPolicy;
         scheduleTimes?: string[];
         enabled?: boolean;
@@ -985,6 +1001,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       commitPolicy?: CommitPolicy;
       maintenanceMode?: MaintenanceMode;
       customPrompt?: string;
+      minCommitsPerRun?: number;
+      maxCommitsPerRun?: number;
       scheduleTimes?: string[];
     }) => {
       const tzOffset = new Date().getTimezoneOffset();

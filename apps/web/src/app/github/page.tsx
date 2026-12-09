@@ -115,6 +115,8 @@ export default function GitHubStudioPage() {
   const [newRepoTimes, setNewRepoTimes] = useState<string[]>(["09:00"]);
   const [newRepoTimeInput, setNewRepoTimeInput] = useState("");
   const [newRepoPrompt, setNewRepoPrompt] = useState("");
+  const [newRepoMinCommits, setNewRepoMinCommits] = useState(1);
+  const [newRepoMaxCommits, setNewRepoMaxCommits] = useState(1);
   const [savingManualRepo, setSavingManualRepo] = useState(false);
   const [importingRepoName, setImportingRepoName] = useState<string | null>(null);
   const [loadingRemoteRepos, setLoadingRemoteRepos] = useState(false);
@@ -135,6 +137,8 @@ export default function GitHubStudioPage() {
   const [bulkTimes, setBulkTimes] = useState<string[]>(["09:00", "21:00"]);
   const [bulkTimeInput, setBulkTimeInput] = useState("");
   const [bulkPrompt, setBulkPrompt] = useState("");
+  const [bulkMinCommits, setBulkMinCommits] = useState(1);
+  const [bulkMaxCommits, setBulkMaxCommits] = useState(1);
   const [applyingBulk, setApplyingBulk] = useState(false);
 
   const filteredRepos = useMemo(() => {
@@ -164,7 +168,9 @@ export default function GitHubStudioPage() {
       newRepoPolicy,
       newRepoMode,
       newRepoTimes,
-      newRepoPrompt.trim()
+      newRepoPrompt.trim(),
+      newRepoMinCommits,
+      newRepoMaxCommits
     );
     setSavingManualRepo(false);
     if (res.ok) {
@@ -221,6 +227,8 @@ export default function GitHubStudioPage() {
       maintenanceMode: bulkMode,
       commitPolicy: bulkPolicy,
       scheduleTimes: bulkTimes,
+      minCommitsPerRun: bulkMinCommits,
+      maxCommitsPerRun: bulkMaxCommits,
       ...(bulkPrompt.trim() ? { customPrompt: bulkPrompt.trim() } : {}),
     });
     if (bulkPrompt.trim()) {
@@ -530,6 +538,39 @@ export default function GitHubStudioPage() {
               >
                 + Add Time
               </button>
+              <span className="ml-2">Commits/run:</span>
+              <select
+                aria-label="New repo min commits"
+                value={newRepoMinCommits}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setNewRepoMinCommits(val);
+                  if (newRepoMaxCommits < val) setNewRepoMaxCommits(val);
+                }}
+                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n}>
+                    Min {n}
+                  </option>
+                ))}
+              </select>
+              <span>to</span>
+              <select
+                aria-label="New repo max commits"
+                value={newRepoMaxCommits}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setNewRepoMaxCommits(Math.max(newRepoMinCommits, val));
+                }}
+                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n} disabled={n < newRepoMinCommits}>
+                    Max {n}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <input
@@ -625,6 +666,40 @@ export default function GitHubStudioPage() {
               >
                 Set Only
               </button>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-muted">
+              <span>Commits/run:</span>
+              <select
+                aria-label="Bulk min commits per run"
+                value={bulkMinCommits}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setBulkMinCommits(val);
+                  if (bulkMaxCommits < val) setBulkMaxCommits(val);
+                }}
+                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n}>
+                    Min {n}
+                  </option>
+                ))}
+              </select>
+              <span>to</span>
+              <select
+                aria-label="Bulk max commits per run"
+                value={bulkMaxCommits}
+                onChange={(e) =>
+                  setBulkMaxCommits(Math.max(bulkMinCommits, Number(e.target.value)))
+                }
+                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n} disabled={n < bulkMinCommits}>
+                    Max {n}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
           <button
@@ -939,6 +1014,55 @@ export default function GitHubStudioPage() {
                     >
                       Set Only This
                     </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-muted">
+                    <span>Commits per run:</span>
+                    <select
+                      aria-label="Min commits per run"
+                      value={activeRepo.minCommitsPerRun ?? 1}
+                      onChange={(e) => {
+                        const minVal = Number(e.target.value);
+                        const curMax = activeRepo.maxCommitsPerRun ?? 1;
+                        void updateRepoConfig(activeRepo.id, {
+                          minCommitsPerRun: minVal,
+                          maxCommitsPerRun: Math.max(minVal, curMax),
+                        });
+                      }}
+                      className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n}>
+                          Min {n}
+                        </option>
+                      ))}
+                    </select>
+                    <span>to</span>
+                    <select
+                      aria-label="Max commits per run"
+                      value={Math.max(
+                        activeRepo.minCommitsPerRun ?? 1,
+                        activeRepo.maxCommitsPerRun ?? 1
+                      )}
+                      onChange={(e) => {
+                        const minVal = activeRepo.minCommitsPerRun ?? 1;
+                        const maxVal = Math.max(minVal, Number(e.target.value));
+                        void updateRepoConfig(activeRepo.id, {
+                          minCommitsPerRun: minVal,
+                          maxCommitsPerRun: maxVal,
+                        });
+                      }}
+                      className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option
+                          key={n}
+                          value={n}
+                          disabled={n < (activeRepo.minCommitsPerRun ?? 1)}
+                        >
+                          Max {n}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
               </div>

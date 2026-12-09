@@ -180,6 +180,8 @@ export function addGitHubRepo(
       | "comment-replacement"
       | "readme-only";
     customPrompt?: string;
+    minCommitsPerRun?: number;
+    maxCommitsPerRun?: number;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
   }
@@ -203,6 +205,8 @@ export function updateGitHubRepo(
       | "comment-replacement"
       | "readme-only";
     customPrompt?: string;
+    minCommitsPerRun?: number;
+    maxCommitsPerRun?: number;
     scheduleCron?: string;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
@@ -229,6 +233,8 @@ export function bulkUpdateGitHubRepos(
       | "comment-replacement"
       | "readme-only";
     customPrompt?: string;
+    minCommitsPerRun?: number;
+    maxCommitsPerRun?: number;
     scheduleTimes?: string[];
     scheduleTzOffset?: number;
   }
@@ -271,6 +277,7 @@ export function scanGitHubRepos(
 ) {
   return gatewayRequest<{
     scannedCount: number;
+    commitsTriggered?: number;
     usedGitHubApi: boolean;
     repos: ManagedRepo[];
   }>("/api/v1/github/repos/scan", {

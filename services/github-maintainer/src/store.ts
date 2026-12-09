@@ -24,6 +24,8 @@ export interface ManagedRepoRecord {
   commitPolicy: "pr-review" | "direct-commit";
   maintenanceMode: MaintenanceMode;
   customPrompt?: string;
+  minCommitsPerRun?: number;
+  maxCommitsPerRun?: number;
   scheduleCron: string;
   scheduleTimes: string[];
   scheduleTzOffset: number;
@@ -305,6 +307,8 @@ export class RepoStore {
         | "commitPolicy"
         | "maintenanceMode"
         | "customPrompt"
+        | "minCommitsPerRun"
+        | "maxCommitsPerRun"
         | "scheduleTimes"
         | "scheduleTzOffset"
         | "scheduleCron"

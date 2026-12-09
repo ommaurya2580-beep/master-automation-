@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { GITHUB_CONFIG } from "./config.js";
 import {
   commitOrOpenPrOnGitHub,
-  fetchRepoCandidateFile,
+  fetchRepoCandidateFiles,
   fetchRepoReadmeFile,
   fetchUserGitHubPat,
   isValidGitHubSlug,
@@ -90,6 +90,24 @@ function sanitizeCustomPrompt(value: unknown): string {
   return typeof value === "string"
     ? value.replace(/\s+/g, " ").trim().slice(0, 600)
     : "";
+}
+
+function clampCommitCount(value: unknown, fallback = 1): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(1, Math.min(5, Math.floor(num)));
+}
+
+function sanitizeCommitBounds(
+  minRaw: unknown,
+  maxRaw: unknown
+): { minCommitsPerRun: number; maxCommitsPerRun: number } {
+  const minCommitsPerRun = clampCommitCount(minRaw, 1);
+  const maxCommitsPerRun = Math.max(
+    minCommitsPerRun,
+    clampCommitCount(maxRaw, minCommitsPerRun)
+  );
+  return { minCommitsPerRun, maxCommitsPerRun };
 }
 
 function stripInternal(repo: ManagedRepoRecord) {
@@ -324,6 +342,8 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
       customPrompt?: string;
+      minCommitsPerRun?: number;
+      maxCommitsPerRun?: number;
       scheduleCron?: string;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
@@ -344,6 +364,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     }
     const category = req.body?.category || "fullstack";
     const scheduleTimes = sanitizeScheduleTimes(req.body?.scheduleTimes);
+    const bounds = sanitizeCommitBounds(
+      req.body?.minCommitsPerRun,
+      req.body?.maxCommitsPerRun
+    );
     const repo: ManagedRepoRecord = {
       id: `repo-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       userId,
@@ -354,6 +378,8 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       commitPolicy: req.body?.commitPolicy || "pr-review",
       maintenanceMode: req.body?.maintenanceMode || "replace-fix",
       customPrompt: sanitizeCustomPrompt(req.body?.customPrompt),
+      minCommitsPerRun: bounds.minCommitsPerRun,
+      maxCommitsPerRun: bounds.maxCommitsPerRun,
       scheduleCron: req.body?.scheduleCron || "0 9 * * *",
       scheduleTimes,
       scheduleTzOffset:
@@ -391,12 +417,25 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
       customPrompt?: string;
+      minCommitsPerRun?: number;
+      maxCommitsPerRun?: number;
       scheduleCron?: string;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
     };
   }>("/repos/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
+    const existing = await repoStore.findById(userId, req.params.id);
+    if (!existing) return reply.code(404).send({ error: "Repo not found" });
+    const hasBounds =
+      req.body?.minCommitsPerRun !== undefined ||
+      req.body?.maxCommitsPerRun !== undefined;
+    const bounds = hasBounds
+      ? sanitizeCommitBounds(
+          req.body?.minCommitsPerRun ?? existing.minCommitsPerRun,
+          req.body?.maxCommitsPerRun ?? existing.maxCommitsPerRun
+        )
+      : undefined;
     const updated = await repoStore.updateRepo(userId, req.params.id, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
@@ -408,6 +447,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       ...(typeof req.body?.customPrompt === "string"
         ? { customPrompt: sanitizeCustomPrompt(req.body.customPrompt) }
         : {}),
+      ...(bounds ?? {}),
       ...(req.body?.scheduleCron ? { scheduleCron: req.body.scheduleCron } : {}),
       ...(Array.isArray(req.body?.scheduleTimes)
         ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
@@ -439,11 +479,22 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       commitPolicy?: "pr-review" | "direct-commit";
       maintenanceMode?: MaintenanceMode;
       customPrompt?: string;
+      minCommitsPerRun?: number;
+      maxCommitsPerRun?: number;
       scheduleTimes?: string[];
       scheduleTzOffset?: number;
     };
   }>("/repos/bulk-update", async (req) => {
     const userId = getUserId(req.headers);
+    const hasBounds =
+      req.body?.minCommitsPerRun !== undefined ||
+      req.body?.maxCommitsPerRun !== undefined;
+    const bounds = hasBounds
+      ? sanitizeCommitBounds(
+          req.body?.minCommitsPerRun,
+          req.body?.maxCommitsPerRun
+        )
+      : undefined;
     const repos = await repoStore.bulkUpdateForUser(userId, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
@@ -455,6 +506,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       ...(typeof req.body?.customPrompt === "string"
         ? { customPrompt: sanitizeCustomPrompt(req.body.customPrompt) }
         : {}),
+      ...(bounds ?? {}),
       ...(Array.isArray(req.body?.scheduleTimes)
         ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
         : {}),
@@ -486,127 +538,203 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           );
 
       const results = [];
+      let totalCommitsTriggered = 0;
       for (const repo of targets) {
-        let filePath = repo.latestPatch.filePath;
-        let content = repo.sampleSource;
-        let remoteSha: string | undefined;
+        const { minCommitsPerRun, maxCommitsPerRun } = sanitizeCommitBounds(
+          repo.minCommitsPerRun,
+          repo.maxCommitsPerRun
+        );
+        const targetCount = autoCommit
+          ? minCommitsPerRun === maxCommitsPerRun
+            ? minCommitsPerRun
+            : minCommitsPerRun +
+              Math.floor(Math.random() * (maxCommitsPerRun - minCommitsPerRun + 1))
+          : 1;
 
-        if (pat) {
-          const remoteFile = await fetchRepoCandidateFile(
-            pat,
-            repo.fullName,
-            repo.branch,
-            repo.category,
-            repo.latestPatch.filePath
-          );
-          if (remoteFile) {
-            filePath = remoteFile.filePath;
-            content = remoteFile.content;
-            remoteSha = remoteFile.sha;
-          }
-        }
+        const remoteFiles = pat
+          ? await fetchRepoCandidateFiles(
+              pat,
+              repo.fullName,
+              repo.branch,
+              repo.category,
+              targetCount,
+              repo.latestPatch.filePath
+            )
+          : [];
 
-        let analysis: {
-          summary: string;
-          reason: string;
-          patchedContent: string;
-          slmModel: string;
-          engineUsed?: string;
-          lines: ManagedRepoRecord["latestPatch"]["lines"];
-        };
+        const candidates =
+          remoteFiles.length > 0
+            ? remoteFiles
+            : [
+                {
+                  filePath: repo.latestPatch.filePath,
+                  content: repo.sampleSource,
+                  sha: undefined as string | undefined,
+                },
+              ];
 
         const mode = repo.maintenanceMode || "replace-fix";
-        try {
-          const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
-            ? GITHUB_CONFIG.slmRouterUrl
-            : `${GITHUB_CONFIG.slmRouterUrl}/`;
-          const slmRes = await fetch(new URL("analyze-code", slmBase).toString(), {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              category: repo.category,
-              filePath,
-              content,
-              model,
-              maintenanceMode: mode,
-              customPrompt: repo.customPrompt || "",
-            }),
-          });
-          if (slmRes.ok) {
-            analysis = (await slmRes.json()) as typeof analysis;
-          } else {
-            throw new Error("SLM router non-200");
-          }
-        } catch {
-          analysis = {
-            summary: repo.latestPatch.summary,
-            reason: repo.latestPatch.reason,
-            patchedContent: content,
-            slmModel: model || "ast-local-fallback",
-            lines: repo.latestPatch.lines,
+        const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
+          ? GITHUB_CONFIG.slmRouterUrl
+          : `${GITHUB_CONFIG.slmRouterUrl}/`;
+
+        let lastUpdated: ManagedRepoRecord | null = null;
+        let pushedCount = 0;
+        const readmeNotes: string[] = [];
+        let lastSummary = repo.latestPatch.summary;
+        let lastReason = repo.latestPatch.reason;
+        let lastSlmModel = model || "ast-local-fallback";
+
+        for (const candidate of candidates) {
+          let filePath = candidate.filePath;
+          let content = candidate.content;
+          let remoteSha = candidate.sha;
+          let analysis: {
+            summary: string;
+            reason: string;
+            patchedContent: string;
+            slmModel: string;
+            engineUsed?: string;
+            lines: ManagedRepoRecord["latestPatch"]["lines"];
           };
+
+          try {
+            const slmRes = await fetch(new URL("analyze-code", slmBase).toString(), {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                category: repo.category,
+                filePath,
+                content,
+                model,
+                maintenanceMode: mode,
+                customPrompt: repo.customPrompt || "",
+              }),
+            });
+            if (slmRes.ok) {
+              analysis = (await slmRes.json()) as typeof analysis;
+            } else {
+              throw new Error("SLM router non-200");
+            }
+          } catch {
+            analysis = {
+              summary: repo.latestPatch.summary,
+              reason: repo.latestPatch.reason,
+              patchedContent: content,
+              slmModel: model || "ast-local-fallback",
+              lines: repo.latestPatch.lines,
+            };
+          }
+
+          lastSummary = analysis.summary;
+          lastReason = analysis.reason;
+          lastSlmModel = analysis.slmModel;
+
+          if (mode === "readme-only") {
+            readmeNotes.push(analysis.patchedContent);
+            continue;
+          }
+
+          let nextStatus: ManagedRepoRecord["latestPatch"]["status"] = "pending-review";
+          let nextCommitAt = "Scanned just now";
+          let nextSha = repo.lastCommitSha;
+          let nextPrUrl = repo.latestPatch.prUrl;
+
+          if (autoCommit && pat && analysis.patchedContent && analysis.patchedContent !== content) {
+            const ghRes = await commitOrOpenPrOnGitHub({
+              pat,
+              fullName: repo.fullName,
+              branch: repo.branch,
+              filePath,
+              fileSha: remoteSha,
+              updatedContent: analysis.patchedContent,
+              commitMessage: `chore(${repo.category}): ${analysis.summary}`,
+              prTitle: `[Cadence] ${analysis.summary}`,
+              prBody: `Automated maintenance via Cadence.\n\n${analysis.reason}`,
+              policy: repo.commitPolicy,
+            });
+            if (ghRes.ok) {
+              pushedCount += 1;
+              totalCommitsTriggered += 1;
+              nextStatus = repo.commitPolicy === "pr-review" ? "pr-opened" : "pushed";
+              nextCommitAt = "Just now";
+              nextSha = ghRes.sha;
+              nextPrUrl = ghRes.prUrl;
+            }
+          }
+
+          lastUpdated = await repoStore.updateRepo(userId, repo.id, {
+            lastCommitAt: nextCommitAt,
+            lastCommitSha: nextSha,
+            commitsThisWeek: repo.commitsThisWeek + pushedCount,
+            latestPatch: {
+              filePath,
+              summary: analysis.summary,
+              reason: analysis.reason,
+              slmModel: analysis.slmModel,
+              status: nextStatus,
+              patchedContent: analysis.patchedContent,
+              remoteSha,
+              prUrl: nextPrUrl,
+              lines: analysis.lines,
+            },
+          });
         }
 
         if (mode === "readme-only") {
           const readmeInfo = pat
             ? await fetchRepoReadmeFile(pat, repo.fullName, repo.branch)
             : { filePath: "README.md", content: `# ${repo.fullName}\n` };
-          const nextReadme = spliceReadmeAuditSection(
-            readmeInfo.content,
-            analysis.patchedContent
-          );
-          filePath = readmeInfo.filePath;
-          remoteSha = readmeInfo.sha;
-          analysis = {
-            ...analysis,
-            summary: `README.md: ${analysis.summary}`,
-            patchedContent: nextReadme,
-            lines: buildLineDiff(readmeInfo.content, nextReadme),
-          };
-        }
+          const combinedNotes = readmeNotes.join("\n\n");
+          const nextReadme = spliceReadmeAuditSection(readmeInfo.content, combinedNotes);
+          const readmeLines = buildLineDiff(readmeInfo.content, nextReadme);
+          let nextStatus: ManagedRepoRecord["latestPatch"]["status"] = "pending-review";
+          let nextCommitAt = "Scanned just now";
+          let nextSha = repo.lastCommitSha;
+          let nextPrUrl = repo.latestPatch.prUrl;
 
-        const updated = await repoStore.updateRepo(userId, repo.id, {
-          lastCommitAt: "Scanned just now",
-          latestPatch: {
-            filePath,
-            summary: analysis.summary,
-            reason: analysis.reason,
-            slmModel: analysis.slmModel,
-            status: "pending-review",
-            patchedContent: analysis.patchedContent,
-            remoteSha,
-            lines: analysis.lines,
-          },
-        });
-
-        if (autoCommit && pat && updated && updated.latestPatch.patchedContent) {
-          const ghRes = await commitOrOpenPrOnGitHub({
-            pat,
-            fullName: updated.fullName,
-            branch: updated.branch,
-            filePath: updated.latestPatch.filePath,
-            fileSha: updated.latestPatch.remoteSha,
-            updatedContent: updated.latestPatch.patchedContent,
-            commitMessage: `chore(${updated.category}): ${updated.latestPatch.summary}`,
-            prTitle: `[Cadence] ${updated.latestPatch.summary}`,
-            prBody: `Daily automated maintenance via Cadence.\n\n${updated.latestPatch.reason}`,
-            policy: updated.commitPolicy,
-          });
-          if (ghRes.ok) {
-            await repoStore.updateRepo(userId, updated.id, {
-              lastCommitAt: "Just now",
-              lastCommitSha: ghRes.sha,
-              commitsThisWeek: updated.commitsThisWeek + 1,
-              latestPatch: {
-                ...updated.latestPatch,
-                status: updated.commitPolicy === "pr-review" ? "pr-opened" : "pushed",
-                prUrl: ghRes.prUrl,
-              },
+          if (autoCommit && pat && nextReadme !== readmeInfo.content) {
+            const ghRes = await commitOrOpenPrOnGitHub({
+              pat,
+              fullName: repo.fullName,
+              branch: repo.branch,
+              filePath: readmeInfo.filePath,
+              fileSha: readmeInfo.sha,
+              updatedContent: nextReadme,
+              commitMessage: `docs(readme): ${lastSummary}`,
+              prTitle: `[Cadence] README.md maintenance notes (${candidates.length} file(s))`,
+              prBody: `Daily automated maintenance via Cadence.\n\n${lastReason}`,
+              policy: repo.commitPolicy,
             });
+            if (ghRes.ok) {
+              pushedCount += 1;
+              totalCommitsTriggered += 1;
+              nextStatus = repo.commitPolicy === "pr-review" ? "pr-opened" : "pushed";
+              nextCommitAt = "Just now";
+              nextSha = ghRes.sha;
+              nextPrUrl = ghRes.prUrl;
+            }
           }
+
+          lastUpdated = await repoStore.updateRepo(userId, repo.id, {
+            lastCommitAt: nextCommitAt,
+            lastCommitSha: nextSha,
+            commitsThisWeek: repo.commitsThisWeek + pushedCount,
+            latestPatch: {
+              filePath: readmeInfo.filePath,
+              summary: `README.md: ${lastSummary}`,
+              reason: lastReason,
+              slmModel: lastSlmModel,
+              status: nextStatus,
+              patchedContent: nextReadme,
+              remoteSha: readmeInfo.sha,
+              prUrl: nextPrUrl,
+              lines: readmeLines,
+            },
+          });
         }
 
-        if (updated) results.push(stripInternal(updated));
+        if (lastUpdated) results.push(stripInternal(lastUpdated));
       }
 
       schedulerState.lastTickAt = new Date().toISOString();
@@ -615,6 +743,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       const allRepos = await repoStore.listForUser(userId);
       return {
         scannedCount: results.length,
+        commitsTriggered: totalCommitsTriggered,
         usedGitHubApi: Boolean(pat),
         repos: allRepos.map(stripInternal),
       };

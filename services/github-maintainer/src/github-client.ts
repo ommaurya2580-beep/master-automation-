@@ -98,20 +98,22 @@ export async function listUserGitHubRepos(pat: string): Promise<{
   }
 }
 
-export async function fetchRepoCandidateFile(
+export async function fetchRepoCandidateFiles(
   pat: string,
   fullName: string,
   branch: string,
   category: string,
+  maxFiles = 1,
   lastFilePath?: string
-): Promise<{ filePath: string; content: string; sha: string } | null> {
-  if (!isValidGitHubSlug(fullName)) return null;
+): Promise<{ filePath: string; content: string; sha: string }[]> {
+  if (!isValidGitHubSlug(fullName)) return [];
+  const limit = Math.max(1, Math.min(5, Math.floor(maxFiles)));
   try {
     const treeRes = await fetch(
       `https://api.github.com/repos/${fullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
       { headers: ghHeaders(pat) }
     );
-    if (!treeRes.ok) return null;
+    if (!treeRes.ok) return [];
     const treeData = (await treeRes.json()) as {
       tree?: { path: string; type: string }[];
     };
@@ -130,7 +132,7 @@ export async function fetchRepoCandidateFile(
           /\.(ts|tsx|js|jsx|py|java|cpp|c|go|md)$/.test(p)
       );
 
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) return [];
 
     // Rank candidates by category fit, rotating away from last scanned file when others exist
     const matchesCategory = (p: string) => {
@@ -146,9 +148,11 @@ export async function fetchRepoCandidateFile(
     const ordered = [
       ...searchPool.filter(matchesCategory),
       ...searchPool.filter((p) => !matchesCategory(p)),
-    ].slice(0, 6);
+    ].slice(0, Math.max(limit * 2, 6));
 
+    const found: { filePath: string; content: string; sha: string }[] = [];
     for (const candidate of ordered) {
+      if (found.length >= limit) break;
       const fileRes = await fetch(
         `https://api.github.com/repos/${fullName}/contents/${encodeGitHubPath(candidate)}?ref=${encodeURIComponent(branch)}`,
         { headers: ghHeaders(pat) }
@@ -161,13 +165,31 @@ export async function fetchRepoCandidateFile(
       if (!fileData.content || !fileData.sha) continue;
       const decoded = Buffer.from(fileData.content, "base64").toString("utf8");
       if (decoded.trim().length > 10) {
-        return { filePath: candidate, content: decoded, sha: fileData.sha };
+        found.push({ filePath: candidate, content: decoded, sha: fileData.sha });
       }
     }
-    return null;
+    return found;
   } catch {
-    return null;
+    return [];
   }
+}
+
+export async function fetchRepoCandidateFile(
+  pat: string,
+  fullName: string,
+  branch: string,
+  category: string,
+  lastFilePath?: string
+): Promise<{ filePath: string; content: string; sha: string } | null> {
+  const list = await fetchRepoCandidateFiles(
+    pat,
+    fullName,
+    branch,
+    category,
+    1,
+    lastFilePath
+  );
+  return list[0] ?? null;
 }
 
 export async function fetchRepoReadmeFile(

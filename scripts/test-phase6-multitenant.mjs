@@ -189,6 +189,8 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
       commitPolicy: "direct-commit",
       scheduleTimes: ["09:00", "21:30"],
       customPrompt: "Production project: do NOT break runtime behavior",
+      minCommitsPerRun: 2,
+      maxCommitsPerRun: 3,
     }),
   });
   assert.equal(bulkAliceRes.status, 200);
@@ -196,6 +198,8 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const aliceSecret = bulkAliceJson.repos.find((r) => r.fullName === "alice/secret-saas-repo");
   assert.equal(aliceSecret.maintenanceMode, "readme-only");
   assert.equal(aliceSecret.commitPolicy, "direct-commit");
+  assert.equal(aliceSecret.minCommitsPerRun, 2);
+  assert.equal(aliceSecret.maxCommitsPerRun, 3);
   assert.equal(
     aliceSecret.customPrompt,
     "Production project: do NOT break runtime behavior"

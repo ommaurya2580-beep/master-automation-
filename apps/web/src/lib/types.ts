@@ -25,6 +25,8 @@ export interface ManagedRepo {
   commitPolicy: CommitPolicy;
   maintenanceMode?: MaintenanceMode;
   customPrompt?: string;
+  minCommitsPerRun?: number;
+  maxCommitsPerRun?: number;
   scheduleCron: string;
   scheduleTimes?: string[];
   scheduleTzOffset?: number;
