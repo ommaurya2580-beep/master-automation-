@@ -486,6 +486,61 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   assert.equal(mappedRoleJson.role.workMode, "remote");
   assert.equal(mappedRoleJson.role.dailyQuota, 7);
 
+  // Edit role preferences & verify persistence
+  const patchRoleRes = await fetch(
+    `${gwBase}/api/v1/jobs/roles/${encodeURIComponent(mappedRoleJson.role.id)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        workMode: "hybrid",
+        dailyQuota: 9,
+        preferredExperience: "0-2 yrs",
+      }),
+    }
+  );
+  assert.equal(patchRoleRes.status, 200);
+  const patchedRoleJson = await patchRoleRes.json();
+  assert.equal(patchedRoleJson.role.workMode, "hybrid");
+  assert.equal(patchedRoleJson.role.dailyQuota, 9);
+
+  // Strict Role-Resume attachment resolution during email dispatch
+  const oppsList = await (
+    await fetch(`${gwBase}/api/v1/jobs/opportunities`, {
+      headers: { authorization: `Bearer ${accessToken}` },
+    })
+  ).json();
+  const targetOpp = oppsList.opportunities.find((o) => o.mailStatus !== "sent");
+  if (targetOpp) {
+    const remapOppRes = await fetch(
+      `${gwBase}/api/v1/jobs/opportunities/${encodeURIComponent(targetOpp.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ matchedRoleId: mappedRoleJson.role.id }),
+      }
+    );
+    assert.equal(remapOppRes.status, 200);
+
+    const mappedSendRes = await fetch(
+      `${gwBase}/api/v1/mail/send/${encodeURIComponent(targetOpp.id)}`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}` },
+      }
+    );
+    assert.equal(mappedSendRes.status, 200);
+    const mappedSendJson = await mappedSendRes.json();
+    assert.equal(mappedSendJson.delivery.attachedFile, "Backend_CV_Master_v2.pdf");
+    assert.equal(mappedSendJson.delivery.attachmentBytes, validPdf.length);
+  }
+
   // Mapped resume cannot be deleted (ON DELETE RESTRICT -> 409)
   const conflictDelRes = await fetch(
     `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}`,

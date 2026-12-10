@@ -81,6 +81,7 @@ export default function InternshipsStudioPage() {
     addRoleProfile,
     updateRoleResumeFile,
     mapRoleToResume,
+    updateRoleConfig,
     deleteRoleProfile,
     toggleRoleProfile,
     assignJobResume,
@@ -102,6 +103,7 @@ export default function InternshipsStudioPage() {
     sendGmailTest,
     updateMailSettings,
     refreshMailRuns,
+    pushToast,
   } = useApp();
 
   const [query, setQuery] = useState("");
@@ -123,7 +125,21 @@ export default function InternshipsStudioPage() {
     skillsText: "",
     educationText: "",
     experienceText: "",
+    projectsText: "",
     rawSummary: "",
+  });
+
+  // Existing Role Edit state (Phase P2)
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
+  const [roleDraft, setRoleDraft] = useState({
+    roleName: "",
+    skillsText: "",
+    opportunityType: "both" as OpportunityType,
+    workMode: "any" as WorkMode,
+    preferredExperience: "Fresher / 0-2 yrs",
+    locationPref: "Any / Remote",
+    dailyQuota: 5,
+    scheduleTime: "09:30",
   });
 
   // Gmail Sender connection state (Phase M1)
@@ -203,12 +219,55 @@ export default function InternshipsStudioPage() {
       skillsText: (p?.skills || []).join(", "),
       educationText: (p?.education || []).join("\n"),
       experienceText: (p?.experience || []).join("\n"),
+      projectsText: (p?.projects || [])
+        .map((proj) => (proj.summary ? `${proj.name} | ${proj.summary}` : proj.name))
+        .join("\n"),
       rawSummary: p?.rawSummary || "",
     });
   };
 
+  const openRoleEditor = (rp: (typeof roleProfiles)[number]) => {
+    setEditingRoleId(rp.id);
+    setRoleDraft({
+      roleName: rp.roleName,
+      skillsText: (rp.requiredSkills || rp.keywords).join(", "),
+      opportunityType: rp.opportunityType || "both",
+      workMode: rp.workMode || "any",
+      preferredExperience: rp.preferredExperience || "Fresher / 0-2 yrs",
+      locationPref: rp.locationPref || "Any / Remote",
+      dailyQuota: rp.dailyQuota ?? 5,
+      scheduleTime: (rp.scheduleTimes || ["09:30"])[0] || "09:30",
+    });
+  };
+
+  const handleSaveRoleEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRoleId || !roleDraft.roleName.trim()) return;
+    const skills = roleDraft.skillsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await updateRoleConfig(editingRoleId, {
+      roleName: roleDraft.roleName.trim(),
+      keywords: skills.length > 0 ? skills : ["Internship"],
+      requiredSkills: skills.length > 0 ? skills : ["Internship"],
+      opportunityType: roleDraft.opportunityType,
+      workMode: roleDraft.workMode,
+      preferredExperience: roleDraft.preferredExperience.trim() || "Fresher / 0-2 yrs",
+      locationPref: roleDraft.locationPref.trim() || "Any / Remote",
+      dailyQuota: Math.max(1, Math.min(50, Number(roleDraft.dailyQuota) || 5)),
+      scheduleTimes: roleDraft.scheduleTime ? [roleDraft.scheduleTime] : ["09:30"],
+    });
+    setEditingRoleId(null);
+  };
+
   const handleVaultPdfUpload = async (file: File, existingResumeId?: string) => {
     if (file.size > 5 * 1024 * 1024) {
+      pushToast({
+        title: "PDF Too Large",
+        detail: `${file.name} exceeds 5 MB security limit.`,
+        tone: "warning",
+      });
       return;
     }
     setUploadingResume(true);
@@ -228,6 +287,18 @@ export default function InternshipsStudioPage() {
     if (!editingProfileResumeId) return;
     setSavingProfile(true);
     try {
+      const parsedProjects = profileDraft.projectsText
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [namePart, ...rest] = line.split("|");
+          return {
+            name: (namePart || "").trim(),
+            summary: rest.join("|").trim(),
+            tech: [],
+          };
+        });
       const res = await verifyParsedResume(editingProfileResumeId, {
         candidateName: profileDraft.candidateName.trim(),
         email: profileDraft.email.trim(),
@@ -247,6 +318,7 @@ export default function InternshipsStudioPage() {
           .split("\n")
           .map((s) => s.trim())
           .filter(Boolean),
+        projects: parsedProjects,
         rawSummary: profileDraft.rawSummary.trim(),
         verifiedByUser: true,
       });
@@ -813,6 +885,35 @@ export default function InternshipsStudioPage() {
                 />
               </div>
             </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Extracted Projects (Name | Summary, one per line)
+                </label>
+                <textarea
+                  rows={2}
+                  value={profileDraft.projectsText}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, projectsText: e.target.value }))
+                  }
+                  placeholder="Cadence Ops | Automated repo + mail orchestration"
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Profile Summary
+                </label>
+                <textarea
+                  rows={2}
+                  value={profileDraft.rawSummary}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, rawSummary: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1035,6 +1136,14 @@ export default function InternshipsStudioPage() {
                   />
                   <button
                     type="button"
+                    title="Edit Role"
+                    onClick={() => openRoleEditor(rp)}
+                    className="rounded border border-line bg-surface p-1 text-muted hover:text-ink"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
                     title="Delete Role"
                     onClick={() => deleteRoleProfile(rp.id)}
                     className="rounded border border-line bg-surface p-1 text-muted hover:text-rose-500"
@@ -1112,6 +1221,125 @@ export default function InternshipsStudioPage() {
             </div>
           ))}
         </div>
+
+        {editingRoleId && (
+          <form
+            onSubmit={handleSaveRoleEdit}
+            className="grid grid-cols-1 gap-2.5 rounded-md border border-line bg-canvas p-3.5 sm:grid-cols-12"
+          >
+            <div className="sm:col-span-12 flex items-center justify-between border-b border-line pb-2">
+              <span className="text-[12px] font-semibold text-ink">
+                Edit Role Preferences &amp; Daily Limits
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingRoleId(null)}
+                className="rounded border border-line bg-surface p-1 text-muted hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="sm:col-span-4">
+              <label className="block text-[10px] font-medium text-muted">Role Name</label>
+              <input
+                value={roleDraft.roleName}
+                onChange={(e) => setRoleDraft((d) => ({ ...d, roleName: e.target.value }))}
+                required
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <label className="block text-[10px] font-medium text-muted">Required Skills</label>
+              <input
+                value={roleDraft.skillsText}
+                onChange={(e) => setRoleDraft((d) => ({ ...d, skillsText: e.target.value }))}
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-medium text-muted">Type</label>
+              <select
+                value={roleDraft.opportunityType}
+                onChange={(e) =>
+                  setRoleDraft((d) => ({
+                    ...d,
+                    opportunityType: e.target.value as OpportunityType,
+                  }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              >
+                <option value="both">Both</option>
+                <option value="internship">Internship</option>
+                <option value="fulltime">Full-Time</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-medium text-muted">Work Mode</label>
+              <select
+                value={roleDraft.workMode}
+                onChange={(e) =>
+                  setRoleDraft((d) => ({ ...d, workMode: e.target.value as WorkMode }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              >
+                <option value="any">Any</option>
+                <option value="remote">Remote</option>
+                <option value="hybrid">Hybrid</option>
+                <option value="onsite">On-site</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-[10px] font-medium text-muted">Experience</label>
+              <input
+                value={roleDraft.preferredExperience}
+                onChange={(e) =>
+                  setRoleDraft((d) => ({ ...d, preferredExperience: e.target.value }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-[10px] font-medium text-muted">Location</label>
+              <input
+                value={roleDraft.locationPref}
+                onChange={(e) => setRoleDraft((d) => ({ ...d, locationPref: e.target.value }))}
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-medium text-muted">Daily Limit</label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={roleDraft.dailyQuota}
+                onChange={(e) =>
+                  setRoleDraft((d) => ({ ...d, dailyQuota: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-medium text-muted">Schedule</label>
+              <input
+                type="time"
+                value={roleDraft.scheduleTime}
+                onChange={(e) =>
+                  setRoleDraft((d) => ({ ...d, scheduleTime: e.target.value }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-2 flex items-end justify-end">
+              <button
+                type="submit"
+                className="w-full rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
+              >
+                Save Changes
+              </button>
+            </div>
+          </form>
+        )}
       </Panel>
 
       {/* Step 2: Daily Crawler Sources & Custom Official Site Scan */}
