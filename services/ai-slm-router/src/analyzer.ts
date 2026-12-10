@@ -389,54 +389,69 @@ async function tryCloudGroqAnalyze(
   customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
   if (!SLM_CONFIG.groqApiKey) return null;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${SLM_CONFIG.groqApiKey}`,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: SLM_CONFIG.groqModel,
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "user",
-            content: buildAnalysisPrompt(category, filePath, content, customPrompt),
-          },
-        ],
-      }),
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const raw = json.choices?.[0]?.message?.content;
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as {
-      summary?: string;
-      reason?: string;
-      commitMessage?: string;
-      patchedContent?: string;
-    };
-    if (!parsed.patchedContent || !parsed.summary) return null;
-    return {
-      issueFound: parsed.patchedContent !== content,
-      summary: parsed.summary,
-      reason: parsed.reason || "Generated via Groq Free LLM",
-      patchedContent: parsed.patchedContent,
-      commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
-      slmModel: SLM_CONFIG.groqModel,
-      engineUsed: "cloud-llm",
-      lines: buildDiffLines(content, parsed.patchedContent),
-    };
-  } catch {
-    return null;
+  const candidateModels = Array.from(
+    new Set([
+      SLM_CONFIG.groqModel,
+      "qwen/qwen3.8-27b",
+      "openai/gpt-oss-20b",
+      "openai/gpt-oss-120b",
+      "llama-3.3-70b-versatile",
+    ])
+  );
+  const prompt = buildAnalysisPrompt(category, filePath, content, customPrompt);
+
+  for (const groqModel of candidateModels) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${SLM_CONFIG.groqApiKey}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: groqModel,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "user",
+              content: prompt,
+            },
+          ],
+        }),
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const raw = json.choices?.[0]?.message?.content;
+      if (!raw) continue;
+      const cleanRaw = raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+      const parsed = JSON.parse(cleanRaw) as {
+        summary?: string;
+        reason?: string;
+        commitMessage?: string;
+        patchedContent?: string;
+      };
+      if (!parsed.patchedContent || !parsed.summary) continue;
+      return {
+        issueFound: parsed.patchedContent !== content,
+        summary: parsed.summary,
+        reason: parsed.reason || "Generated via Groq Free LLM",
+        patchedContent: parsed.patchedContent,
+        commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+        slmModel: groqModel,
+        engineUsed: "cloud-llm",
+        lines: buildDiffLines(content, parsed.patchedContent),
+      };
+    } catch {
+      // Try next candidate Groq model
+    }
   }
+  return null;
 }
 
 async function tryCloudGeminiAnalyze(
