@@ -382,13 +382,49 @@ async function tryOllamaAnalyze(
   }
 }
 
+let groqKeyCursor = 0;
+let geminiKeyCursor = 0;
+
+function rotateList<T>(items: T[], startIndex: number): T[] {
+  if (items.length <= 1) return items;
+  const idx = ((startIndex % items.length) + items.length) % items.length;
+  return [...items.slice(idx), ...items.slice(0, idx)];
+}
+
+function parseLlmJson(raw?: string): {
+  summary?: string;
+  reason?: string;
+  commitMessage?: string;
+  patchedContent?: string;
+} | null {
+  if (!raw) return null;
+  try {
+    const cleanRaw = raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+    const parsed = JSON.parse(cleanRaw) as {
+      summary?: string;
+      reason?: string;
+      commitMessage?: string;
+      patchedContent?: string;
+    };
+    if (!parsed.patchedContent || !parsed.summary) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 async function tryCloudGroqAnalyze(
   category: string,
   filePath: string,
   content: string,
   customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
-  if (!SLM_CONFIG.groqApiKey) return null;
+  const keys = SLM_CONFIG.getGroqApiKeys();
+  if (keys.length === 0) return null;
+  const start = groqKeyCursor;
+  groqKeyCursor = (groqKeyCursor + 1) % keys.length;
+  const orderedKeys = rotateList(keys, start);
+
   const candidateModels = Array.from(
     new Set([
       SLM_CONFIG.groqModel,
@@ -400,55 +436,47 @@ async function tryCloudGroqAnalyze(
   );
   const prompt = buildAnalysisPrompt(category, filePath, content, customPrompt);
 
-  for (const groqModel of candidateModels) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${SLM_CONFIG.groqApiKey}`,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: groqModel,
-          response_format: { type: "json_object" },
-          messages: [
-            {
-              role: "user",
-              content: prompt,
-            },
-          ],
-        }),
-      });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-      const json = (await res.json()) as {
-        choices?: { message?: { content?: string } }[];
-      };
-      const raw = json.choices?.[0]?.message?.content;
-      if (!raw) continue;
-      const cleanRaw = raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
-      const parsed = JSON.parse(cleanRaw) as {
-        summary?: string;
-        reason?: string;
-        commitMessage?: string;
-        patchedContent?: string;
-      };
-      if (!parsed.patchedContent || !parsed.summary) continue;
-      return {
-        issueFound: parsed.patchedContent !== content,
-        summary: parsed.summary,
-        reason: parsed.reason || "Generated via Groq Free LLM",
-        patchedContent: parsed.patchedContent,
-        commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
-        slmModel: groqModel,
-        engineUsed: "cloud-llm",
-        lines: buildDiffLines(content, parsed.patchedContent),
-      };
-    } catch {
-      // Try next candidate Groq model
+  for (const apiKey of orderedKeys) {
+    for (const groqModel of candidateModels) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${apiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: groqModel,
+            response_format: { type: "json_object" },
+            messages: [{ role: "user", content: prompt }],
+          }),
+        });
+        clearTimeout(timer);
+        if (res.status === 401 || res.status === 403 || res.status === 429) {
+          break; // Switch immediately to the next Groq API key
+        }
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          choices?: { message?: { content?: string } }[];
+        };
+        const parsed = parseLlmJson(json.choices?.[0]?.message?.content);
+        if (!parsed) continue;
+        return {
+          issueFound: parsed.patchedContent !== content,
+          summary: parsed.summary!,
+          reason: parsed.reason || "Generated via Groq Free LLM",
+          patchedContent: parsed.patchedContent!,
+          commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+          slmModel: groqModel,
+          engineUsed: "cloud-llm",
+          lines: buildDiffLines(content, parsed.patchedContent!),
+        };
+      } catch {
+        // Try next candidate Groq model / key
+      }
     }
   }
   return null;
@@ -460,57 +488,65 @@ async function tryCloudGeminiAnalyze(
   content: string,
   customPrompt?: string
 ): Promise<CodeAnalysisResult | null> {
-  if (!SLM_CONFIG.geminiApiKey) return null;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${SLM_CONFIG.geminiModel}:generateContent?key=${SLM_CONFIG.geminiApiKey}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: buildAnalysisPrompt(category, filePath, content, customPrompt),
-                },
-              ],
-            },
-          ],
-          generationConfig: { responseMimeType: "application/json" },
-        }),
+  const keys = SLM_CONFIG.getGeminiApiKeys();
+  if (keys.length === 0) return null;
+  const start = geminiKeyCursor;
+  geminiKeyCursor = (geminiKeyCursor + 1) % keys.length;
+  const orderedKeys = rotateList(keys, start);
+
+  const candidateModels = Array.from(
+    new Set([
+      SLM_CONFIG.geminiModel,
+      "gemini-3.5-flash-lite",
+      "gemini-flash-latest",
+      "gemini-3.8-flash",
+    ])
+  );
+  const prompt = buildAnalysisPrompt(category, filePath, content, customPrompt);
+
+  for (const apiKey of orderedKeys) {
+    for (const gemModel of candidateModels) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${gemModel}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: "application/json" },
+            }),
+          }
+        );
+        clearTimeout(timer);
+        if (res.status === 401 || res.status === 403 || res.status === 429) {
+          break; // Switch immediately to the next Gemini API key
+        }
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          candidates?: { content?: { parts?: { text?: string }[] } }[];
+        };
+        const parsed = parseLlmJson(json.candidates?.[0]?.content?.parts?.[0]?.text);
+        if (!parsed) continue;
+        return {
+          issueFound: parsed.patchedContent !== content,
+          summary: parsed.summary!,
+          reason: parsed.reason || "Generated via Cloud Gemini Fallback",
+          patchedContent: parsed.patchedContent!,
+          commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
+          slmModel: gemModel,
+          engineUsed: "cloud-llm",
+          lines: buildDiffLines(content, parsed.patchedContent!),
+        };
+      } catch {
+        // Try next candidate Gemini model / key
       }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-    };
-    const raw = json.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as {
-      summary?: string;
-      reason?: string;
-      commitMessage?: string;
-      patchedContent?: string;
-    };
-    if (!parsed.patchedContent || !parsed.summary) return null;
-    return {
-      issueFound: parsed.patchedContent !== content,
-      summary: parsed.summary,
-      reason: parsed.reason || "Generated via Cloud Gemini Fallback",
-      patchedContent: parsed.patchedContent,
-      commitMessage: parsed.commitMessage || `chore(${category}): update ${filePath}`,
-      slmModel: SLM_CONFIG.geminiModel,
-      engineUsed: "cloud-llm",
-      lines: buildDiffLines(content, parsed.patchedContent),
-    };
-  } catch {
-    return null;
+    }
   }
+  return null;
 }
 
 export async function analyzeCodeWithRouter(params: {
