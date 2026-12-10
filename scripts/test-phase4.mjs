@@ -376,14 +376,30 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   });
   assert.equal(maliciousPdfRes.status, 400);
 
+  const maliciousLaunchRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      fileName: "launch.pdf",
+      pdfBase64: Buffer.from(
+        "%PDF-1.4\n1 0 obj << /OpenAction << /S /Launch /F (cmd.exe) >> >> endobj\n%%EOF"
+      ).toString("base64"),
+    }),
+  });
+  assert.equal(maliciousLaunchRes.status, 400);
+
   const sampleText =
     "Om Maurya\\nom.dev@example.com | +91 9876543210\\n" +
     "Skills: React, Node.js, PostgreSQL, Docker, TypeScript\\n" +
     "Education: B.Tech Computer Science 2026\\n" +
     "https://github.com/ommaurya-dev https://linkedin.com/in/ommaurya";
   const pdfStream = `BT /F1 12 Tf 50 750 Td (${sampleText}) Tj ET`;
+  // Include standard Google Docs/Canva/Word /OpenAction viewport zoom array (must be allowed)
   const validPdf = Buffer.from(
-    `%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n` +
+    `%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R /OpenAction [3 0 R /FitH 800] >> endobj\n` +
       `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n` +
       `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n` +
       `4 0 obj << /Length ${pdfStream.length} >> stream\n${pdfStream}\nendstream endobj\n%%EOF`,

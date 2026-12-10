@@ -63,15 +63,19 @@ const KNOWN_SKILLS = [
   "LangChain",
 ];
 
-const DANGEROUS_PDF_TOKENS = [
-  "/JavaScript",
-  "/JS ",
-  "/JS\r",
-  "/JS\n",
-  "/Launch",
-  "/OpenAction",
-  "/RichMedia",
-  "/EmbeddedFile",
+const DANGEROUS_PDF_PATTERNS: { label: string; regex: RegExp }[] = [
+  { label: "/JavaScript", regex: /\/JavaScript(?=[\s/<\[()\r\n]|$)/i },
+  { label: "/JS", regex: /\/JS(?=[\s/<\[()\r\n]|$)/ },
+  { label: "/Launch", regex: /\/Launch(?=[\s/<\[()\r\n]|$)/i },
+  { label: "/RichMedia", regex: /\/RichMedia(?=[\s/<\[()\r\n]|$)/i },
+  { label: "/EmbeddedFile", regex: /\/EmbeddedFile(?=[\s/<\[()\r\n]|$)/i },
+  { label: "/SubmitForm", regex: /\/SubmitForm(?=[\s/<\[()\r\n]|$)/i },
+  { label: "/ImportData", regex: /\/ImportData(?=[\s/<\[()\r\n]|$)/i },
+  {
+    label: "/OpenAction",
+    regex:
+      /\/OpenAction\s*<<[\s\S]{0,200}?\/S\s*\/(?:JavaScript|JS|Launch|SubmitForm|ImportData|URI|GoToR|GoToE)\b/i,
+  },
 ];
 
 export function validatePdfBuffer(
@@ -94,12 +98,17 @@ export function validatePdfBuffer(
       error: "Invalid file signature: file must start with %PDF- magic header.",
     };
   }
-  const latinPreview = buffer.toString("latin1");
-  for (const token of DANGEROUS_PDF_TOKENS) {
-    if (latinPreview.includes(token)) {
+  // Inspect PDF object dictionaries outside compressed image/font binary streams
+  const rawLatin = buffer.toString("latin1");
+  const dictionarySurface = rawLatin.replace(
+    /stream[\r\n][\s\S]*?endstream/g,
+    "stream endstream"
+  );
+  for (const rule of DANGEROUS_PDF_PATTERNS) {
+    if (rule.regex.test(dictionarySurface)) {
       return {
         ok: false,
-        error: `Rejected PDF: potentially unsafe active token (${token.trim()}) detected.`,
+        error: `Rejected PDF: potentially unsafe active token (${rule.label}) detected.`,
       };
     }
   }
