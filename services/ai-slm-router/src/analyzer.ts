@@ -59,6 +59,16 @@ Return ONLY valid JSON with keys: "summary", "reason", "commitMessage", "patched
 Code:\n${content.slice(0, 3500)}`;
 }
 
+function stripCadenceHeaders(text: string): string {
+  let out = text.replace(/\r\n/g, "\n");
+  const headerPattern =
+    /^(?:(?:\/\/|#|\/\*|<!--)\s*(?:\[Cadence (?:Suggestion|Verified|Fix|Logic Audit|Checked)\]|Why:|Complexity & hygiene verified|Cadence Logic Audit:)[^\n]*\n)+/;
+  while (headerPattern.test(out)) {
+    out = out.replace(headerPattern, "");
+  }
+  return out;
+}
+
 function applyMaintenanceMode(
   mode: MaintenanceMode,
   filePath: string,
@@ -79,10 +89,7 @@ function applyMaintenanceMode(
 
   const prefix = commentPrefixFor(filePath);
   if (mode === "inline-comments") {
-    const cleanOriginal = original.replace(
-      /^(?:(?:\/\/|#|<!--|\/\*)\s*\[Cadence Suggestion\][^\n]*\n(?:(?:\/\/|#)\s*Why:[^\n]*\n)?)/,
-      ""
-    );
+    const cleanOriginal = stripCadenceHeaders(original);
     const suggestionLine = formatSingleLineComment(
       filePath,
       `[Cadence Suggestion] ${result.summary}`
@@ -103,12 +110,14 @@ function applyMaintenanceMode(
   }
 
   if (mode === "comment-replacement") {
-    const oldLines = original.replace(/\r\n/g, "\n").split("\n");
-    const targetContent =
-      result.patchedContent === original
-        ? `${formatSingleLineComment(filePath, `[Cadence Checked] ${result.summary}`)}\n${original}`
-        : result.patchedContent;
-    const newLines = targetContent.replace(/\r\n/g, "\n").split("\n");
+    const baseOriginal = stripCadenceHeaders(original);
+    const oldLines = baseOriginal.split("\n");
+    const targetContent = stripCadenceHeaders(result.patchedContent);
+    const resolvedContent =
+      targetContent === baseOriginal
+        ? `${formatSingleLineComment(filePath, `[Cadence Checked] ${result.summary}`)}\n${baseOriginal}`
+        : targetContent;
+    const newLines = resolvedContent.split("\n");
     const diffOut: string[] = [];
     const removedPreview = oldLines
       .filter((l, idx) => newLines[idx] !== l)
@@ -118,7 +127,7 @@ function applyMaintenanceMode(
       diffOut.push(`${prefix} [Cadence Fix] ${result.summary}`);
       diffOut.push(...removedPreview);
       diffOut.push(...newLines);
-    } else if (result.patchedContent !== original) {
+    } else if (targetContent !== baseOriginal) {
       diffOut.push(formatSingleLineComment(filePath, `[Cadence Fix] ${result.summary}`), ...newLines);
     } else {
       diffOut.push(...newLines);
@@ -207,24 +216,42 @@ function deterministicRuleAnalyze(
 ): CodeAnalysisResult {
   const safeRule = sanitizeCustomPrompt(customPrompt);
   const strictSafe = isProductionSafeRule(safeRule);
+  const cleanContent = stripCadenceHeaders(content);
+  const isJsTs = /\.(js|jsx|ts|tsx|mjs|cjs)$/.test(filePath);
+  const isCppLike = /\.(cpp|cc|c|hpp|h|java)$/.test(filePath);
   let patched = content;
   let summary = "";
   let reason = "";
   let commitMessage = "";
 
+  const midOverflowRe = /=\s*\(\s*([A-Za-z_]\w*)\s*\+\s*([A-Za-z_]\w*)\s*\)\s*\/\s*2\b/;
+  const blankTargetRe = /(<a\b[^>]*\btarget=["']_blank["'])(?![^>]*\brel=)([^>]*>)/i;
+
   if (strictSafe && /(comment only|sirf comment|review only|no code change)/i.test(safeRule)) {
-    const prefix = commentPrefixFor(filePath);
-    patched = filePath.endsWith(".md")
-      ? `<!-- Cadence Logic Audit: verified against custom production rule -->\n${content}`
-      : `${prefix} [Cadence Logic Audit] Checked under production-safe rule: ${safeRule.slice(0, 100)}\n${content}`;
-    summary = `Production-safe logic check note added in ${filePath}`;
-    reason = `Followed custom rule prompt without altering executable code.`;
-    commitMessage = `docs(${category}): production-safe logic check in ${filePath}`;
+    const finding = midOverflowRe.test(cleanContent)
+      ? "Potential signed integer overflow in (a + b) / 2 midpoint calculation; prefer a + (b - a) / 2."
+      : blankTargetRe.test(cleanContent)
+        ? "External target='_blank' anchor is missing rel='noopener noreferrer' protection."
+        : isJsTs && cleanContent.includes("console.log(")
+          ? "Remove leftover console.log() debug call or route through a structured logger."
+          : isCppLike && /using\s+namespace\s+std\s*;/.test(cleanContent)
+            ? "Consider scoping std:: symbols explicitly in headers/larger C++ modules to avoid collisions."
+            : "Static AST check passed with no non-breaking defects; add GROQ_API_KEY/GEMINI_API_KEY for deeper semantic review.";
+    patched = cleanContent;
+    summary = `Static review of ${filePath}`;
+    reason = finding;
+    commitMessage = `docs(${category}): production-safe review note for ${filePath}`;
+  } else if (midOverflowRe.test(cleanContent)) {
+    patched = cleanContent.replace(midOverflowRe, "= $1 + ($2 - $1) / 2");
+    summary = `Fix integer overflow in midpoint calculation in ${filePath}`;
+    reason =
+      "Replaced (a + b) / 2 with overflow-safe a + (b - a) / 2 expression.";
+    commitMessage = `fix(${category}): prevent midpoint integer overflow in ${filePath}`;
   } else if (
     !strictSafe &&
     category === "leetcode" &&
-    /for\s*\(.*\)\s*\{[\s\S]*for\s*\(.*\)\s*\{/.test(content) &&
-    content.includes("twoSum")
+    /for\s*\(.*\)\s*\{[\s\S]*for\s*\(.*\)\s*\{/.test(cleanContent) &&
+    cleanContent.includes("twoSum")
   ) {
     patched = `// Time: O(n) | Space: O(n)
 export function twoSum(nums: number[], target: number): [number, number] {
@@ -240,12 +267,18 @@ export function twoSum(nums: number[], target: number): [number, number] {
     reason =
       "Detected nested loop pattern in twoSum(); single-pass hash lookup reduces runtime from quadratic to linear O(n).";
     commitMessage = `perf(leetcode): optimize ${filePath} to O(n) single-pass lookup`;
+  } else if (isJsTs && blankTargetRe.test(cleanContent)) {
+    patched = cleanContent.replace(blankTargetRe, '$1 rel="noopener noreferrer"$2');
+    summary = `Add rel="noopener noreferrer" to external link in ${filePath}`;
+    reason =
+      "Anchor with target='_blank' lacked rel='noopener noreferrer', exposing reverse-tabnabbing risk.";
+    commitMessage = `fix(security): secure target=_blank link in ${filePath}`;
   } else if (
-    category === "react" &&
-    content.includes("setTimeout") &&
-    !content.includes("clearTimeout")
+    isJsTs &&
+    cleanContent.includes("setTimeout") &&
+    !cleanContent.includes("clearTimeout")
   ) {
-    patched = content.replace(
+    patched = cleanContent.replace(
       /setTimeout\(([^;]+)\);/,
       "const timer = window.setTimeout($1);\n    return () => window.clearTimeout(timer);"
     );
@@ -253,16 +286,16 @@ export function twoSum(nums: number[], target: number): [number, number] {
     reason =
       "useEffect registered setTimeout without returning a cleanup callback; prevents memory leaks on unmount.";
     commitMessage = `fix(react): add setTimeout cleanup in ${filePath}`;
-  } else if (/\bvar\s+/.test(content) || /[^=!]==[^=]/.test(content)) {
-    patched = content
+  } else if (isJsTs && (/\bvar\s+/.test(cleanContent) || /[^=!]==[^=]/.test(cleanContent))) {
+    patched = cleanContent
       .replace(/\bvar\s+/g, "const ")
       .replace(/([^=!])==([^=])/g, "$1===$2");
     summary = "Modernize var declarations and enforce strict equality (===)";
     reason =
       "Eliminated function-scoped var and loose equality coercion hazards in JS/TS module.";
     commitMessage = `refactor(js): enforce strict equality and const in ${filePath}`;
-  } else if (content.includes("this.lastRefill") && !content.includes("Math.max(0")) {
-    patched = content.replace(
+  } else if (isJsTs && cleanContent.includes("this.lastRefill") && !cleanContent.includes("Math.max(0")) {
+    patched = cleanContent.replace(
       /const elapsed = \(now - this\.lastRefill\) \/ 1000;/,
       "const elapsed = Math.max(0, (now - this.lastRefill) / 1000);"
     );
@@ -270,42 +303,20 @@ export function twoSum(nums: number[], target: number): [number, number] {
     reason =
       "Math.max(0, elapsed) prevents negative token balance if clock skew occurs.";
     commitMessage = `fix(js): guard negative elapsed time in ${filePath}`;
-  } else if (filePath.endsWith(".md") && content.includes("#clock-drift-issue")) {
-    patched = content.replace(
+  } else if (filePath.endsWith(".md") && cleanContent.includes("#clock-drift-issue")) {
+    patched = cleanContent.replace(
       "#clock-drift-issue",
       "#clock-drift-and-monotonic-clocks"
     );
     summary = "Fix broken relative markdown section anchor link";
     reason = "Updated broken anchor link detected during repository sweep.";
     commitMessage = `docs: fix broken anchor link in ${filePath}`;
-  } else if (
-    /\.(ts|tsx|js|jsx|py|cpp|c|cc|hpp|java|go|css|html|md)$/.test(filePath) &&
-    !/Time:\s*O\(|@fileoverview|Maintained by|Complexity & hygiene verified/.test(content)
-  ) {
-    patched = `${formatSingleLineComment(filePath, `Complexity & hygiene verified (${category})`)}\n${content}`;
-    summary = `Add complexity & module hygiene header to ${filePath}`;
-    reason =
-      "Documented module maintenance metadata without altering runtime behavior.";
-    commitMessage = `docs(${category}): add hygiene annotation to ${filePath}`;
   } else {
-    const normalized = content.trimEnd() + "\n";
-    if (normalized !== content) {
-      patched = normalized;
-      summary = `Normalize trailing newline & formatting in ${filePath}`;
-      reason = "Ensured POSIX trailing newline consistency.";
-      commitMessage = `chore(${category}): normalize formatting in ${filePath}`;
-    } else {
-      const cleanBody = content.replace(
-        /^(?:(?:\/\/|#|<!--|\/\*)\s*\[Cadence Verified\][^\n]*\n)/,
-        ""
-      );
-      const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-      patched = `${formatSingleLineComment(filePath, `[Cadence Verified] ${category} check (${stamp} UTC)`)}\n${cleanBody}`;
-      summary = `Update maintenance verification note in ${filePath}`;
-      reason =
-        "Verified module syntax and hygiene rules safely without altering behavior.";
-      commitMessage = `docs(${category}): update maintenance audit note in ${filePath}`;
-    }
+    patched = content;
+    summary = `No static bugs found in ${filePath}`;
+    reason =
+      "Static AST rule scan found no safe code defect to modify; configure GROQ_API_KEY or GEMINI_API_KEY for AI semantic fixes.";
+    commitMessage = `docs(${category}): static audit of ${filePath}`;
   }
 
   return {

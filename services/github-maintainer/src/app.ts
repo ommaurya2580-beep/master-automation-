@@ -653,7 +653,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
 
       lastSummary = analysis.summary;
       lastReason = analysis.reason;
-      lastSlmModel = analysis.slmModel;
+      lastSlmModel =
+        analysis.engineUsed === "ast-rule-engine"
+          ? "static-ast-engine (no LLM key)"
+          : analysis.slmModel;
 
       if (mode === "readme-only") {
         readmeNotes.push(analysis.patchedContent);
@@ -767,7 +770,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           filePath,
           summary: analysis.summary,
           reason: analysis.reason,
-          slmModel: analysis.slmModel,
+          slmModel: lastSlmModel,
           status: nextStatus,
           patchedContent: analysis.patchedContent,
           remoteSha,
@@ -913,6 +916,8 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     let totalCommitsTriggered = 0;
 
     for (const { repo, dueSlot } of dueEntries) {
+      const claimed = await repoStore.claimAutoSlot(repo.userId, repo.id, dueSlot);
+      if (!claimed) continue;
       if (!patCache.has(repo.userId)) {
         patCache.set(repo.userId, await fetchUserGitHubPat(repo.userId));
       }
@@ -961,6 +966,14 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       let totalCommitsTriggered = 0;
       for (const repo of targets) {
         const dueSlotForRepo = getDueSlotForRepo(repo);
+        if (autoCommit && dueSlotForRepo) {
+          const claimed = await repoStore.claimAutoSlot(
+            userId,
+            repo.id,
+            dueSlotForRepo
+          );
+          if (!claimed) continue;
+        }
         const out = await executeRepoPipeline({
           userId,
           repo,

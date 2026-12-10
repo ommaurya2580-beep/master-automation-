@@ -316,6 +316,22 @@ export class RepoStore {
     return data.repos[idx];
   }
 
+  claimAutoSlot(userId: string, repoId: string, slotKey: string): boolean {
+    if (!slotKey) return true;
+    const data = this.read();
+    const idx = data.repos.findIndex(
+      (r) => r.id === repoId && r.userId === userId
+    );
+    if (idx < 0 || data.repos[idx].lastAutoSlot === slotKey) return false;
+    data.repos[idx] = {
+      ...data.repos[idx],
+      lastAutoSlot: slotKey,
+      updatedAt: new Date().toISOString(),
+    };
+    this.write(data);
+    return true;
+  }
+
   enableAllForUser(userId: string): ManagedRepoRecord[] {
     const data = this.read();
     this.listForUser(userId);

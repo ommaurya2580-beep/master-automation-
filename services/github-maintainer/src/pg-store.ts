@@ -18,6 +18,11 @@ export interface IRepoRepository {
     repoId: string,
     patch: Partial<ManagedRepoRecord>
   ): Promise<ManagedRepoRecord | null>;
+  claimAutoSlot(
+    userId: string,
+    repoId: string,
+    slotKey: string
+  ): Promise<boolean>;
   enableAllForUser(userId: string): Promise<ManagedRepoRecord[]>;
   bulkUpdateForUser(
     userId: string,
@@ -63,6 +68,9 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       },
       async updateRepo(userId, repoId, patch) {
         return jsonStore.updateRepo(userId, repoId, patch);
+      },
+      async claimAutoSlot(userId, repoId, slotKey) {
+        return jsonStore.claimAutoSlot(userId, repoId, slotKey);
       },
       async enableAllForUser(userId) {
         return jsonStore.enableAllForUser(userId);
@@ -354,6 +362,18 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         ]
       );
       return { ...merged, updatedAt: new Date().toISOString() };
+    },
+    async claimAutoSlot(userId, repoId, slotKey) {
+      if (!slotKey) return true;
+      await ensureSchema();
+      const res = await pool.query(
+        `UPDATE managed_repos
+         SET last_auto_slot = $3, updated_at = NOW()
+         WHERE user_id = $1 AND id = $2 AND COALESCE(last_auto_slot, '') <> $3
+         RETURNING id`,
+        [userId, repoId, slotKey]
+      );
+      return (res.rowCount ?? 0) > 0;
     },
     async enableAllForUser(userId) {
       await ensureSchema();

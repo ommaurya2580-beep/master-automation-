@@ -307,7 +307,26 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   assert.notEqual(slmJsxData.patchedContent, jsxSample);
   assert.ok(slmJsxData.patchedContent.includes("//"));
 
-  const cppSample = "#include <iostream>\nint main() {\n  return 0;\n}\n";
+  const cppSample = "#include <iostream>\nint bs(int arr[], int low, int high, int target) {\n  int mid = (low + high) / 2;\n  if (arr[mid] == target) return mid;\n  return -1;\n}\n";
+  const slmCppOverflowRes = await fetch(`${gwBase}/api/v1/slm/analyze-code`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({
+      filePath: "binary_search.cpp",
+      category: "leetcode",
+      content: cppSample,
+      maintenanceMode: "replace-fix",
+    }),
+  });
+  assert.equal(slmCppOverflowRes.status, 200);
+  const slmCppOverflowData = await slmCppOverflowRes.json();
+  assert.ok(slmCppOverflowData.patchedContent.includes("low + (high - low) / 2"));
+  assert.ok(slmCppOverflowData.patchedContent.includes("arr[mid] == target"));
+  assert.ok(!slmCppOverflowData.patchedContent.includes("==="));
+
   const slmCppRes = await fetch(`${gwBase}/api/v1/slm/analyze-code`, {
     method: "POST",
     headers: {
@@ -317,14 +336,35 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
     body: JSON.stringify({
       filePath: "bubble_sort.cpp",
       category: "leetcode",
-      content: cppSample,
+      content: "// [Cadence Verified] fullstack check\n" + cppSample,
       maintenanceMode: "inline-comments",
     }),
   });
   assert.equal(slmCppRes.status, 200);
   const slmCppData = await slmCppRes.json();
   assert.notEqual(slmCppData.patchedContent, cppSample);
-  assert.ok(slmCppData.patchedContent.includes("//"));
+  assert.ok(slmCppData.patchedContent.includes("// [Cadence Suggestion]"));
+  assert.ok(!slmCppData.patchedContent.includes("[Cadence Verified]"));
+
+  const slmCppSecondRes = await fetch(`${gwBase}/api/v1/slm/analyze-code`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${aliceToken}`,
+    },
+    body: JSON.stringify({
+      filePath: "bubble_sort.cpp",
+      category: "leetcode",
+      content: slmCppData.patchedContent,
+      maintenanceMode: "inline-comments",
+    }),
+  });
+  assert.equal(slmCppSecondRes.status, 200);
+  const slmCppSecondData = await slmCppSecondRes.json();
+  assert.equal(
+    (slmCppSecondData.patchedContent.match(/\[Cadence Suggestion\]/g) || []).length,
+    1
+  );
 
   const badTick = await fetch(`${gwBase}/api/v1/cron/tick`, { method: "POST" });
   assert.equal(badTick.status, 401);
@@ -358,6 +398,14 @@ test("Phase 6: Multi-User Isolation + Extension Pairing + Daily Cron", async (t)
   const tickJson = await okTick.json();
   assert.equal(tickJson.ok, true);
   assert.ok(tickJson.dueCount >= 1);
+
+  const dedupTick = await fetch(`${gwBase}/api/v1/cron/tick`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${GATEWAY_CONFIG.cronSecret}` },
+  });
+  assert.equal(dedupTick.status, 200);
+  const dedupTickJson = await dedupTick.json();
+  assert.equal(dedupTickJson.dueCount, 0);
 
   const formTick = await fetch(`${gwBase}/api/v1/cron/tick`, {
     method: "POST",
