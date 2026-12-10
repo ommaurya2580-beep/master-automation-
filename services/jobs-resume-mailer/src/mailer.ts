@@ -571,6 +571,14 @@ export async function dispatchOpportunityMail(params: {
   const { userId, opportunity, roleProfile, outboxDir, repo, idempotencyKey } =
     params;
   let pdfBuffer = roleProfile?.pdfBuffer;
+  let attachedFilename = opportunity.attachedResumeName;
+  if (repo && roleProfile) {
+    const mappedAsset = await repo.getResumeBufferForRole(userId, roleProfile.id);
+    if (mappedAsset?.buffer) {
+      pdfBuffer = mappedAsset.buffer;
+      attachedFilename = mappedAsset.fileName || opportunity.attachedResumeName;
+    }
+  }
   if (!pdfBuffer && roleProfile?.resumePath && fs.existsSync(roleProfile.resumePath)) {
     pdfBuffer = fs.readFileSync(roleProfile.resumePath);
   }
@@ -579,7 +587,7 @@ export async function dispatchOpportunityMail(params: {
   const attachments = pdfBuffer
     ? [
         {
-          filename: opportunity.attachedResumeName,
+          filename: attachedFilename,
           content: pdfBuffer,
           contentType: "application/pdf",
         },

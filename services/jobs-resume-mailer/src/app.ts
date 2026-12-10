@@ -15,8 +15,19 @@ import {
   sendTestMailForUser,
   verifyGmailSmtpCredentials,
 } from "./mailer.js";
+import {
+  extractStructuredProfileFromText,
+  extractTextFromPdfBuffer,
+  type StructuredResumeProfile,
+  validatePdfBuffer,
+} from "./pdf-parser.js";
 import { createJobsMailRepository, type RoleWithBuffer } from "./pg-store.js";
-import type { MailRunRecord, OpportunityRecord } from "./store.js";
+import type {
+  MailRunRecord,
+  OpportunityRecord,
+  OpportunityType,
+  WorkMode,
+} from "./store.js";
 
 function stripMailRun(r: MailRunRecord) {
   const { userId: _u, ...rest } = r;
@@ -113,7 +124,7 @@ function isAllowedOAuthRedirectUri(rawUri: string): boolean {
 }
 
 export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
   const repo = createJobsMailRepository(dataDir || JOBS_CONFIG.dataDir);
 
   const getUserId = (headers: Record<string, string | string[] | undefined>) => {
@@ -573,6 +584,161 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { runs: runs.map(stripMailRun) };
   });
 
+  app.get("/resumes", async (req) => {
+    const userId = getUserId(req.headers);
+    const resumes = await repo.listResumes(userId);
+    return {
+      resumes: resumes.map(({ userId: _u, storageKey: _k, ...rest }) => rest),
+    };
+  });
+
+  app.post<{
+    Body: {
+      resumeId?: string;
+      fileName?: string;
+      pdfBase64?: string;
+    };
+  }>("/resumes/upload", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const rawBase64 = (req.body?.pdfBase64 || "").trim();
+    if (!rawBase64) {
+      return reply.code(400).send({ error: "pdfBase64 payload is required" });
+    }
+    const cleanB64 = rawBase64.replace(/^data:application\/pdf;base64,/, "");
+    const buffer = Buffer.from(cleanB64, "base64");
+    const safeFileName =
+      (req.body?.fileName || "Resume.pdf")
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]/g, "_") || "Resume.pdf";
+
+    const validation = validatePdfBuffer(buffer, safeFileName);
+    if (!validation.ok) {
+      return reply.code(400).send({ error: validation.error });
+    }
+
+    const rawText = await extractTextFromPdfBuffer(buffer);
+    const parsedProfile = extractStructuredProfileFromText(rawText, safeFileName);
+    const saved = await repo.saveNormalizedResume({
+      userId,
+      resumeId: req.body?.resumeId,
+      fileName: safeFileName,
+      sha256Hash: validation.sha256,
+      buffer,
+      parsedProfile,
+    });
+
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "resume.uploaded",
+      entityType: "resume",
+      entityId: saved.resume.id,
+      details: {
+        fileName: saved.resume.fileName,
+        version: saved.resume.version,
+        confidenceScore: saved.parsedProfile.confidenceScore,
+      },
+    });
+
+    const { userId: _ru, storageKey: _sk, ...cleanResume } = saved.resume;
+    const { userId: _pu, ...cleanProfile } = saved.parsedProfile;
+    return reply.code(201).send({
+      resume: {
+        ...cleanResume,
+        parsedProfile: cleanProfile,
+        mappedRoleIds: [],
+      },
+      parsedProfile: cleanProfile,
+    });
+  });
+
+  app.patch<{
+    Params: { id: string };
+    Body: Partial<StructuredResumeProfile> & { verifiedByUser?: boolean };
+  }>("/resumes/:id/verify-profile", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const updated = await repo.verifyParsedProfile(userId, req.params.id, {
+      ...(typeof req.body?.candidateName === "string"
+        ? { candidateName: req.body.candidateName.trim() }
+        : {}),
+      ...(typeof req.body?.email === "string"
+        ? { email: req.body.email.trim() }
+        : {}),
+      ...(typeof req.body?.phone === "string"
+        ? { phone: req.body.phone.trim() }
+        : {}),
+      ...(Array.isArray(req.body?.education)
+        ? { education: req.body.education.map((x) => String(x).trim()).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(req.body?.skills)
+        ? { skills: req.body.skills.map((x) => String(x).trim()).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(req.body?.experience)
+        ? { experience: req.body.experience.map((x) => String(x).trim()).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(req.body?.projects) ? { projects: req.body.projects } : {}),
+      ...(typeof req.body?.githubUrl === "string"
+        ? { githubUrl: req.body.githubUrl.trim() }
+        : {}),
+      ...(typeof req.body?.linkedinUrl === "string"
+        ? { linkedinUrl: req.body.linkedinUrl.trim() }
+        : {}),
+      ...(typeof req.body?.portfolioUrl === "string"
+        ? { portfolioUrl: req.body.portfolioUrl.trim() }
+        : {}),
+      ...(typeof req.body?.rawSummary === "string"
+        ? { rawSummary: req.body.rawSummary.trim() }
+        : {}),
+      verifiedByUser: req.body?.verifiedByUser ?? true,
+    });
+    if (!updated) {
+      return reply.code(404).send({ error: "Parsed resume profile not found" });
+    }
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "resume.profile.verified",
+      entityType: "parsed_profile",
+      entityId: req.params.id,
+      details: { verifiedByUser: updated.verifiedByUser },
+    });
+    const { userId: _pu, ...cleanProfile } = updated;
+    return { parsedProfile: cleanProfile };
+  });
+
+  app.get<{ Params: { id: string } }>(
+    "/resumes/:id/download",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const found = await repo.getResumeWithBuffer(userId, req.params.id);
+      if (!found || !found.pdfBuffer) {
+        return reply.code(404).send({ error: "Resume PDF not found" });
+      }
+      const safeName =
+        found.resume.fileName.replace(/[^a-zA-Z0-9._-]/g, "_") || "resume.pdf";
+      reply.header("content-type", "application/pdf");
+      reply.header("content-disposition", `attachment; filename="${safeName}"`);
+      return reply.send(found.pdfBuffer);
+    }
+  );
+
+  app.delete<{ Params: { id: string } }>("/resumes/:id", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const res = await repo.deleteResume(userId, req.params.id);
+    if (!res.ok) {
+      return reply.code(res.conflict ? 409 : 404).send({ error: res.error });
+    }
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "resume.deleted",
+      entityType: "resume",
+      entityId: req.params.id,
+      details: { fileName: res.deleted.fileName },
+    });
+    return { ok: true };
+  });
+
   app.get("/roles", async (req) => {
     const userId = getUserId(req.headers);
     const list = await repo.listRoles(userId);
@@ -583,8 +749,16 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     Body: {
       roleName?: string;
       keywords?: string[];
+      requiredSkills?: string[];
+      resumeId?: string;
       resumeFileName?: string;
       pdfBase64?: string;
+      opportunityType?: OpportunityType;
+      preferredExperience?: string;
+      locationPref?: string;
+      workMode?: WorkMode;
+      dailyQuota?: number;
+      scheduleTimes?: string[];
     };
   }>("/roles", async (req, reply) => {
     const userId = getUserId(req.headers);
@@ -592,21 +766,103 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     if (!roleName) {
       return reply.code(400).send({ error: "roleName is required" });
     }
-    const keywords = Array.isArray(req.body?.keywords)
-      ? req.body.keywords
+    const skillInput = Array.isArray(req.body?.requiredSkills)
+      ? req.body.requiredSkills
+      : req.body?.keywords;
+    const keywords = Array.isArray(skillInput) && skillInput.length > 0
+      ? skillInput
       : ["Internship", "Software"];
+
+    let existingResume = null;
+    if (req.body?.resumeId) {
+      existingResume = await repo.getResumeWithBuffer(userId, req.body.resumeId);
+      if (!existingResume) {
+        return reply.code(404).send({ error: "Selected resume not found in Resume Vault" });
+      }
+    }
+
+    let validatedBuffer: Buffer | null = null;
+    let validatedSha = "";
     const resumeFileName =
+      existingResume?.resume.fileName ||
       req.body?.resumeFileName?.trim() ||
       `Resume_${roleName.replace(/[^a-zA-Z0-9]+/g, "_")}.pdf`;
+
+    if (req.body?.pdfBase64 && !existingResume) {
+      const buf = Buffer.from(
+        req.body.pdfBase64.replace(/^data:application\/pdf;base64,/, ""),
+        "base64"
+      );
+      const check = validatePdfBuffer(buf, resumeFileName);
+      if (!check.ok) {
+        return reply.code(400).send({ error: check.error });
+      }
+      validatedBuffer = buf;
+      validatedSha = check.sha256;
+    }
+
+    const oppType: OpportunityType =
+      req.body?.opportunityType === "internship" ||
+      req.body?.opportunityType === "fulltime" ||
+      req.body?.opportunityType === "both"
+        ? req.body.opportunityType
+        : "both";
+    const workMode: WorkMode =
+      req.body?.workMode === "remote" ||
+      req.body?.workMode === "hybrid" ||
+      req.body?.workMode === "onsite" ||
+      req.body?.workMode === "any"
+        ? req.body.workMode
+        : "any";
+    const dailyQuota =
+      typeof req.body?.dailyQuota === "number"
+        ? Math.max(1, Math.min(50, Math.floor(req.body.dailyQuota)))
+        : 5;
+    const scheduleTimes = Array.isArray(req.body?.scheduleTimes)
+      ? sanitizeScheduleTimes(req.body.scheduleTimes)
+      : ["09:30"];
 
     const saved = await repo.saveRoleWithPdf({
       userId,
       roleName,
       keywords,
       resumeFileName,
-      pdfBase64: req.body?.pdfBase64,
+      pdfBase64: existingResume ? undefined : req.body?.pdfBase64,
+      opportunityType: oppType,
+      preferredExperience: req.body?.preferredExperience?.trim() || "Fresher / 0-2 yrs",
+      locationPref: req.body?.locationPref?.trim() || "Any / Remote",
+      workMode,
+      dailyQuota,
+      scheduleTimes,
     });
-    return reply.code(201).send({ role: stripRole(saved) });
+
+    let finalRole = saved;
+    if (existingResume) {
+      const mapped = await repo.mapRoleToResume(
+        userId,
+        saved.id,
+        existingResume.resume.id
+      );
+      if (mapped) finalRole = mapped.role;
+    } else if (validatedBuffer) {
+      const rawText = await extractTextFromPdfBuffer(validatedBuffer);
+      const parsedProfile = extractStructuredProfileFromText(rawText, resumeFileName);
+      const savedResume = await repo.saveNormalizedResume({
+        userId,
+        fileName: resumeFileName,
+        sha256Hash: validatedSha,
+        buffer: validatedBuffer,
+        parsedProfile,
+      });
+      const mapped = await repo.mapRoleToResume(
+        userId,
+        saved.id,
+        savedResume.resume.id
+      );
+      if (mapped) finalRole = mapped.role;
+    }
+
+    return reply.code(201).send({ role: stripRole(finalRole) });
   });
 
   app.post<{
@@ -619,12 +875,40 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     );
     if (!existing) return reply.code(404).send({ error: "Role profile not found" });
 
+    const targetFileName = req.body?.resumeFileName || existing.resumeFileName;
+    if (req.body?.pdfBase64) {
+      const buf = Buffer.from(
+        req.body.pdfBase64.replace(/^data:application\/pdf;base64,/, ""),
+        "base64"
+      );
+      const check = validatePdfBuffer(buf, targetFileName);
+      if (!check.ok) {
+        return reply.code(400).send({ error: check.error });
+      }
+      const rawText = await extractTextFromPdfBuffer(buf);
+      const parsedProfile = extractStructuredProfileFromText(rawText, targetFileName);
+      const savedResume = await repo.saveNormalizedResume({
+        userId,
+        resumeId: existing.mappedResumeId || undefined,
+        fileName: targetFileName,
+        sha256Hash: check.sha256,
+        buffer: buf,
+        parsedProfile,
+      });
+      const mapped = await repo.mapRoleToResume(
+        userId,
+        existing.id,
+        savedResume.resume.id
+      );
+      if (mapped) return { role: stripRole(mapped.role) };
+    }
+
     const saved = await repo.saveRoleWithPdf({
       userId,
       roleId: existing.id,
       roleName: existing.roleName,
       keywords: existing.keywords,
-      resumeFileName: req.body?.resumeFileName || existing.resumeFileName,
+      resumeFileName: targetFileName,
       pdfBase64: req.body?.pdfBase64,
     });
 
@@ -639,21 +923,98 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { role: stripRole(saved) };
   });
 
+  app.put<{
+    Params: { id: string };
+    Body: { resumeId?: string };
+  }>("/roles/:id/resume-map", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const resumeId = (req.body?.resumeId || "").trim();
+    if (!resumeId) {
+      return reply.code(400).send({ error: "resumeId is required" });
+    }
+    const mapped = await repo.mapRoleToResume(userId, req.params.id, resumeId);
+    if (!mapped) {
+      return reply.code(404).send({ error: "Role or resume not found" });
+    }
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "role.resume.mapped",
+      entityType: "role_resume_mapping",
+      entityId: req.params.id,
+      details: { resumeId, fileName: mapped.role.resumeFileName },
+    });
+    return { role: stripRole(mapped.role), mapping: mapped.mapping };
+  });
+
   app.patch<{
     Params: { id: string };
-    Body: { enabled?: boolean; keywords?: string[] };
+    Body: {
+      roleName?: string;
+      enabled?: boolean;
+      keywords?: string[];
+      requiredSkills?: string[];
+      opportunityType?: OpportunityType;
+      preferredExperience?: string;
+      locationPref?: string;
+      workMode?: WorkMode;
+      dailyQuota?: number;
+      scheduleTimes?: string[];
+    };
   }>("/roles/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
+    const skillInput = Array.isArray(req.body?.requiredSkills)
+      ? req.body.requiredSkills
+      : req.body?.keywords;
     const updated = await repo.updateRole(userId, req.params.id, {
+      ...(typeof req.body?.roleName === "string" && req.body.roleName.trim()
+        ? { roleName: req.body.roleName.trim() }
+        : {}),
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
         : {}),
-      ...(Array.isArray(req.body?.keywords)
-        ? { keywords: req.body.keywords }
+      ...(Array.isArray(skillInput) ? { keywords: skillInput, requiredSkills: skillInput } : {}),
+      ...(req.body?.opportunityType === "internship" ||
+      req.body?.opportunityType === "fulltime" ||
+      req.body?.opportunityType === "both"
+        ? { opportunityType: req.body.opportunityType }
+        : {}),
+      ...(typeof req.body?.preferredExperience === "string"
+        ? { preferredExperience: req.body.preferredExperience.trim() }
+        : {}),
+      ...(typeof req.body?.locationPref === "string"
+        ? { locationPref: req.body.locationPref.trim() }
+        : {}),
+      ...(req.body?.workMode === "remote" ||
+      req.body?.workMode === "hybrid" ||
+      req.body?.workMode === "onsite" ||
+      req.body?.workMode === "any"
+        ? { workMode: req.body.workMode }
+        : {}),
+      ...(typeof req.body?.dailyQuota === "number"
+        ? { dailyQuota: Math.max(1, Math.min(50, Math.floor(req.body.dailyQuota))) }
+        : {}),
+      ...(Array.isArray(req.body?.scheduleTimes)
+        ? { scheduleTimes: sanitizeScheduleTimes(req.body.scheduleTimes) }
         : {}),
     });
     if (!updated) return reply.code(404).send({ error: "Role not found" });
     return { role: stripRole(updated) };
+  });
+
+  app.delete<{ Params: { id: string } }>("/roles/:id", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const ok = await repo.deleteRole(userId, req.params.id);
+    if (!ok) return reply.code(404).send({ error: "Role not found" });
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "role.deleted",
+      entityType: "role_profile",
+      entityId: req.params.id,
+      details: {},
+    });
+    return { ok: true };
   });
 
   app.get("/opportunities", async (req) => {

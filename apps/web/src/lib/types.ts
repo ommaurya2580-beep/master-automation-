@@ -73,14 +73,67 @@ export type JobSource =
   | "Direct HR";
 export type MailStatus = "queued" | "sent" | "drafted" | "replied";
 
+export type OpportunityType = "internship" | "fulltime" | "both";
+export type WorkMode = "remote" | "hybrid" | "onsite" | "any";
+
+export interface ParsedResumeProject {
+  name: string;
+  summary: string;
+  tech: string[];
+}
+
+export interface ParsedResumeProfile {
+  id: string;
+  resumeId: string;
+  candidateName: string;
+  email: string;
+  phone: string;
+  education: string[];
+  skills: string[];
+  experience: string[];
+  projects: ParsedResumeProject[];
+  githubUrl: string;
+  linkedinUrl: string;
+  portfolioUrl: string;
+  rawSummary: string;
+  confidenceScore: number;
+  verifiedByUser: boolean;
+  verifiedAt?: string | null;
+  updatedAt?: string;
+}
+
+export interface ResumeVaultItem {
+  id: string;
+  fileName: string;
+  sha256Hash: string;
+  storageDriver: "pg" | "local" | "s3";
+  sizeBytes: number;
+  mimeType: string;
+  version: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  parsedProfile: ParsedResumeProfile | null;
+  mappedRoleIds: string[];
+}
+
 export interface RoleResumeProfile {
   id: string;
   roleName: string;
   keywords: string[];
+  requiredSkills?: string[];
   resumeFileName: string;
   resumeSizeKb: number;
   resumeUpdatedAt: string;
   enabled: boolean;
+  opportunityType?: OpportunityType;
+  preferredExperience?: string;
+  locationPref?: string;
+  workMode?: WorkMode;
+  mappedResumeId?: string;
+  parsedProfile?: ParsedResumeProfile | null;
+  dailyQuota?: number;
+  scheduleTimes?: string[];
 }
 
 export interface GmailConnectionStatus {

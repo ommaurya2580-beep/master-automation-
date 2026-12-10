@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { StructuredResumeProfile } from "./pdf-parser.js";
 
 export type JobSource =
   | "Official Site"
@@ -10,15 +11,38 @@ export type JobSource =
   | "Direct HR";
 
 export type OpportunityType = "internship" | "fulltime" | "both";
+export type WorkMode = "remote" | "hybrid" | "onsite" | "any";
 
-export interface ParsedResumeProfile {
-  candidateName?: string;
-  email?: string;
-  phone?: string;
-  links?: string[];
-  skills?: string[];
-  highlights?: string[];
-  summary?: string;
+export interface ResumeRecord {
+  id: string;
+  userId: string;
+  fileName: string;
+  sha256Hash: string;
+  storageDriver: "pg" | "local" | "s3";
+  storageKey: string;
+  sizeBytes: number;
+  mimeType: string;
+  version: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ParsedProfileRecord extends StructuredResumeProfile {
+  id: string;
+  resumeId: string;
+  userId: string;
+  verifiedAt: string | null;
+  updatedAt: string;
+}
+
+export interface RoleResumeMappingRecord {
+  id: string;
+  userId: string;
+  roleId: string;
+  resumeId: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface RoleResumeRecord {
@@ -26,13 +50,18 @@ export interface RoleResumeRecord {
   userId: string;
   roleName: string;
   keywords: string[];
+  requiredSkills?: string[];
   resumeFileName: string;
   resumeSizeKb: number;
   resumeUpdatedAt: string;
   resumePath: string;
   enabled: boolean;
   opportunityType?: OpportunityType;
-  parsedProfile?: ParsedResumeProfile;
+  preferredExperience?: string;
+  locationPref?: string;
+  workMode?: WorkMode;
+  mappedResumeId?: string;
+  parsedProfile?: ParsedProfileRecord | null;
   scheduleTimes?: string[];
   dailyQuota?: number;
   lastAutoSlot?: string;
@@ -135,6 +164,9 @@ export interface AuditLogRecord {
 
 interface JobsDb {
   roles: RoleResumeRecord[];
+  resumes?: ResumeRecord[];
+  parsedProfiles?: ParsedProfileRecord[];
+  roleMappings?: RoleResumeMappingRecord[];
   opportunities: OpportunityRecord[];
   mailSettings?: MailAutomationSettingsRecord[];
   mailRuns?: MailRunRecord[];
@@ -327,7 +359,29 @@ export class JobsMailStore {
 
   listRoles(userId: string): RoleResumeRecord[] {
     this.ensureSeeded(userId);
-    return this.read().roles.filter((r) => r.userId === userId);
+    const db = this.read();
+    const mappings = (db.roleMappings || []).filter((m) => m.userId === userId);
+    const profiles = (db.parsedProfiles || []).filter((p) => p.userId === userId);
+    return db.roles
+      .filter((r) => r.userId === userId)
+      .map((r) => {
+        const mapped = mappings.find((m) => m.roleId === r.id);
+        const prof = mapped
+          ? profiles.find((p) => p.resumeId === mapped.resumeId) || null
+          : null;
+        return {
+          ...r,
+          requiredSkills: r.requiredSkills || r.keywords,
+          opportunityType: r.opportunityType || "both",
+          preferredExperience: r.preferredExperience || "Fresher / 0-2 yrs",
+          locationPref: r.locationPref || "Any / Remote",
+          workMode: r.workMode || "any",
+          dailyQuota: r.dailyQuota ?? 5,
+          scheduleTimes: r.scheduleTimes || ["09:30"],
+          mappedResumeId: mapped?.resumeId || r.mappedResumeId || "",
+          parsedProfile: prof || r.parsedProfile || null,
+        };
+      });
   }
 
   saveRoleWithPdf(params: {
@@ -337,6 +391,12 @@ export class JobsMailStore {
     keywords: string[];
     resumeFileName: string;
     pdfBase64?: string;
+    opportunityType?: OpportunityType;
+    preferredExperience?: string;
+    locationPref?: string;
+    workMode?: WorkMode;
+    dailyQuota?: number;
+    scheduleTimes?: string[];
   }): RoleResumeRecord {
     this.ensureSeeded(params.userId);
     const db = this.read();
@@ -344,7 +404,7 @@ export class JobsMailStore {
     const pdfPath = path.join(this.resumesDir, `${params.userId}_${id}.pdf`);
     const buf = params.pdfBase64
       ? Buffer.from(params.pdfBase64.replace(/^data:application\/pdf;base64,/, ""), "base64")
-      : buildMinimalPdfBuffer(`Om Maurya - ${params.roleName}`);
+      : buildMinimalPdfBuffer(`Cadence Resume - ${params.roleName}`);
     fs.writeFileSync(pdfPath, buf);
 
     const record: RoleResumeRecord = {
@@ -352,11 +412,18 @@ export class JobsMailStore {
       userId: params.userId,
       roleName: params.roleName,
       keywords: params.keywords,
+      requiredSkills: params.keywords,
       resumeFileName: params.resumeFileName,
       resumeSizeKb: Math.max(1, Math.round(buf.length / 1024)),
       resumeUpdatedAt: "Uploaded just now",
       resumePath: pdfPath,
       enabled: true,
+      opportunityType: params.opportunityType || "both",
+      preferredExperience: params.preferredExperience || "Fresher / 0-2 yrs",
+      locationPref: params.locationPref || "Any / Remote",
+      workMode: params.workMode || "any",
+      dailyQuota: params.dailyQuota ?? 5,
+      scheduleTimes: params.scheduleTimes || ["09:30"],
     };
 
     const idx = db.roles.findIndex((r) => r.id === id && r.userId === params.userId);
@@ -378,9 +445,213 @@ export class JobsMailStore {
     const db = this.read();
     const idx = db.roles.findIndex((r) => r.id === roleId && r.userId === userId);
     if (idx < 0) return null;
-    db.roles[idx] = { ...db.roles[idx], ...patch };
+    db.roles[idx] = {
+      ...db.roles[idx],
+      ...patch,
+      ...(patch.requiredSkills ? { keywords: patch.requiredSkills } : {}),
+      ...(patch.keywords && !patch.requiredSkills ? { requiredSkills: patch.keywords } : {}),
+    };
     this.write(db);
     return db.roles[idx];
+  }
+
+  deleteRole(userId: string, roleId: string): boolean {
+    const db = this.read();
+    const before = db.roles.length;
+    db.roles = db.roles.filter((r) => !(r.userId === userId && r.id === roleId));
+    if (db.roles.length === before) return false;
+    db.roleMappings = (db.roleMappings || []).filter(
+      (m) => !(m.userId === userId && m.roleId === roleId)
+    );
+    this.write(db);
+    return true;
+  }
+
+  listResumes(
+    userId: string
+  ): (ResumeRecord & {
+    parsedProfile: ParsedProfileRecord | null;
+    mappedRoleIds: string[];
+  })[] {
+    const db = this.read();
+    const profiles = (db.parsedProfiles || []).filter((p) => p.userId === userId);
+    const mappings = (db.roleMappings || []).filter((m) => m.userId === userId);
+    return (db.resumes || [])
+      .filter((r) => r.userId === userId)
+      .map((r) => ({
+        ...r,
+        parsedProfile: profiles.find((p) => p.resumeId === r.id) || null,
+        mappedRoleIds: mappings
+          .filter((m) => m.resumeId === r.id)
+          .map((m) => m.roleId),
+      }));
+  }
+
+  getResumeRecord(userId: string, resumeId: string): ResumeRecord | null {
+    return (
+      (this.read().resumes || []).find(
+        (r) => r.userId === userId && r.id === resumeId
+      ) || null
+    );
+  }
+
+  saveNormalizedResume(params: {
+    userId: string;
+    resumeId?: string;
+    fileName: string;
+    sha256Hash: string;
+    storageDriver: "pg" | "local" | "s3";
+    storageKey: string;
+    sizeBytes: number;
+    parsedProfile: StructuredResumeProfile;
+  }): { resume: ResumeRecord; parsedProfile: ParsedProfileRecord } {
+    const db = this.read();
+    const now = new Date().toISOString();
+    const resumes = db.resumes || [];
+    const existing = params.resumeId
+      ? resumes.find((r) => r.userId === params.userId && r.id === params.resumeId)
+      : undefined;
+    const id = existing ? existing.id : params.resumeId || `res-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const version = existing ? existing.version + 1 : 1;
+
+    const resume: ResumeRecord = {
+      id,
+      userId: params.userId,
+      fileName: params.fileName,
+      sha256Hash: params.sha256Hash,
+      storageDriver: params.storageDriver,
+      storageKey: params.storageKey,
+      sizeBytes: params.sizeBytes,
+      mimeType: "application/pdf",
+      version,
+      isActive: true,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+
+    const profile: ParsedProfileRecord = {
+      id: `prof-${id}`,
+      resumeId: id,
+      userId: params.userId,
+      ...params.parsedProfile,
+      verifiedByUser: false,
+      verifiedAt: null,
+      updatedAt: now,
+    };
+
+    db.resumes = [resume, ...resumes.filter((r) => !(r.userId === params.userId && r.id === id))];
+    db.parsedProfiles = [
+      profile,
+      ...(db.parsedProfiles || []).filter((p) => !(p.userId === params.userId && p.resumeId === id)),
+    ];
+    this.write(db);
+    return { resume, parsedProfile: profile };
+  }
+
+  verifyParsedProfile(
+    userId: string,
+    resumeId: string,
+    patch: Partial<StructuredResumeProfile> & { verifiedByUser?: boolean }
+  ): ParsedProfileRecord | null {
+    const db = this.read();
+    const profiles = db.parsedProfiles || [];
+    const idx = profiles.findIndex(
+      (p) => p.userId === userId && p.resumeId === resumeId
+    );
+    if (idx < 0) return null;
+    const now = new Date().toISOString();
+    const verified = patch.verifiedByUser ?? true;
+    const next: ParsedProfileRecord = {
+      ...profiles[idx],
+      ...patch,
+      verifiedByUser: verified,
+      verifiedAt: verified ? now : profiles[idx].verifiedAt,
+      updatedAt: now,
+    };
+    profiles[idx] = next;
+    db.parsedProfiles = profiles;
+    this.write(db);
+    return next;
+  }
+
+  mapRoleToResume(
+    userId: string,
+    roleId: string,
+    resumeId: string
+  ): { mapping: RoleResumeMappingRecord; role: RoleResumeRecord } | null {
+    const db = this.read();
+    const roleIdx = db.roles.findIndex((r) => r.userId === userId && r.id === roleId);
+    const resume = (db.resumes || []).find(
+      (r) => r.userId === userId && r.id === resumeId
+    );
+    if (roleIdx < 0 || !resume) return null;
+
+    const now = new Date().toISOString();
+    const existing = (db.roleMappings || []).find(
+      (m) => m.userId === userId && m.roleId === roleId
+    );
+    const mapping: RoleResumeMappingRecord = {
+      id: existing?.id || `map-${roleId}`,
+      userId,
+      roleId,
+      resumeId,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    db.roleMappings = [
+      mapping,
+      ...(db.roleMappings || []).filter(
+        (m) => !(m.userId === userId && m.roleId === roleId)
+      ),
+    ];
+    db.roles[roleIdx] = {
+      ...db.roles[roleIdx],
+      mappedResumeId: resume.id,
+      resumeFileName: resume.fileName,
+      resumeSizeKb: Math.max(1, Math.round(resume.sizeBytes / 1024)),
+      resumeUpdatedAt: `v${resume.version} mapped`,
+      resumePath: resume.storageDriver === "local" ? resume.storageKey : db.roles[roleIdx].resumePath,
+    };
+    db.opportunities = db.opportunities.map((o) =>
+      o.userId === userId && o.matchedRoleId === roleId
+        ? { ...o, attachedResumeName: resume.fileName }
+        : o
+    );
+    this.write(db);
+    return { mapping, role: db.roles[roleIdx] };
+  }
+
+  deleteResume(
+    userId: string,
+    resumeId: string
+  ): { ok: true; deleted: ResumeRecord } | { ok: false; conflict?: boolean; error: string } {
+    const db = this.read();
+    const target = (db.resumes || []).find(
+      (r) => r.userId === userId && r.id === resumeId
+    );
+    if (!target) return { ok: false, error: "Resume not found" };
+    const activeMaps = (db.roleMappings || []).filter(
+      (m) => m.userId === userId && m.resumeId === resumeId
+    );
+    if (activeMaps.length > 0) {
+      return {
+        ok: false,
+        conflict: true,
+        error: "Resume is currently mapped to active role(s). Remap or delete the role first.",
+      };
+    }
+    db.resumes = (db.resumes || []).filter(
+      (r) => !(r.userId === userId && r.id === resumeId)
+    );
+    db.parsedProfiles = (db.parsedProfiles || []).filter(
+      (p) => !(p.userId === userId && p.resumeId === resumeId)
+    );
+    this.write(db);
+    return { ok: true, deleted: target };
+  }
+
+  listRoleMappings(userId: string): RoleResumeMappingRecord[] {
+    return (this.read().roleMappings || []).filter((m) => m.userId === userId);
   }
 
   listOpportunities(userId: string): OpportunityRecord[] {

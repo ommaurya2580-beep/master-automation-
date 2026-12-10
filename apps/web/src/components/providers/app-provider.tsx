@@ -17,9 +17,12 @@ import {
   createCopilotPairTokenApi,
   createRoleProfileApi,
   deleteGitHubRepo,
+  deleteResumeApi,
+  deleteRoleProfileApi,
   disconnectGmailApi,
   disconnectVaultCredential,
   discoverOpportunitiesApi,
+  downloadResumeBlobApi,
   enableAllGitHubRepos,
   fetchCopilotApplicationsApi,
   fetchGatewayHealth,
@@ -32,10 +35,12 @@ import {
   fetchMailSettingsApi,
   fetchOpportunitiesApi,
   fetchRemoteGitHubReposApi,
+  fetchResumesApi,
   fetchRoleProfiles,
   fetchVaultCredentials,
   getPublicGatewayBase,
   loginWithGateway,
+  mapRoleResumeApi,
   refreshGatewayToken,
   refreshGmailTokenApi,
   registerWithGateway,
@@ -52,8 +57,11 @@ import {
   updateGitHubRepo,
   updateMailSettingsApi,
   updateOpportunityApi,
+  updateRoleProfileApi,
+  uploadResumeApi,
   uploadRoleResumeApi,
   verifyAuthSessionApi,
+  verifyResumeProfileApi,
 } from "@/lib/api-client";
 import {
   firebaseRefreshToken,
@@ -87,11 +95,15 @@ import {
   MailRun,
   MaintenanceMode,
   ManagedRepo,
+  OpportunityType,
+  ParsedResumeProfile,
+  ResumeVaultItem,
   RoleResumeProfile,
   ServiceHealth,
   ThemeMode,
   UserSession,
   VaultCredential,
+  WorkMode,
 } from "@/lib/types";
 
 export interface ToastNotice {
@@ -177,20 +189,61 @@ interface AppContextValue {
   runRepoScan: (repoId?: string) => Promise<void>;
   approveRepoPatch: (repoId: string) => Promise<void>;
   internships: InternshipOpportunity[];
+  resumes: ResumeVaultItem[];
   roleProfiles: RoleResumeProfile[];
+  uploadResume: (
+    fileName: string,
+    pdfBase64: string,
+    resumeId?: string
+  ) => Promise<{ ok: boolean; resume?: ResumeVaultItem; error?: string }>;
+  verifyParsedResume: (
+    resumeId: string,
+    patch: Partial<ParsedResumeProfile> & { verifiedByUser?: boolean }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteResume: (resumeId: string) => Promise<{ ok: boolean; error?: string }>;
+  downloadResumePdf: (resumeId: string, fileName: string) => Promise<void>;
   addRoleProfile: (
     roleName: string,
     keywords: string[],
     resumeFileName: string,
     resumeSizeKb: number,
-    pdfBase64?: string
-  ) => void;
+    pdfBase64?: string,
+    opts?: {
+      resumeId?: string;
+      opportunityType?: OpportunityType;
+      preferredExperience?: string;
+      locationPref?: string;
+      workMode?: WorkMode;
+      dailyQuota?: number;
+      scheduleTimes?: string[];
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateRoleResumeFile: (
     roleId: string,
     resumeFileName: string,
     resumeSizeKb: number,
     pdfBase64?: string
-  ) => void;
+  ) => Promise<void>;
+  mapRoleToResume: (
+    roleId: string,
+    resumeId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  updateRoleConfig: (
+    roleId: string,
+    patch: Partial<{
+      roleName: string;
+      enabled: boolean;
+      keywords: string[];
+      requiredSkills: string[];
+      opportunityType: OpportunityType;
+      preferredExperience: string;
+      locationPref: string;
+      workMode: WorkMode;
+      dailyQuota: number;
+      scheduleTimes: string[];
+    }>
+  ) => Promise<void>;
+  deleteRoleProfile: (roleId: string) => Promise<void>;
   toggleRoleProfile: (roleId: string) => void;
   assignJobResume: (jobId: string, roleId: string) => void;
   discoverInternships: (careerUrl?: string) => void;
@@ -278,6 +331,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }[]
   >([]);
   const [pairingToken, setPairingToken] = useState<string | null>(null);
+  const [resumes, setResumes] = useState<ResumeVaultItem[]>([]);
   const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>([]);
   const [internships, setInternships] = useState<InternshipOpportunity[]>([]);
   const [gmailStatus, setGmailStatus] = useState<GmailConnectionStatus>({
@@ -405,6 +459,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!uid || typeof window === "undefined") {
       setRepos([]);
       setAutomationRuns([]);
+      setResumes([]);
       setRoleProfiles([]);
       setInternships([]);
       setMailRuns([]);
@@ -419,6 +474,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         else setRepos([]);
         if (Array.isArray(parsed.automationRuns)) setAutomationRuns(parsed.automationRuns);
         else setAutomationRuns([]);
+        if (Array.isArray(parsed.resumes)) setResumes(parsed.resumes);
+        else setResumes([]);
         if (Array.isArray(parsed.roleProfiles)) setRoleProfiles(parsed.roleProfiles);
         else setRoleProfiles([]);
         if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
@@ -446,6 +503,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     setRepos([]);
     setAutomationRuns([]);
+    setResumes([]);
     setRoleProfiles([]);
     setInternships([]);
     setMailRuns([]);
@@ -461,6 +519,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         JSON.stringify({
           repos,
           automationRuns: automationRuns.slice(0, 30),
+          resumes,
           roleProfiles,
           internships,
           mailSettings,
@@ -474,7 +533,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage quota errors
     }
-  }, [session, repos, automationRuns, roleProfiles, internships, mailSettings, mailRuns, copilotQueue, credentials, activities, slmPrimaryModel]);
+  }, [session, repos, automationRuns, resumes, roleProfiles, internships, mailSettings, mailRuns, copilotQueue, credentials, activities, slmPrimaryModel]);
 
   // Global Cmd/Ctrl + K shortcut
   useEffect(() => {
@@ -555,6 +614,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setAutomationRuns([]);
         }
       });
+      const resumesTask = fetchResumesApi(token).then((resRes) => {
+        if (resRes.ok && Array.isArray(resRes.data?.resumes)) {
+          setResumes(resRes.data.resumes);
+        } else if (!hadCache) {
+          setResumes([]);
+        }
+      });
       const rolesTask = fetchRoleProfiles(token).then((rolesRes) => {
         if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
           setRoleProfiles(rolesRes.data.roles);
@@ -608,6 +674,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         vaultTask,
         ghTask,
         runsTask,
+        resumesTask,
         rolesTask,
         oppsTask,
         gmailStatusTask,
@@ -1540,36 +1607,190 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [appendActivity, envMode, pushToast, refreshGitHubRuns, repos, session]
   );
 
+  const uploadResume = useCallback(
+    async (fileName: string, pdfBase64: string, resumeId?: string) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await uploadResumeApi(session.accessToken, {
+          resumeId,
+          fileName,
+          pdfBase64,
+        });
+        if (res.ok && res.data?.resume) {
+          const saved = res.data.resume;
+          setResumes((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+          appendActivity({
+            module: "mail",
+            message: `Uploaded PDF resume ${fileName} (v${saved.version})`,
+            detail: `Confidence ${saved.parsedProfile?.confidenceScore ?? 0}% · Awaiting user verification`,
+            status: "success",
+          });
+          pushToast({
+            title: "Resume Uploaded & Parsed",
+            detail: `${fileName} (v${saved.version}) — verify extracted profile details.`,
+            tone: "success",
+          });
+          const rolesRes = await fetchRoleProfiles(session.accessToken);
+          if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
+            setRoleProfiles(rolesRes.data.roles);
+          }
+          return { ok: true, resume: saved };
+        }
+        const err = res.error || "Failed to upload resume PDF";
+        pushToast({ title: "PDF Upload Rejected", detail: err, tone: "warning" });
+        return { ok: false, error: err };
+      }
+      return { ok: false, error: "Sign in to Gateway mode to upload resumes" };
+    },
+    [appendActivity, envMode, pushToast, session]
+  );
+
+  const verifyParsedResume = useCallback(
+    async (
+      resumeId: string,
+      patch: Partial<ParsedResumeProfile> & { verifiedByUser?: boolean }
+    ) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await verifyResumeProfileApi(
+          session.accessToken,
+          resumeId,
+          patch
+        );
+        if (res.ok && res.data?.parsedProfile) {
+          const verifiedProfile = res.data.parsedProfile;
+          setResumes((prev) =>
+            prev.map((r) =>
+              r.id === resumeId ? { ...r, parsedProfile: verifiedProfile } : r
+            )
+          );
+          setRoleProfiles((prev) =>
+            prev.map((rp) =>
+              rp.mappedResumeId === resumeId
+                ? { ...rp, parsedProfile: verifiedProfile }
+                : rp
+            )
+          );
+          appendActivity({
+            module: "mail",
+            message: `Verified candidate profile for resume`,
+            detail: `${verifiedProfile.candidateName || "Profile"} · ${verifiedProfile.skills.slice(0, 4).join(", ")}`,
+            status: "success",
+          });
+          pushToast({
+            title: "Profile Verified",
+            detail: "Verified details saved for personalized email outreach.",
+            tone: "success",
+          });
+          return { ok: true };
+        }
+        const err = res.error || "Failed to verify resume profile";
+        pushToast({ title: "Verification Error", detail: err, tone: "warning" });
+        return { ok: false, error: err };
+      }
+      return { ok: false, error: "Not connected to Gateway" };
+    },
+    [appendActivity, envMode, pushToast, session]
+  );
+
+  const deleteResume = useCallback(
+    async (resumeId: string) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await deleteResumeApi(session.accessToken, resumeId);
+        if (res.ok) {
+          setResumes((prev) => prev.filter((r) => r.id !== resumeId));
+          pushToast({
+            title: "Resume Deleted",
+            detail: "Removed unmapped resume from vault.",
+            tone: "info",
+          });
+          return { ok: true };
+        }
+        const err = res.error || "Cannot delete resume";
+        pushToast({ title: "Cannot Delete Resume", detail: err, tone: "warning" });
+        return { ok: false, error: err };
+      }
+      return { ok: false, error: "Not connected to Gateway" };
+    },
+    [envMode, pushToast, session]
+  );
+
+  const downloadResumePdf = useCallback(
+    async (resumeId: string, fileName: string) => {
+      if (!session?.accessToken) return;
+      const res = await downloadResumeBlobApi(session.accessToken, resumeId);
+      if (!res.ok || !res.blob) {
+        pushToast({
+          title: "Download Failed",
+          detail: res.error || "Could not fetch PDF",
+          tone: "warning",
+        });
+        return;
+      }
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName || "resume.pdf";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    },
+    [pushToast, session]
+  );
+
   const addRoleProfile = useCallback(
     async (
       roleName: string,
       keywords: string[],
       resumeFileName: string,
       resumeSizeKb: number,
-      pdfBase64?: string
-    ) => {
+      pdfBase64?: string,
+      opts?: {
+        resumeId?: string;
+        opportunityType?: OpportunityType;
+        preferredExperience?: string;
+        locationPref?: string;
+        workMode?: WorkMode;
+        dailyQuota?: number;
+        scheduleTimes?: string[];
+      }
+    ): Promise<{ ok: boolean; error?: string }> => {
       if (envMode === "gateway" && session?.accessToken) {
         const res = await createRoleProfileApi(session.accessToken, {
           roleName,
           keywords,
+          requiredSkills: keywords,
+          resumeId: opts?.resumeId,
           resumeFileName,
           pdfBase64,
+          opportunityType: opts?.opportunityType,
+          preferredExperience: opts?.preferredExperience,
+          locationPref: opts?.locationPref,
+          workMode: opts?.workMode,
+          dailyQuota: opts?.dailyQuota,
+          scheduleTimes: opts?.scheduleTimes,
         });
         if (res.ok && res.data?.role) {
           setRoleProfiles((prev) => [...prev, res.data!.role]);
+          const resList = await fetchResumesApi(session.accessToken);
+          if (resList.ok && Array.isArray(resList.data?.resumes)) {
+            setResumes(resList.data.resumes);
+          }
           appendActivity({
             module: "mail",
-            message: `Uploaded role PDF to jobs-resume-mailer:8003`,
-            detail: `${roleName} → ${resumeFileName}`,
+            message: `Configured target role ${roleName}`,
+            detail: `Mapped resume: ${res.data.role.resumeFileName}`,
             status: "success",
           });
           pushToast({
-            title: "Role PDF Saved (:8003)",
-            detail: `${roleName} → ${resumeFileName}`,
+            title: "Role + Resume Saved",
+            detail: `${roleName} → ${res.data.role.resumeFileName}`,
             tone: "success",
           });
-          return;
+          return { ok: true };
         }
+        const err = res.error || "Failed to save role";
+        pushToast({ title: "Role Save Failed", detail: err, tone: "warning" });
+        return { ok: false, error: err };
       }
 
       const id = `role-${Date.now()}`;
@@ -1579,10 +1800,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           id,
           roleName,
           keywords,
+          requiredSkills: keywords,
           resumeFileName,
           resumeSizeKb,
           resumeUpdatedAt: "Uploaded just now",
           enabled: true,
+          opportunityType: opts?.opportunityType || "both",
+          preferredExperience: opts?.preferredExperience || "Fresher / 0-2 yrs",
+          locationPref: opts?.locationPref || "Any / Remote",
+          workMode: opts?.workMode || "any",
+          dailyQuota: opts?.dailyQuota ?? 5,
+          scheduleTimes: opts?.scheduleTimes || ["09:30"],
         },
       ]);
       appendActivity({
@@ -1596,6 +1824,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         detail: `${roleName} → ${resumeFileName}`,
         tone: "success",
       });
+      return { ok: true };
     },
     [appendActivity, envMode, pushToast, session]
   );
@@ -1623,13 +1852,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 : j
             )
           );
+          const resList = await fetchResumesApi(session.accessToken);
+          if (resList.ok && Array.isArray(resList.data?.resumes)) {
+            setResumes(resList.data.resumes);
+          }
           pushToast({
-            title: "PDF Uploaded to Vault (:8003)",
-            detail: `${resumeFileName} saved for matching roles`,
+            title: "PDF Uploaded & Mapped",
+            detail: `${resumeFileName} saved for role`,
             tone: "success",
           });
           return;
         }
+        pushToast({
+          title: "PDF Rejected",
+          detail: res.error || "Invalid PDF file",
+          tone: "warning",
+        });
+        return;
       }
 
       setRoleProfiles((prev) =>
@@ -1656,6 +1895,95 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         detail: `Attached ${resumeFileName} for all matching roles`,
         tone: "success",
       });
+    },
+    [envMode, pushToast, session]
+  );
+
+  const mapRoleToResume = useCallback(
+    async (roleId: string, resumeId: string) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await mapRoleResumeApi(session.accessToken, roleId, resumeId);
+        if (res.ok && res.data?.role) {
+          setRoleProfiles((prev) =>
+            prev.map((rp) => (rp.id === roleId ? res.data!.role : rp))
+          );
+          setInternships((prev) =>
+            prev.map((j) =>
+              j.matchedRoleId === roleId
+                ? { ...j, attachedResumeName: res.data!.role.resumeFileName }
+                : j
+            )
+          );
+          const resList = await fetchResumesApi(session.accessToken);
+          if (resList.ok && Array.isArray(resList.data?.resumes)) {
+            setResumes(resList.data.resumes);
+          }
+          pushToast({
+            title: "Role–Resume Mapped",
+            detail: `Strict attachment set to ${res.data.role.resumeFileName}`,
+            tone: "success",
+          });
+          return { ok: true };
+        }
+        return { ok: false, error: res.error || "Failed to map resume" };
+      }
+      return { ok: false, error: "Not connected to Gateway" };
+    },
+    [envMode, pushToast, session]
+  );
+
+  const updateRoleConfig = useCallback(
+    async (
+      roleId: string,
+      patch: Partial<{
+        roleName: string;
+        enabled: boolean;
+        keywords: string[];
+        requiredSkills: string[];
+        opportunityType: OpportunityType;
+        preferredExperience: string;
+        locationPref: string;
+        workMode: WorkMode;
+        dailyQuota: number;
+        scheduleTimes: string[];
+      }>
+    ) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await updateRoleProfileApi(session.accessToken, roleId, patch);
+        if (res.ok && res.data?.role) {
+          setRoleProfiles((prev) =>
+            prev.map((rp) => (rp.id === roleId ? res.data!.role : rp))
+          );
+          pushToast({
+            title: "Role Settings Updated",
+            detail: `${res.data.role.roleName} configuration saved.`,
+            tone: "success",
+          });
+        }
+      }
+    },
+    [envMode, pushToast, session]
+  );
+
+  const deleteRoleProfile = useCallback(
+    async (roleId: string) => {
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await deleteRoleProfileApi(session.accessToken, roleId);
+        if (res.ok) {
+          setRoleProfiles((prev) => prev.filter((r) => r.id !== roleId));
+          const resList = await fetchResumesApi(session.accessToken);
+          if (resList.ok && Array.isArray(resList.data?.resumes)) {
+            setResumes(resList.data.resumes);
+          }
+          pushToast({
+            title: "Role Removed",
+            detail: "Target role and its mapping were deleted.",
+            tone: "info",
+          });
+        }
+      } else {
+        setRoleProfiles((prev) => prev.filter((r) => r.id !== roleId));
+      }
     },
     [envMode, pushToast, session]
   );
@@ -2391,9 +2719,17 @@ github.com/om-maurya`,
       runRepoScan,
       approveRepoPatch,
       internships,
+      resumes,
       roleProfiles,
+      uploadResume,
+      verifyParsedResume,
+      deleteResume,
+      downloadResumePdf,
       addRoleProfile,
       updateRoleResumeFile,
+      mapRoleToResume,
+      updateRoleConfig,
+      deleteRoleProfile,
       toggleRoleProfile,
       assignJobResume,
       discoverInternships,
@@ -2466,9 +2802,17 @@ github.com/om-maurya`,
       runRepoScan,
       approveRepoPatch,
       internships,
+      resumes,
       roleProfiles,
+      uploadResume,
+      verifyParsedResume,
+      deleteResume,
+      downloadResumePdf,
       addRoleProfile,
       updateRoleResumeFile,
+      mapRoleToResume,
+      updateRoleConfig,
+      deleteRoleProfile,
       toggleRoleProfile,
       assignJobResume,
       discoverInternships,

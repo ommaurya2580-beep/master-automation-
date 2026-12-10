@@ -2,20 +2,24 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
   FileText,
   Globe,
   Loader2,
   Mail,
   Paperclip,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -26,7 +30,12 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from "@/components/ui/primitives";
-import { JobSource } from "@/lib/types";
+import {
+  JobSource,
+  OpportunityType,
+  ResumeVaultItem,
+  WorkMode,
+} from "@/lib/types";
 
 const CRAWLER_SOURCES = [
   "Official Career Sites",
@@ -63,9 +72,16 @@ function formatRunTimestamp(iso: string): string {
 export default function InternshipsStudioPage() {
   const {
     internships,
+    resumes,
     roleProfiles,
+    uploadResume,
+    verifyParsedResume,
+    deleteResume,
+    downloadResumePdf,
     addRoleProfile,
     updateRoleResumeFile,
+    mapRoleToResume,
+    deleteRoleProfile,
     toggleRoleProfile,
     assignJobResume,
     discoverInternships,
@@ -93,6 +109,23 @@ export default function InternshipsStudioPage() {
   const [selectedId, setSelectedId] = useState<string>(internships[0]?.id ?? "");
   const [activeTab, setActiveTab] = useState<"email" | "resume" | "jd">("email");
 
+  // Resume Vault & Profile Verification state (Phase P2)
+  const [uploadingResume, setUploadingResume] = useState(false);
+  const [editingProfileResumeId, setEditingProfileResumeId] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileDraft, setProfileDraft] = useState({
+    candidateName: "",
+    email: "",
+    phone: "",
+    githubUrl: "",
+    linkedinUrl: "",
+    portfolioUrl: "",
+    skillsText: "",
+    educationText: "",
+    experienceText: "",
+    rawSummary: "",
+  });
+
   // Gmail Sender connection state (Phase M1)
   const [showSmtpForm, setShowSmtpForm] = useState(false);
   const [gmailEmailInput, setGmailEmailInput] = useState("");
@@ -108,6 +141,13 @@ export default function InternshipsStudioPage() {
   const [showAddRole, setShowAddRole] = useState(false);
   const [newRoleName, setNewRoleName] = useState("");
   const [newRoleKeywords, setNewRoleKeywords] = useState("");
+  const [newRoleOppType, setNewRoleOppType] = useState<OpportunityType>("both");
+  const [newRoleWorkMode, setNewRoleWorkMode] = useState<WorkMode>("any");
+  const [newRoleExp, setNewRoleExp] = useState("Fresher / 0-2 yrs");
+  const [newRoleLocation, setNewRoleLocation] = useState("Any / Remote");
+  const [newRoleDailyQuota, setNewRoleDailyQuota] = useState(5);
+  const [newRoleScheduleTime, setNewRoleScheduleTime] = useState("09:30");
+  const [selectedVaultResumeId, setSelectedVaultResumeId] = useState("");
   const [newResumeName, setNewResumeName] = useState("");
   const [newResumeSizeKb, setNewResumeSizeKb] = useState(140);
   const [newResumeBase64, setNewResumeBase64] = useState<string | undefined>(undefined);
@@ -150,25 +190,105 @@ export default function InternshipsStudioPage() {
     [internships]
   );
 
-  const handleCreateRole = (e: React.FormEvent) => {
+  const openVerifyEditor = (resItem: ResumeVaultItem) => {
+    const p = resItem.parsedProfile;
+    setEditingProfileResumeId(resItem.id);
+    setProfileDraft({
+      candidateName: p?.candidateName || "",
+      email: p?.email || "",
+      phone: p?.phone || "",
+      githubUrl: p?.githubUrl || "",
+      linkedinUrl: p?.linkedinUrl || "",
+      portfolioUrl: p?.portfolioUrl || "",
+      skillsText: (p?.skills || []).join(", "),
+      educationText: (p?.education || []).join("\n"),
+      experienceText: (p?.experience || []).join("\n"),
+      rawSummary: p?.rawSummary || "",
+    });
+  };
+
+  const handleVaultPdfUpload = async (file: File, existingResumeId?: string) => {
+    if (file.size > 5 * 1024 * 1024) {
+      return;
+    }
+    setUploadingResume(true);
+    try {
+      const b64 = await readFileAsBase64(file);
+      const res = await uploadResume(file.name, b64, existingResumeId);
+      if (res.ok && res.resume) {
+        openVerifyEditor(res.resume);
+      }
+    } finally {
+      setUploadingResume(false);
+    }
+  };
+
+  const handleSaveVerifiedProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProfileResumeId) return;
+    setSavingProfile(true);
+    try {
+      const res = await verifyParsedResume(editingProfileResumeId, {
+        candidateName: profileDraft.candidateName.trim(),
+        email: profileDraft.email.trim(),
+        phone: profileDraft.phone.trim(),
+        githubUrl: profileDraft.githubUrl.trim(),
+        linkedinUrl: profileDraft.linkedinUrl.trim(),
+        portfolioUrl: profileDraft.portfolioUrl.trim(),
+        skills: profileDraft.skillsText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        education: profileDraft.educationText
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        experience: profileDraft.experienceText
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        rawSummary: profileDraft.rawSummary.trim(),
+        verifiedByUser: true,
+      });
+      if (res.ok) {
+        setEditingProfileResumeId(null);
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleCreateRole = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRoleName.trim()) return;
     const keywords = newRoleKeywords
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
+    const vaultItem = resumes.find((r) => r.id === selectedVaultResumeId);
     const fileName =
+      vaultItem?.fileName ||
       newResumeName.trim() ||
       `Om_Maurya_${newRoleName.trim().replace(/[^a-zA-Z0-9]+/g, "_")}.pdf`;
-    addRoleProfile(
+    await addRoleProfile(
       newRoleName.trim(),
       keywords.length > 0 ? keywords : ["Internship", "Engineering"],
       fileName,
-      newResumeSizeKb,
-      newResumeBase64
+      vaultItem ? Math.max(1, Math.round(vaultItem.sizeBytes / 1024)) : newResumeSizeKb,
+      vaultItem ? undefined : newResumeBase64,
+      {
+        resumeId: vaultItem?.id || undefined,
+        opportunityType: newRoleOppType,
+        preferredExperience: newRoleExp.trim() || "Fresher / 0-2 yrs",
+        locationPref: newRoleLocation.trim() || "Any / Remote",
+        workMode: newRoleWorkMode,
+        dailyQuota: Math.max(1, Math.min(50, Number(newRoleDailyQuota) || 5)),
+        scheduleTimes: newRoleScheduleTime ? [newRoleScheduleTime] : ["09:30"],
+      }
     );
     setNewRoleName("");
     setNewRoleKeywords("");
+    setSelectedVaultResumeId("");
     setNewResumeName("");
     setNewResumeBase64(undefined);
     setShowAddRole(false);
@@ -413,15 +533,316 @@ export default function InternshipsStudioPage() {
         )}
       </Panel>
 
-      {/* Step 1: User Role Profiles & Dedicated Resumes */}
+      {/* Step 1A: Multi-Resume PDF Vault & Profile Verification */}
       <Panel className="no-print p-4 space-y-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-line pb-3">
           <div>
             <h2 className="text-[14px] font-semibold text-ink">
-              Target Roles & Dedicated Resume Vault ({roleProfiles.length})
+              PDF Resume Vault &amp; Extracted Profile Verification ({resumes.length})
             </h2>
             <p className="text-[12px] text-muted">
-              Each role carries its own PDF resume. Discovered internships automatically attach the matching role&apos;s resume and tailor the email pitch.
+              Upload multiple PDF resumes (≤ 5 MB, active scripts blocked). Review extracted skills &amp; projects and confirm before AI outreach uses them.
+            </p>
+          </div>
+          <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90">
+            {uploadingResume ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {uploadingResume ? "Parsing PDF..." : "Upload PDF Resume"}
+            <input
+              type="file"
+              accept=".pdf"
+              disabled={uploadingResume}
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) await handleVaultPdfUpload(file);
+              }}
+            />
+          </label>
+        </div>
+
+        {resumes.length === 0 ? (
+          <div className="rounded-md border border-dashed border-line bg-canvas px-4 py-5 text-center text-[12px] text-muted">
+            No PDF resumes uploaded yet. Upload your first PDF resume above or directly while adding a role below.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {resumes.map((resItem) => {
+              const prof = resItem.parsedProfile;
+              const isVerified = Boolean(prof?.verifiedByUser);
+              const conf = prof?.confidenceScore ?? 0;
+              return (
+                <div
+                  key={resItem.id}
+                  className="rounded-md border border-line bg-canvas p-3 space-y-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                        <span className="truncate font-mono text-[12px] font-semibold text-ink">
+                          {resItem.fileName}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+                        <span>v{resItem.version}</span>
+                        <span>·</span>
+                        <span>{Math.max(1, Math.round(resItem.sizeBytes / 1024))} KB</span>
+                        <span>·</span>
+                        <span>Confidence {conf}%</span>
+                      </div>
+                    </div>
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        isVerified
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {isVerified ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : (
+                        <AlertTriangle className="h-3 w-3" />
+                      )}
+                      {isVerified ? "Verified" : "Verify Needed"}
+                    </span>
+                  </div>
+
+                  {prof && (
+                    <div className="rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] text-muted space-y-0.5">
+                      <div className="truncate text-ink font-medium">
+                        {prof.candidateName || "Name not detected"}
+                        {prof.email ? ` · ${prof.email}` : ""}
+                      </div>
+                      <div className="truncate font-mono text-[10px]">
+                        Skills: {prof.skills.length > 0 ? prof.skills.slice(0, 5).join(", ") : "None detected"}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openVerifyEditor(resItem)}
+                      className="inline-flex items-center gap-1 rounded border border-line bg-surface px-2 py-1 text-[10px] font-medium text-ink hover:bg-subtle"
+                    >
+                      <Pencil className="h-2.5 w-2.5" />
+                      {isVerified ? "Edit Profile" : "Verify Extracted Info"}
+                    </button>
+                    <div className="flex items-center gap-1">
+                      <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-line bg-surface px-2 py-1 text-[10px] font-medium text-muted hover:text-ink">
+                        <Upload className="h-2.5 w-2.5" />
+                        v{resItem.version + 1}
+                        <input
+                          type="file"
+                          accept=".pdf"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (f) await handleVaultPdfUpload(f, resItem.id);
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        title="Download PDF"
+                        onClick={() => downloadResumePdf(resItem.id, resItem.fileName)}
+                        className="rounded border border-line bg-surface p-1 text-muted hover:text-ink"
+                      >
+                        <Download className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title={
+                          resItem.mappedRoleIds.length > 0
+                            ? "Mapped to active role — remap role first"
+                            : "Delete unmapped resume"
+                        }
+                        disabled={resItem.mappedRoleIds.length > 0}
+                        onClick={() => deleteResume(resItem.id)}
+                        className="rounded border border-line bg-surface p-1 text-muted hover:text-rose-500 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {editingProfileResumeId && (
+          <form
+            onSubmit={handleSaveVerifiedProfile}
+            className="rounded-md border border-amber-500/40 bg-canvas p-3.5 space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-line pb-2">
+              <div>
+                <h3 className="text-[13px] font-semibold text-ink">
+                  Verify Extracted Candidate Profile
+                </h3>
+                <p className="text-[11px] text-muted">
+                  Confirm or correct extracted resume details. Do not rely on unverified parser guesses in outreach emails.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingProfileResumeId(null)}
+                className="rounded border border-line bg-surface p-1 text-muted hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Full Name
+                </label>
+                <input
+                  value={profileDraft.candidateName}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, candidateName: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Email
+                </label>
+                <input
+                  value={profileDraft.email}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, email: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Phone
+                </label>
+                <input
+                  value={profileDraft.phone}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, phone: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  GitHub URL
+                </label>
+                <input
+                  value={profileDraft.githubUrl}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, githubUrl: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] font-mono text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  LinkedIn URL
+                </label>
+                <input
+                  value={profileDraft.linkedinUrl}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, linkedinUrl: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] font-mono text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Portfolio URL
+                </label>
+                <input
+                  value={profileDraft.portfolioUrl}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, portfolioUrl: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] font-mono text-ink outline-none focus:border-ink"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-medium text-muted">
+                Verified Technical Skills (comma-separated)
+              </label>
+              <input
+                value={profileDraft.skillsText}
+                onChange={(e) =>
+                  setProfileDraft((p) => ({ ...p, skillsText: e.target.value }))
+                }
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Education (one entry per line)
+                </label>
+                <textarea
+                  rows={2}
+                  value={profileDraft.educationText}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, educationText: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted">
+                  Experience Highlights (one entry per line)
+                </label>
+                <textarea
+                  rows={2}
+                  value={profileDraft.experienceText}
+                  onChange={(e) =>
+                    setProfileDraft((p) => ({ ...p, experienceText: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingProfileResumeId(null)}
+                className="rounded border border-line bg-surface px-3 py-1.5 text-[11px] font-medium text-muted hover:text-ink"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="inline-flex items-center gap-1.5 rounded bg-ink px-3 py-1.5 text-[11px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {savingProfile ? "Saving..." : "Confirm & Mark Verified"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Panel>
+
+      {/* Step 1B: User Role Profiles & Strict Role-Resume Mapping */}
+      <Panel className="no-print p-4 space-y-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-line pb-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-ink">
+              Target Roles &amp; Role–Resume Mapping ({roleProfiles.length})
+            </h2>
+            <p className="text-[12px] text-muted">
+              Add unlimited internship or full-time roles and strictly map each role to its dedicated PDF resume, daily cap, and work-mode preferences.
             </p>
           </div>
           <button
@@ -429,7 +850,7 @@ export default function InternshipsStudioPage() {
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
           >
             <Plus className="h-3.5 w-3.5" />
-            Add Role + Resume
+            Add Role + Map Resume
           </button>
         </div>
 
@@ -445,29 +866,121 @@ export default function InternshipsStudioPage() {
               <input
                 value={newRoleName}
                 onChange={(e) => setNewRoleName(e.target.value)}
-                placeholder="e.g. DevOps / Cloud Intern"
+                placeholder="e.g. Backend Developer"
                 required
                 className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
               />
             </div>
             <div className="sm:col-span-4">
               <label className="block text-[11px] font-medium text-muted">
-                Match Keywords (comma-separated)
+                Required Skills / Keywords
               </label>
               <input
                 value={newRoleKeywords}
                 onChange={(e) => setNewRoleKeywords(e.target.value)}
-                placeholder="Docker, Kubernetes, AWS, CI/CD"
+                placeholder="Node.js, PostgreSQL, Redis, Fastify"
                 className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
               />
             </div>
-            <div className="sm:col-span-4 flex flex-col justify-between gap-2">
+            <div className="sm:col-span-2">
               <label className="block text-[11px] font-medium text-muted">
-                Upload Role Resume (.pdf)
+                Role Type
               </label>
-              <div className="flex items-center gap-2">
+              <select
+                value={newRoleOppType}
+                onChange={(e) => setNewRoleOppType(e.target.value as OpportunityType)}
+                className="mt-1 w-full rounded border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              >
+                <option value="both">Both</option>
+                <option value="internship">Internship</option>
+                <option value="fulltime">Full-Time</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-medium text-muted">
+                Work Mode
+              </label>
+              <select
+                value={newRoleWorkMode}
+                onChange={(e) => setNewRoleWorkMode(e.target.value as WorkMode)}
+                className="mt-1 w-full rounded border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              >
+                <option value="any">Any</option>
+                <option value="remote">Remote</option>
+                <option value="hybrid">Hybrid</option>
+                <option value="onsite">On-site</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-[11px] font-medium text-muted">
+                Experience
+              </label>
+              <input
+                value={newRoleExp}
+                onChange={(e) => setNewRoleExp(e.target.value)}
+                placeholder="Fresher / 0-2 yrs"
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-[11px] font-medium text-muted">
+                Location Preference
+              </label>
+              <input
+                value={newRoleLocation}
+                onChange={(e) => setNewRoleLocation(e.target.value)}
+                placeholder="Bengaluru / Remote"
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-medium text-muted">
+                Daily Limit
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={newRoleDailyQuota}
+                onChange={(e) => setNewRoleDailyQuota(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <label className="block text-[11px] font-medium text-muted">
+                Role Schedule Time
+              </label>
+              <input
+                type="time"
+                value={newRoleScheduleTime}
+                onChange={(e) => setNewRoleScheduleTime(e.target.value)}
+                className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+              />
+            </div>
+            <div className="sm:col-span-12 flex flex-col gap-2 sm:flex-row sm:items-end">
+              {resumes.length > 0 && (
+                <div className="sm:w-72">
+                  <label className="block text-[11px] font-medium text-muted">
+                    Select Resume from Vault (or upload new)
+                  </label>
+                  <select
+                    value={selectedVaultResumeId}
+                    onChange={(e) => setSelectedVaultResumeId(e.target.value)}
+                    className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-ink"
+                  >
+                    <option value="">-- Upload new PDF below --</option>
+                    {resumes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.fileName} (v{r.version}
+                        {r.parsedProfile?.verifiedByUser ? " · Verified" : ""})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {!selectedVaultResumeId && (
                 <label className="flex-1 cursor-pointer truncate rounded border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-muted hover:text-ink">
-                  {newResumeName || "Choose PDF file..."}
+                  {newResumeName || "Choose Role Resume (.pdf ≤ 5 MB)..."}
                   <input
                     type="file"
                     accept=".pdf"
@@ -483,13 +996,13 @@ export default function InternshipsStudioPage() {
                     }}
                   />
                 </label>
-                <button
-                  type="submit"
-                  className="shrink-0 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
-                >
-                  Save Role
-                </button>
-              </div>
+              )}
+              <button
+                type="submit"
+                className="shrink-0 rounded bg-ink px-3.5 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
+              >
+                Save &amp; Map Role
+              </button>
             </div>
           </form>
         )}
@@ -502,19 +1015,60 @@ export default function InternshipsStudioPage() {
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] font-semibold text-ink">
-                    {rp.roleName}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[13px] font-semibold text-ink">
+                      {rp.roleName}
+                    </span>
+                    <span className="rounded bg-subtle px-1.5 py-0.5 font-mono text-[9px] uppercase text-muted">
+                      {rp.opportunityType || "both"} · {rp.workMode || "any"}
+                    </span>
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[11px] text-muted">
-                    {rp.keywords.slice(0, 4).join(" · ")}
+                    {(rp.requiredSkills || rp.keywords).slice(0, 4).join(" · ")}
                   </div>
                 </div>
-                <ToggleSwitch
-                  checked={rp.enabled}
-                  onChange={() => toggleRoleProfile(rp.id)}
-                  label={`Toggle ${rp.roleName}`}
-                />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <ToggleSwitch
+                    checked={rp.enabled}
+                    onChange={() => toggleRoleProfile(rp.id)}
+                    label={`Toggle ${rp.roleName}`}
+                  />
+                  <button
+                    type="button"
+                    title="Delete Role"
+                    onClick={() => deleteRoleProfile(rp.id)}
+                    className="rounded border border-line bg-surface p-1 text-muted hover:text-rose-500"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
+
+              {resumes.length > 0 && (
+                <div className="space-y-1">
+                  <label className="block font-mono text-[10px] text-muted">
+                    Strict Mapped Resume
+                  </label>
+                  <select
+                    value={rp.mappedResumeId || ""}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        void mapRoleToResume(rp.id, e.target.value);
+                      }
+                    }}
+                    className="w-full rounded border border-line bg-surface px-2 py-1 font-mono text-[11px] text-ink outline-none focus:border-ink"
+                  >
+                    {!rp.mappedResumeId && (
+                      <option value="">{rp.resumeFileName} (inline)</option>
+                    )}
+                    {resumes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.fileName} (v{r.version})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="flex items-center justify-between gap-2 rounded border border-line bg-surface px-2.5 py-1.5">
                 <div className="flex items-center gap-1.5 min-w-0">
@@ -532,6 +1086,7 @@ export default function InternshipsStudioPage() {
                     className="hidden"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = "";
                       if (file) {
                         const b64 = await readFileAsBase64(file);
                         updateRoleResumeFile(
@@ -545,9 +1100,14 @@ export default function InternshipsStudioPage() {
                   />
                 </label>
               </div>
-              <div className="flex items-center justify-between font-mono text-[10px] text-muted">
-                <span>{rp.resumeSizeKb} KB PDF</span>
-                <span>{rp.resumeUpdatedAt}</span>
+              <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-muted">
+                <span>
+                  {rp.resumeSizeKb} KB · {rp.dailyQuota ?? 5}/day ·{" "}
+                  {(rp.scheduleTimes || ["09:30"]).join(",")}
+                </span>
+                <span>
+                  {rp.preferredExperience || "0-2 yrs"} · {rp.locationPref || "Remote"}
+                </span>
               </div>
             </div>
           ))}

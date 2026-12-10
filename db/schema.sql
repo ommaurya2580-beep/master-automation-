@@ -218,3 +218,60 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
   ON audit_logs (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS resumes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL,
+  sha256_hash TEXT NOT NULL,
+  storage_driver TEXT NOT NULL DEFAULT 'pg',
+  storage_key TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+  pdf_bytes BYTEA,
+  version INTEGER NOT NULL DEFAULT 1,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_resumes_user_created
+  ON resumes (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS parsed_profiles (
+  id TEXT PRIMARY KEY,
+  resume_id TEXT NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  candidate_name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  education JSONB NOT NULL DEFAULT '[]'::jsonb,
+  skills JSONB NOT NULL DEFAULT '[]'::jsonb,
+  experience JSONB NOT NULL DEFAULT '[]'::jsonb,
+  projects JSONB NOT NULL DEFAULT '[]'::jsonb,
+  github_url TEXT NOT NULL DEFAULT '',
+  linkedin_url TEXT NOT NULL DEFAULT '',
+  portfolio_url TEXT NOT NULL DEFAULT '',
+  raw_summary TEXT NOT NULL DEFAULT '',
+  confidence_score INTEGER NOT NULL DEFAULT 0,
+  verified_by_user BOOLEAN NOT NULL DEFAULT FALSE,
+  verified_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (resume_id)
+);
+
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS required_skills JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS preferred_experience TEXT NOT NULL DEFAULT 'Fresher / 0-2 yrs';
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS location_pref TEXT NOT NULL DEFAULT 'Any / Remote';
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'any';
+
+CREATE TABLE IF NOT EXISTS role_resume_mapping (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role_id TEXT NOT NULL,
+  resume_id TEXT NOT NULL REFERENCES resumes(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, role_id),
+  FOREIGN KEY (user_id, role_id) REFERENCES role_profiles(user_id, id) ON DELETE CASCADE
+);

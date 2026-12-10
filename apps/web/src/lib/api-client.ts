@@ -6,9 +6,13 @@ import {
   MailAutomationSettings,
   MailRun,
   ManagedRepo,
+  OpportunityType,
+  ParsedResumeProfile,
+  ResumeVaultItem,
   RoleResumeProfile,
   ServiceHealth,
   VaultCredential,
+  WorkMode,
 } from "./types";
 
 function getGatewayUrl(): string {
@@ -311,6 +315,69 @@ export function fetchGitHubRuns(token: string) {
   );
 }
 
+export function fetchResumesApi(token: string) {
+  return gatewayRequest<{ resumes: ResumeVaultItem[] }>("/api/v1/jobs/resumes", {
+    token,
+  });
+}
+
+export function uploadResumeApi(
+  token: string,
+  payload: { resumeId?: string; fileName: string; pdfBase64: string }
+) {
+  return gatewayRequest<{
+    resume: ResumeVaultItem;
+    parsedProfile: ParsedResumeProfile;
+  }>("/api/v1/jobs/resumes/upload", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyResumeProfileApi(
+  token: string,
+  resumeId: string,
+  patch: Partial<ParsedResumeProfile> & { verifiedByUser?: boolean }
+) {
+  return gatewayRequest<{ parsedProfile: ParsedResumeProfile }>(
+    `/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}/verify-profile`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function deleteResumeApi(token: string, resumeId: string) {
+  return gatewayRequest<{ ok: boolean }>(
+    `/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}`,
+    {
+      method: "DELETE",
+      token,
+    }
+  );
+}
+
+export async function downloadResumeBlobApi(
+  token: string,
+  resumeId: string
+): Promise<{ ok: boolean; blob?: Blob; error?: string }> {
+  try {
+    const res = await fetch(
+      `${getGatewayUrl()}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}/download`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+    );
+    if (!res.ok) {
+      return { ok: false, error: `Download failed (${res.status})` };
+    }
+    return { ok: true, blob: await res.blob() };
+  } catch {
+    return { ok: false, error: "Network error downloading resume PDF" };
+  }
+}
+
 export function fetchRoleProfiles(token: string) {
   return gatewayRequest<{ roles: RoleResumeProfile[] }>("/api/v1/jobs/roles", {
     token,
@@ -322,8 +389,16 @@ export function createRoleProfileApi(
   payload: {
     roleName: string;
     keywords: string[];
+    requiredSkills?: string[];
+    resumeId?: string;
     resumeFileName: string;
     pdfBase64?: string;
+    opportunityType?: OpportunityType;
+    preferredExperience?: string;
+    locationPref?: string;
+    workMode?: WorkMode;
+    dailyQuota?: number;
+    scheduleTimes?: string[];
   }
 ) {
   return gatewayRequest<{ role: RoleResumeProfile }>("/api/v1/jobs/roles", {
@@ -344,6 +419,57 @@ export function uploadRoleResumeApi(
       method: "POST",
       token,
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function mapRoleResumeApi(
+  token: string,
+  roleId: string,
+  resumeId: string
+) {
+  return gatewayRequest<{ role: RoleResumeProfile }>(
+    `/api/v1/jobs/roles/${encodeURIComponent(roleId)}/resume-map`,
+    {
+      method: "PUT",
+      token,
+      body: JSON.stringify({ resumeId }),
+    }
+  );
+}
+
+export function updateRoleProfileApi(
+  token: string,
+  roleId: string,
+  patch: Partial<{
+    roleName: string;
+    enabled: boolean;
+    keywords: string[];
+    requiredSkills: string[];
+    opportunityType: OpportunityType;
+    preferredExperience: string;
+    locationPref: string;
+    workMode: WorkMode;
+    dailyQuota: number;
+    scheduleTimes: string[];
+  }>
+) {
+  return gatewayRequest<{ role: RoleResumeProfile }>(
+    `/api/v1/jobs/roles/${encodeURIComponent(roleId)}`,
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function deleteRoleProfileApi(token: string, roleId: string) {
+  return gatewayRequest<{ ok: boolean }>(
+    `/api/v1/jobs/roles/${encodeURIComponent(roleId)}`,
+    {
+      method: "DELETE",
+      token,
     }
   );
 }

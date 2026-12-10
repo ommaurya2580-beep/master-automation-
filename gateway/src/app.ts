@@ -236,6 +236,18 @@ async function proxyRequest(
     if (location) {
       reply.header("location", location);
     }
+    const contentDisposition = res.headers.get("content-disposition");
+    if (contentDisposition) {
+      reply.header("content-disposition", contentDisposition);
+    }
+    if (
+      contentType.includes("application/pdf") ||
+      contentType.includes("application/octet-stream")
+    ) {
+      const bin = Buffer.from(await res.arrayBuffer());
+      reply.header("content-type", contentType);
+      return reply.code(res.status).send(bin);
+    }
     const text = await res.text();
     if (contentType.includes("application/json")) {
       try {
@@ -257,7 +269,7 @@ async function proxyRequest(
 }
 
 export function buildGatewayApp(): FastifyInstance {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
 
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",

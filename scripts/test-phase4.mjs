@@ -347,7 +347,201 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
     process.env.GOOGLE_CLIENT_SECRET = prevGoogleSecret;
   }
 
-  // 8. Health check sees jobs-resume-mailer healthy
+  // 8. Phase P2: Normalized Multiple Resumes + PDF Validation/Extraction + Role Mapping + User Isolation
+  const badMagicRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      fileName: "not-a-pdf.pdf",
+      pdfBase64: Buffer.from("<html><script>alert(1)</script></html>").toString("base64"),
+    }),
+  });
+  assert.equal(badMagicRes.status, 400);
+
+  const maliciousPdfRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      fileName: "exploit.pdf",
+      pdfBase64: Buffer.from(
+        "%PDF-1.4\n1 0 obj << /OpenAction 2 0 R /JavaScript (app.alert(1)) >> endobj\n%%EOF"
+      ).toString("base64"),
+    }),
+  });
+  assert.equal(maliciousPdfRes.status, 400);
+
+  const sampleText =
+    "Om Maurya\\nom.dev@example.com | +91 9876543210\\n" +
+    "Skills: React, Node.js, PostgreSQL, Docker, TypeScript\\n" +
+    "Education: B.Tech Computer Science 2026\\n" +
+    "https://github.com/ommaurya-dev https://linkedin.com/in/ommaurya";
+  const pdfStream = `BT /F1 12 Tf 50 750 Td (${sampleText}) Tj ET`;
+  const validPdf = Buffer.from(
+    `%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n` +
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n` +
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n` +
+      `4 0 obj << /Length ${pdfStream.length} >> stream\n${pdfStream}\nendstream endobj\n%%EOF`,
+    "utf8"
+  );
+
+  const uploadRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      fileName: "Backend_CV_Master.pdf",
+      pdfBase64: validPdf.toString("base64"),
+    }),
+  });
+  assert.equal(uploadRes.status, 201);
+  const uploaded = await uploadRes.json();
+  assert.equal(uploaded.resume.version, 1);
+  assert.equal(uploaded.parsedProfile.verifiedByUser, false);
+  assert.ok(uploaded.parsedProfile.confidenceScore > 0);
+  assert.ok(uploaded.parsedProfile.skills.includes("React"));
+  assert.ok(uploaded.parsedProfile.githubUrl.includes("github.com/ommaurya-dev"));
+
+  const resumeId = uploaded.resume.id;
+
+  // Version increment on re-upload
+  const reuploadRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      resumeId,
+      fileName: "Backend_CV_Master_v2.pdf",
+      pdfBase64: validPdf.toString("base64"),
+    }),
+  });
+  assert.equal(reuploadRes.status, 201);
+  const reuploaded = await reuploadRes.json();
+  assert.equal(reuploaded.resume.id, resumeId);
+  assert.equal(reuploaded.resume.version, 2);
+
+  // User verifies & corrects parsed profile
+  const verifyProfRes = await fetch(
+    `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}/verify-profile`,
+    {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        candidateName: "Om Maurya Verified",
+        skills: ["Node.js", "PostgreSQL", "Fastify", "Docker"],
+        verifiedByUser: true,
+      }),
+    }
+  );
+  assert.equal(verifyProfRes.status, 200);
+  const verifiedProfJson = await verifyProfRes.json();
+  assert.equal(verifiedProfJson.parsedProfile.verifiedByUser, true);
+  assert.equal(verifiedProfJson.parsedProfile.candidateName, "Om Maurya Verified");
+
+  // Binary PDF download through gateway preserves %PDF- header
+  const dlRes = await fetch(
+    `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}/download`,
+    { headers: { authorization: `Bearer ${accessToken}` } }
+  );
+  assert.equal(dlRes.status, 200);
+  assert.ok((dlRes.headers.get("content-type") || "").includes("application/pdf"));
+  const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+  assert.ok(dlBuf.subarray(0, 5).toString("utf8") === "%PDF-");
+
+  // Create mapped role with extended preferences & strict resume mapping
+  const mappedRoleCreateRes = await fetch(`${gwBase}/api/v1/jobs/roles`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      roleName: "Backend Fastify Engineer",
+      requiredSkills: ["Node.js", "PostgreSQL", "Fastify"],
+      opportunityType: "fulltime",
+      preferredExperience: "1-2 yrs",
+      locationPref: "Bengaluru / Remote",
+      workMode: "remote",
+      dailyQuota: 7,
+      scheduleTimes: ["10:00"],
+      resumeId,
+    }),
+  });
+  assert.equal(mappedRoleCreateRes.status, 201);
+  const mappedRoleJson = await mappedRoleCreateRes.json();
+  assert.equal(mappedRoleJson.role.mappedResumeId, resumeId);
+  assert.equal(mappedRoleJson.role.opportunityType, "fulltime");
+  assert.equal(mappedRoleJson.role.workMode, "remote");
+  assert.equal(mappedRoleJson.role.dailyQuota, 7);
+
+  // Mapped resume cannot be deleted (ON DELETE RESTRICT -> 409)
+  const conflictDelRes = await fetch(
+    `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}`,
+    {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${accessToken}` },
+    }
+  );
+  assert.equal(conflictDelRes.status, 409);
+
+  // User data isolation: User B cannot access/download/verify/delete User A's resume
+  const regB = await fetch(`${gwBase}/api/v1/auth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      email: "userb-isolation@cadence.dev",
+      password: "Password123!",
+      name: "User B",
+    }),
+  });
+  assert.equal(regB.status, 201);
+  const { accessToken: tokenB } = await regB.json();
+
+  const bList = await (
+    await fetch(`${gwBase}/api/v1/jobs/resumes`, {
+      headers: { authorization: `Bearer ${tokenB}` },
+    })
+  ).json();
+  assert.equal(bList.resumes.length, 0);
+
+  const bDownload = await fetch(
+    `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}/download`,
+    { headers: { authorization: `Bearer ${tokenB}` } }
+  );
+  assert.equal(bDownload.status, 404);
+
+  // Delete role then unmapped resume deletion succeeds
+  const delRoleRes = await fetch(
+    `${gwBase}/api/v1/jobs/roles/${encodeURIComponent(mappedRoleJson.role.id)}`,
+    {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${accessToken}` },
+    }
+  );
+  assert.equal(delRoleRes.status, 200);
+
+  const okDelRes = await fetch(
+    `${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resumeId)}`,
+    {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${accessToken}` },
+    }
+  );
+  assert.equal(okDelRes.status, 200);
+
+  // 9. Health check sees jobs-resume-mailer healthy
   const healthRes = await fetch(`${gwBase}/api/v1/gateway/health`);
   assert.equal(healthRes.status, 200);
   const healthData = await healthRes.json();

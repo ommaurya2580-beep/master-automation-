@@ -9,8 +9,19 @@ import {
   type MailRunRecord,
   type OAuthTokenMetaRecord,
   type OpportunityRecord,
+  type OpportunityType,
+  type ParsedProfileRecord,
+  type ResumeRecord,
+  type RoleResumeMappingRecord,
   type RoleResumeRecord,
+  type WorkMode,
 } from "./store.js";
+import type { StructuredResumeProfile } from "./pdf-parser.js";
+import {
+  loadResumeBlob,
+  removeResumeBlob,
+  storeResumeBlob,
+} from "./storage.js";
 
 const { Pool } = pg;
 
@@ -18,8 +29,14 @@ export interface RoleWithBuffer extends RoleResumeRecord {
   pdfBuffer?: Buffer;
 }
 
+export interface ResumeWithDetails extends ResumeRecord {
+  parsedProfile: ParsedProfileRecord | null;
+  mappedRoleIds: string[];
+}
+
 export interface IJobsMailRepo {
   readonly outboxDir: string;
+  readonly resumesDir: string;
   listRoles(userId: string): Promise<RoleWithBuffer[]>;
   saveRoleWithPdf(params: {
     userId: string;
@@ -28,12 +45,54 @@ export interface IJobsMailRepo {
     keywords: string[];
     resumeFileName: string;
     pdfBase64?: string;
+    opportunityType?: OpportunityType;
+    preferredExperience?: string;
+    locationPref?: string;
+    workMode?: WorkMode;
+    dailyQuota?: number;
+    scheduleTimes?: string[];
   }): Promise<RoleWithBuffer>;
   updateRole(
     userId: string,
     roleId: string,
     patch: Partial<RoleResumeRecord>
   ): Promise<RoleWithBuffer | null>;
+  deleteRole(userId: string, roleId: string): Promise<boolean>;
+  listResumes(userId: string): Promise<ResumeWithDetails[]>;
+  getResumeWithBuffer(
+    userId: string,
+    resumeId: string
+  ): Promise<{
+    resume: ResumeRecord;
+    parsedProfile: ParsedProfileRecord | null;
+    pdfBuffer?: Buffer;
+  } | null>;
+  saveNormalizedResume(params: {
+    userId: string;
+    resumeId?: string;
+    fileName: string;
+    sha256Hash: string;
+    buffer: Buffer;
+    parsedProfile: StructuredResumeProfile;
+  }): Promise<{ resume: ResumeRecord; parsedProfile: ParsedProfileRecord }>;
+  verifyParsedProfile(
+    userId: string,
+    resumeId: string,
+    patch: Partial<StructuredResumeProfile> & { verifiedByUser?: boolean }
+  ): Promise<ParsedProfileRecord | null>;
+  mapRoleToResume(
+    userId: string,
+    roleId: string,
+    resumeId: string
+  ): Promise<{ mapping: RoleResumeMappingRecord; role: RoleWithBuffer } | null>;
+  deleteResume(
+    userId: string,
+    resumeId: string
+  ): Promise<{ ok: true; deleted: ResumeRecord } | { ok: false; conflict?: boolean; error: string }>;
+  getResumeBufferForRole(
+    userId: string,
+    roleId: string
+  ): Promise<{ fileName: string; buffer: Buffer } | null>;
   listOpportunities(userId: string): Promise<OpportunityRecord[]>;
   addOpportunities(items: OpportunityRecord[]): Promise<void>;
   findOpportunity(
@@ -101,6 +160,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
     const jsonStore = new JobsMailStore(dataDir);
     return {
       outboxDir: jsonStore.outboxDir,
+      resumesDir: jsonStore.resumesDir,
       async listRoles(userId) {
         return jsonStore.listRoles(userId).map((r) => ({
           ...r,
@@ -122,6 +182,101 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       },
       async updateRole(userId, roleId, patch) {
         return jsonStore.updateRole(userId, roleId, patch);
+      },
+      async deleteRole(userId, roleId) {
+        return jsonStore.deleteRole(userId, roleId);
+      },
+      async listResumes(userId) {
+        return jsonStore.listResumes(userId);
+      },
+      async getResumeWithBuffer(userId, resumeId) {
+        const resRecord = jsonStore.getResumeRecord(userId, resumeId);
+        if (!resRecord) return null;
+        const details = jsonStore.listResumes(userId).find((r) => r.id === resumeId);
+        const pdfBuffer = await loadResumeBlob({
+          storageDriver: resRecord.storageDriver,
+          storageKey: resRecord.storageKey,
+        });
+        return {
+          resume: resRecord,
+          parsedProfile: details?.parsedProfile || null,
+          pdfBuffer,
+        };
+      },
+      async saveNormalizedResume(params) {
+        const existing = params.resumeId
+          ? jsonStore.getResumeRecord(params.userId, params.resumeId)
+          : null;
+        const resumeId =
+          existing?.id ||
+          params.resumeId ||
+          `res-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const version = existing ? existing.version + 1 : 1;
+        const stored = await storeResumeBlob({
+          hasPostgres: false,
+          resumesDir: jsonStore.resumesDir,
+          userId: params.userId,
+          resumeId,
+          version,
+          buffer: params.buffer,
+        });
+        return jsonStore.saveNormalizedResume({
+          userId: params.userId,
+          resumeId,
+          fileName: params.fileName,
+          sha256Hash: params.sha256Hash,
+          storageDriver: stored.storageDriver,
+          storageKey: stored.storageKey,
+          sizeBytes: params.buffer.length,
+          parsedProfile: params.parsedProfile,
+        });
+      },
+      async verifyParsedProfile(userId, resumeId, patch) {
+        return jsonStore.verifyParsedProfile(userId, resumeId, patch);
+      },
+      async mapRoleToResume(userId, roleId, resumeId) {
+        const mapped = jsonStore.mapRoleToResume(userId, roleId, resumeId);
+        if (!mapped) return null;
+        const resDetails = await this.getResumeWithBuffer(userId, resumeId);
+        return {
+          mapping: mapped.mapping,
+          role: {
+            ...mapped.role,
+            parsedProfile: resDetails?.parsedProfile || mapped.role.parsedProfile || null,
+            pdfBuffer: resDetails?.pdfBuffer,
+          },
+        };
+      },
+      async deleteResume(userId, resumeId) {
+        const result = jsonStore.deleteResume(userId, resumeId);
+        if (result.ok) {
+          await removeResumeBlob({
+            storageDriver: result.deleted.storageDriver,
+            storageKey: result.deleted.storageKey,
+          });
+        }
+        return result;
+      },
+      async getResumeBufferForRole(userId, roleId) {
+        const mappings = jsonStore.listRoleMappings(userId);
+        const mapRec = mappings.find((m) => m.roleId === roleId);
+        if (mapRec) {
+          const item = await this.getResumeWithBuffer(userId, mapRec.resumeId);
+          if (item?.pdfBuffer) {
+            return {
+              fileName: item.resume.fileName,
+              buffer: item.pdfBuffer,
+            };
+          }
+        }
+        const role = jsonStore.listRoles(userId).find((r) => r.id === roleId);
+        if (role?.resumePath && fs.existsSync(role.resumePath)) {
+          return {
+            fileName: role.resumeFileName,
+            buffer: fs.readFileSync(role.resumePath),
+          };
+        }
+        return null;
       },
       async listOpportunities(userId) {
         return jsonStore.listOpportunities(userId);
@@ -172,8 +327,16 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
   }
 
   const outboxDir = path.join(dataDir, "outbox");
-  if (!fs.existsSync(outboxDir)) {
-    fs.mkdirSync(outboxDir, { recursive: true });
+  const resumesDir = path.join(dataDir, "resumes");
+  try {
+    if (!fs.existsSync(outboxDir)) {
+      fs.mkdirSync(outboxDir, { recursive: true });
+    }
+    if (!fs.existsSync(resumesDir)) {
+      fs.mkdirSync(resumesDir, { recursive: true });
+    }
+  } catch {
+    // Vercel serverless filesystem outside /tmp can be read-only when PG/S3 handles blobs
   }
 
   let safeConn = databaseUrl;
@@ -325,6 +488,57 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created ON audit_logs (user_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS resumes (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        file_name TEXT NOT NULL,
+        sha256_hash TEXT NOT NULL,
+        storage_driver TEXT NOT NULL DEFAULT 'pg',
+        storage_key TEXT NOT NULL DEFAULT '',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+        pdf_bytes BYTEA,
+        version INTEGER NOT NULL DEFAULT 1,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_resumes_user_created ON resumes (user_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS parsed_profiles (
+        id TEXT PRIMARY KEY,
+        resume_id TEXT NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        candidate_name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        education JSONB NOT NULL DEFAULT '[]'::jsonb,
+        skills JSONB NOT NULL DEFAULT '[]'::jsonb,
+        experience JSONB NOT NULL DEFAULT '[]'::jsonb,
+        projects JSONB NOT NULL DEFAULT '[]'::jsonb,
+        github_url TEXT NOT NULL DEFAULT '',
+        linkedin_url TEXT NOT NULL DEFAULT '',
+        portfolio_url TEXT NOT NULL DEFAULT '',
+        raw_summary TEXT NOT NULL DEFAULT '',
+        confidence_score INTEGER NOT NULL DEFAULT 0,
+        verified_by_user BOOLEAN NOT NULL DEFAULT FALSE,
+        verified_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (resume_id)
+      );
+      ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS required_skills JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS preferred_experience TEXT NOT NULL DEFAULT 'Fresher / 0-2 yrs';
+      ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS location_pref TEXT NOT NULL DEFAULT 'Any / Remote';
+      ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'any';
+      CREATE TABLE IF NOT EXISTS role_resume_mapping (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role_id TEXT NOT NULL,
+        resume_id TEXT NOT NULL REFERENCES resumes(id) ON DELETE RESTRICT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, role_id),
+        FOREIGN KEY (user_id, role_id) REFERENCES role_profiles(user_id, id) ON DELETE CASCADE
+      );
     `)
         .then(() => undefined)
         .catch((err) => {
@@ -335,17 +549,83 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
     return initPromise;
   }
 
+  function mapResumeRow(row: Record<string, unknown>): ResumeRecord {
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      fileName: String(row.file_name),
+      sha256Hash: String(row.sha256_hash),
+      storageDriver: (String(row.storage_driver || "pg") as ResumeRecord["storageDriver"]),
+      storageKey: String(row.storage_key || ""),
+      sizeBytes: Number(row.size_bytes || 0),
+      mimeType: String(row.mime_type || "application/pdf"),
+      version: Number(row.version || 1),
+      isActive: Boolean(row.is_active ?? true),
+      createdAt: row.created_at
+        ? new Date(row.created_at as string | Date).toISOString()
+        : new Date().toISOString(),
+      updatedAt: row.updated_at
+        ? new Date(row.updated_at as string | Date).toISOString()
+        : new Date().toISOString(),
+    };
+  }
+
+  function mapParsedProfileRow(row: Record<string, unknown>): ParsedProfileRecord {
+    return {
+      id: String(row.id),
+      resumeId: String(row.resume_id),
+      userId: String(row.user_id),
+      candidateName: String(row.candidate_name || ""),
+      email: String(row.email || ""),
+      phone: String(row.phone || ""),
+      education: Array.isArray(row.education) ? (row.education as string[]) : [],
+      skills: Array.isArray(row.skills) ? (row.skills as string[]) : [],
+      experience: Array.isArray(row.experience) ? (row.experience as string[]) : [],
+      projects: Array.isArray(row.projects)
+        ? (row.projects as StructuredResumeProfile["projects"])
+        : [],
+      githubUrl: String(row.github_url || ""),
+      linkedinUrl: String(row.linkedin_url || ""),
+      portfolioUrl: String(row.portfolio_url || ""),
+      rawSummary: String(row.raw_summary || ""),
+      confidenceScore: Number(row.confidence_score || 0),
+      verifiedByUser: Boolean(row.verified_by_user),
+      verifiedAt: row.verified_at
+        ? new Date(row.verified_at as string | Date).toISOString()
+        : null,
+      updatedAt: row.updated_at
+        ? new Date(row.updated_at as string | Date).toISOString()
+        : new Date().toISOString(),
+    };
+  }
+
   function mapRoleRow(row: Record<string, unknown>): RoleWithBuffer {
+    const keywords = Array.isArray(row.keywords) ? (row.keywords as string[]) : [];
+    const reqSkills =
+      Array.isArray(row.required_skills) && (row.required_skills as string[]).length > 0
+        ? (row.required_skills as string[])
+        : keywords;
     return {
       id: String(row.id),
       userId: String(row.user_id),
       roleName: String(row.role_name),
-      keywords: (row.keywords as string[]) || [],
+      keywords,
+      requiredSkills: reqSkills,
       resumeFileName: String(row.resume_file_name),
       resumeSizeKb: Number(row.resume_size_kb),
       resumeUpdatedAt: String(row.resume_updated_at),
       resumePath: "",
       enabled: Boolean(row.enabled),
+      opportunityType: (String(row.opportunity_type || "both") as OpportunityType),
+      preferredExperience: String(row.preferred_experience || "Fresher / 0-2 yrs"),
+      locationPref: String(row.location_pref || "Any / Remote"),
+      workMode: (String(row.work_mode || "any") as WorkMode),
+      scheduleTimes: Array.isArray(row.schedule_times)
+        ? (row.schedule_times as string[])
+        : ["09:30"],
+      dailyQuota: Number(row.daily_quota ?? 5),
+      lastAutoSlot: String(row.last_auto_slot || ""),
+      mappedResumeId: row.mapped_resume_id ? String(row.mapped_resume_id) : "",
       pdfBuffer: Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : undefined,
     };
   }
@@ -375,13 +655,66 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
 
   return {
     outboxDir,
+    resumesDir,
     async listRoles(userId) {
       await ensureSchema();
       const res = await pool.query(
-        `SELECT * FROM role_profiles WHERE user_id = $1 ORDER BY id`,
+        `SELECT rp.*, m.resume_id AS mapped_resume_id,
+                r.file_name AS mapped_file_name, r.size_bytes AS mapped_size_bytes,
+                pp.id AS pp_id, pp.candidate_name, pp.email AS pp_email, pp.phone AS pp_phone,
+                pp.education, pp.skills, pp.experience, pp.projects,
+                pp.github_url, pp.linkedin_url, pp.portfolio_url,
+                pp.raw_summary, pp.confidence_score, pp.verified_by_user, pp.verified_at,
+                pp.updated_at AS pp_updated_at
+         FROM role_profiles rp
+         LEFT JOIN role_resume_mapping m
+           ON m.user_id = rp.user_id AND m.role_id = rp.id
+         LEFT JOIN resumes r
+           ON r.id = m.resume_id AND r.user_id = rp.user_id
+         LEFT JOIN parsed_profiles pp
+           ON pp.resume_id = m.resume_id AND pp.user_id = rp.user_id
+         WHERE rp.user_id = $1
+         ORDER BY rp.id`,
         [userId]
       );
-      return res.rows.map(mapRoleRow);
+      return res.rows.map((row) => {
+        const base = mapRoleRow(row);
+        if (row.mapped_file_name) {
+          base.resumeFileName = String(row.mapped_file_name);
+        }
+        if (row.mapped_size_bytes) {
+          base.resumeSizeKb = Math.max(1, Math.round(Number(row.mapped_size_bytes) / 1024));
+        }
+        if (row.pp_id) {
+          base.parsedProfile = {
+            id: String(row.pp_id),
+            resumeId: String(row.mapped_resume_id),
+            userId,
+            candidateName: String(row.candidate_name || ""),
+            email: String(row.pp_email || ""),
+            phone: String(row.pp_phone || ""),
+            education: Array.isArray(row.education) ? (row.education as string[]) : [],
+            skills: Array.isArray(row.skills) ? (row.skills as string[]) : [],
+            experience: Array.isArray(row.experience) ? (row.experience as string[]) : [],
+            projects: Array.isArray(row.projects)
+              ? (row.projects as StructuredResumeProfile["projects"])
+              : [],
+            githubUrl: String(row.github_url || ""),
+            linkedinUrl: String(row.linkedin_url || ""),
+            portfolioUrl: String(row.portfolio_url || ""),
+            rawSummary: String(row.raw_summary || ""),
+            confidenceScore: Number(row.confidence_score || 0),
+            verifiedByUser: Boolean(row.verified_by_user),
+            verifiedAt: row.verified_at
+              ? new Date(row.verified_at as string | Date).toISOString()
+              : null,
+            updatedAt: row.pp_updated_at
+              ? new Date(row.pp_updated_at as string | Date).toISOString()
+              : new Date().toISOString(),
+          };
+        }
+        return base;
+      });
     },
     async saveRoleWithPdf(params) {
       await ensureSchema();
@@ -395,27 +728,49 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         : buildMinimalPdfBuffer(`Cadence Resume - ${params.roleName}`);
       const sizeKb = Math.max(1, Math.round(buf.length / 1024));
       const updatedAt = "Uploaded just now";
+      const oppType = params.opportunityType || "both";
+      const prefExp = params.preferredExperience || "Fresher / 0-2 yrs";
+      const locPref = params.locationPref || "Any / Remote";
+      const workMode = params.workMode || "any";
+      const dailyQuota = params.dailyQuota ?? 5;
+      const scheduleTimes = params.scheduleTimes || ["09:30"];
 
       await pool.query(
         `INSERT INTO role_profiles (
-          id, user_id, role_name, keywords, resume_file_name, resume_size_kb, resume_updated_at, pdf_bytes, enabled
-        ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,TRUE)
+          id, user_id, role_name, keywords, required_skills, resume_file_name, resume_size_kb,
+          resume_updated_at, pdf_bytes, enabled, opportunity_type, preferred_experience,
+          location_pref, work_mode, daily_quota, schedule_times
+        ) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15::jsonb)
         ON CONFLICT (user_id, id) DO UPDATE SET
           role_name = EXCLUDED.role_name,
           keywords = EXCLUDED.keywords,
+          required_skills = EXCLUDED.required_skills,
           resume_file_name = EXCLUDED.resume_file_name,
           resume_size_kb = EXCLUDED.resume_size_kb,
           resume_updated_at = EXCLUDED.resume_updated_at,
-          pdf_bytes = EXCLUDED.pdf_bytes`,
+          pdf_bytes = EXCLUDED.pdf_bytes,
+          opportunity_type = EXCLUDED.opportunity_type,
+          preferred_experience = EXCLUDED.preferred_experience,
+          location_pref = EXCLUDED.location_pref,
+          work_mode = EXCLUDED.work_mode,
+          daily_quota = EXCLUDED.daily_quota,
+          schedule_times = EXCLUDED.schedule_times`,
         [
           id,
           params.userId,
           params.roleName,
           JSON.stringify(params.keywords),
+          JSON.stringify(params.keywords),
           params.resumeFileName,
           sizeKb,
           updatedAt,
           buf,
+          oppType,
+          prefExp,
+          locPref,
+          workMode,
+          dailyQuota,
+          JSON.stringify(scheduleTimes),
         ]
       );
       return {
@@ -423,11 +778,18 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         userId: params.userId,
         roleName: params.roleName,
         keywords: params.keywords,
+        requiredSkills: params.keywords,
         resumeFileName: params.resumeFileName,
         resumeSizeKb: sizeKb,
         resumeUpdatedAt: updatedAt,
         resumePath: "",
         enabled: true,
+        opportunityType: oppType,
+        preferredExperience: prefExp,
+        locationPref: locPref,
+        workMode,
+        dailyQuota,
+        scheduleTimes,
         pdfBuffer: buf,
       };
     },
@@ -435,12 +797,383 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       await ensureSchema();
       const existing = (await this.listRoles(userId)).find((r) => r.id === roleId);
       if (!existing) return null;
-      const merged = { ...existing, ...patch };
+      const merged = {
+        ...existing,
+        ...patch,
+        ...(patch.requiredSkills ? { keywords: patch.requiredSkills } : {}),
+        ...(patch.keywords && !patch.requiredSkills
+          ? { requiredSkills: patch.keywords }
+          : {}),
+      };
       await pool.query(
-        `UPDATE role_profiles SET enabled = $3, keywords = $4::jsonb WHERE user_id = $1 AND id = $2`,
-        [userId, roleId, merged.enabled, JSON.stringify(merged.keywords)]
+        `UPDATE role_profiles
+         SET role_name = $3,
+             enabled = $4,
+             keywords = $5::jsonb,
+             required_skills = $5::jsonb,
+             opportunity_type = $6,
+             preferred_experience = $7,
+             location_pref = $8,
+             work_mode = $9,
+             daily_quota = $10,
+             schedule_times = $11::jsonb
+         WHERE user_id = $1 AND id = $2`,
+        [
+          userId,
+          roleId,
+          merged.roleName,
+          merged.enabled,
+          JSON.stringify(merged.keywords),
+          merged.opportunityType || "both",
+          merged.preferredExperience || "Fresher / 0-2 yrs",
+          merged.locationPref || "Any / Remote",
+          merged.workMode || "any",
+          merged.dailyQuota ?? 5,
+          JSON.stringify(merged.scheduleTimes || ["09:30"]),
+        ]
       );
       return merged;
+    },
+    async deleteRole(userId, roleId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `DELETE FROM role_profiles WHERE user_id = $1 AND id = $2`,
+        [userId, roleId]
+      );
+      return (res.rowCount || 0) > 0;
+    },
+    async listResumes(userId) {
+      await ensureSchema();
+      const [resRows, profRows, mapRows] = await Promise.all([
+        pool.query(
+          `SELECT id, user_id, file_name, sha256_hash, storage_driver, storage_key,
+                  size_bytes, mime_type, version, is_active, created_at, updated_at
+           FROM resumes WHERE user_id = $1 ORDER BY created_at DESC`,
+          [userId]
+        ),
+        pool.query(`SELECT * FROM parsed_profiles WHERE user_id = $1`, [userId]),
+        pool.query(
+          `SELECT role_id, resume_id FROM role_resume_mapping WHERE user_id = $1`,
+          [userId]
+        ),
+      ]);
+      const profiles = profRows.rows.map(mapParsedProfileRow);
+      return resRows.rows.map((row) => {
+        const rec = mapResumeRow(row);
+        return {
+          ...rec,
+          parsedProfile: profiles.find((p) => p.resumeId === rec.id) || null,
+          mappedRoleIds: mapRows.rows
+            .filter((m) => String(m.resume_id) === rec.id)
+            .map((m) => String(m.role_id)),
+        };
+      });
+    },
+    async getResumeWithBuffer(userId, resumeId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM resumes WHERE user_id = $1 AND id = $2 LIMIT 1`,
+        [userId, resumeId]
+      );
+      const row = res.rows[0] as Record<string, unknown> | undefined;
+      if (!row) return null;
+      const resume = mapResumeRow(row);
+      const profRes = await pool.query(
+        `SELECT * FROM parsed_profiles WHERE user_id = $1 AND resume_id = $2 LIMIT 1`,
+        [userId, resumeId]
+      );
+      const parsedProfile = profRes.rows[0]
+        ? mapParsedProfileRow(profRes.rows[0] as Record<string, unknown>)
+        : null;
+      const pdfBuffer = await loadResumeBlob({
+        storageDriver: resume.storageDriver,
+        storageKey: resume.storageKey,
+        pgBuffer: Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : null,
+      });
+      return { resume, parsedProfile, pdfBuffer };
+    },
+    async saveNormalizedResume(params) {
+      await ensureSchema();
+      await ensureUserRow(params.userId);
+      let existingVersion = 0;
+      const targetId =
+        params.resumeId ||
+        `res-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      if (params.resumeId) {
+        const ex = await pool.query(
+          `SELECT version FROM resumes WHERE user_id = $1 AND id = $2 LIMIT 1`,
+          [params.userId, targetId]
+        );
+        if (ex.rows[0]) {
+          existingVersion = Number(ex.rows[0].version || 1);
+        }
+      }
+      const nextVersion = existingVersion > 0 ? existingVersion + 1 : 1;
+      const stored = await storeResumeBlob({
+        hasPostgres: true,
+        resumesDir,
+        userId: params.userId,
+        resumeId: targetId,
+        version: nextVersion,
+        buffer: params.buffer,
+      });
+
+      const resUpsert = await pool.query(
+        `INSERT INTO resumes (
+          id, user_id, file_name, sha256_hash, storage_driver, storage_key,
+          size_bytes, mime_type, pdf_bytes, version, is_active, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'application/pdf',$8,$9,TRUE,NOW())
+        ON CONFLICT (id) DO UPDATE SET
+          file_name = EXCLUDED.file_name,
+          sha256_hash = EXCLUDED.sha256_hash,
+          storage_driver = EXCLUDED.storage_driver,
+          storage_key = EXCLUDED.storage_key,
+          size_bytes = EXCLUDED.size_bytes,
+          pdf_bytes = EXCLUDED.pdf_bytes,
+          version = EXCLUDED.version,
+          is_active = TRUE,
+          updated_at = NOW()
+        WHERE resumes.user_id = EXCLUDED.user_id
+        RETURNING *`,
+        [
+          targetId,
+          params.userId,
+          params.fileName,
+          params.sha256Hash,
+          stored.storageDriver,
+          stored.storageKey,
+          params.buffer.length,
+          stored.pgBuffer,
+          nextVersion,
+        ]
+      );
+      if (resUpsert.rows.length === 0) {
+        throw new Error("Resume ID conflict under another account");
+      }
+
+      const p = params.parsedProfile;
+      const profId = `prof-${targetId}`;
+      const profUpsert = await pool.query(
+        `INSERT INTO parsed_profiles (
+          id, resume_id, user_id, candidate_name, email, phone, education, skills,
+          experience, projects, github_url, linkedin_url, portfolio_url, raw_summary,
+          confidence_score, verified_by_user, verified_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,FALSE,NULL,NOW())
+        ON CONFLICT (resume_id) DO UPDATE SET
+          candidate_name = EXCLUDED.candidate_name,
+          email = EXCLUDED.email,
+          phone = EXCLUDED.phone,
+          education = EXCLUDED.education,
+          skills = EXCLUDED.skills,
+          experience = EXCLUDED.experience,
+          projects = EXCLUDED.projects,
+          github_url = EXCLUDED.github_url,
+          linkedin_url = EXCLUDED.linkedin_url,
+          portfolio_url = EXCLUDED.portfolio_url,
+          raw_summary = EXCLUDED.raw_summary,
+          confidence_score = EXCLUDED.confidence_score,
+          verified_by_user = FALSE,
+          verified_at = NULL,
+          updated_at = NOW()
+        RETURNING *`,
+        [
+          profId,
+          targetId,
+          params.userId,
+          p.candidateName,
+          p.email,
+          p.phone,
+          JSON.stringify(p.education),
+          JSON.stringify(p.skills),
+          JSON.stringify(p.experience),
+          JSON.stringify(p.projects),
+          p.githubUrl,
+          p.linkedinUrl,
+          p.portfolioUrl,
+          p.rawSummary,
+          p.confidenceScore,
+        ]
+      );
+      return {
+        resume: mapResumeRow(resUpsert.rows[0] as Record<string, unknown>),
+        parsedProfile: mapParsedProfileRow(profUpsert.rows[0] as Record<string, unknown>),
+      };
+    },
+    async verifyParsedProfile(userId, resumeId, patch) {
+      await ensureSchema();
+      const cur = await pool.query(
+        `SELECT * FROM parsed_profiles WHERE user_id = $1 AND resume_id = $2 LIMIT 1`,
+        [userId, resumeId]
+      );
+      if (cur.rows.length === 0) return null;
+      const prev = mapParsedProfileRow(cur.rows[0] as Record<string, unknown>);
+      const verified = patch.verifiedByUser ?? true;
+      const next = { ...prev, ...patch, verifiedByUser: verified };
+      const upd = await pool.query(
+        `UPDATE parsed_profiles
+         SET candidate_name = $3,
+             email = $4,
+             phone = $5,
+             education = $6::jsonb,
+             skills = $7::jsonb,
+             experience = $8::jsonb,
+             projects = $9::jsonb,
+             github_url = $10,
+             linkedin_url = $11,
+             portfolio_url = $12,
+             raw_summary = $13,
+             confidence_score = $14,
+             verified_by_user = $15,
+             verified_at = CASE WHEN $15 THEN NOW() ELSE verified_at END,
+             updated_at = NOW()
+         WHERE user_id = $1 AND resume_id = $2
+         RETURNING *`,
+        [
+          userId,
+          resumeId,
+          next.candidateName,
+          next.email,
+          next.phone,
+          JSON.stringify(next.education),
+          JSON.stringify(next.skills),
+          JSON.stringify(next.experience),
+          JSON.stringify(next.projects),
+          next.githubUrl,
+          next.linkedinUrl,
+          next.portfolioUrl,
+          next.rawSummary,
+          next.confidenceScore,
+          verified,
+        ]
+      );
+      return upd.rows[0]
+        ? mapParsedProfileRow(upd.rows[0] as Record<string, unknown>)
+        : null;
+    },
+    async mapRoleToResume(userId, roleId, resumeId) {
+      await ensureSchema();
+      const [roleRes, resumeDetails] = await Promise.all([
+        pool.query(`SELECT * FROM role_profiles WHERE user_id = $1 AND id = $2 LIMIT 1`, [
+          userId,
+          roleId,
+        ]),
+        this.getResumeWithBuffer(userId, resumeId),
+      ]);
+      if (roleRes.rows.length === 0 || !resumeDetails) return null;
+
+      const mapId = `map-${roleId}`;
+      const sizeKb = Math.max(1, Math.round(resumeDetails.resume.sizeBytes / 1024));
+      const updatedLabel = `v${resumeDetails.resume.version} mapped`;
+
+      const mapUpsert = await pool.query(
+        `INSERT INTO role_resume_mapping (id, user_id, role_id, resume_id, updated_at)
+         VALUES ($1,$2,$3,$4,NOW())
+         ON CONFLICT (user_id, role_id) DO UPDATE SET
+           resume_id = EXCLUDED.resume_id,
+           updated_at = NOW()
+         RETURNING *`,
+        [mapId, userId, roleId, resumeId]
+      );
+      await pool.query(
+        `UPDATE role_profiles
+         SET resume_file_name = $3, resume_size_kb = $4, resume_updated_at = $5
+         WHERE user_id = $1 AND id = $2`,
+        [userId, roleId, resumeDetails.resume.fileName, sizeKb, updatedLabel]
+      );
+      await pool.query(
+        `UPDATE internship_opportunities
+         SET attached_resume_name = $3
+         WHERE user_id = $1 AND matched_role_id = $2`,
+        [userId, roleId, resumeDetails.resume.fileName]
+      );
+      const mr = mapUpsert.rows[0] as Record<string, unknown>;
+      const refreshedRole = (await this.listRoles(userId)).find((r) => r.id === roleId);
+      return {
+        mapping: {
+          id: String(mr.id),
+          userId: String(mr.user_id),
+          roleId: String(mr.role_id),
+          resumeId: String(mr.resume_id),
+          createdAt: new Date(mr.created_at as string | Date).toISOString(),
+          updatedAt: new Date(mr.updated_at as string | Date).toISOString(),
+        },
+        role: {
+          ...(refreshedRole || mapRoleRow(roleRes.rows[0] as Record<string, unknown>)),
+          pdfBuffer: resumeDetails.pdfBuffer,
+        },
+      };
+    },
+    async deleteResume(userId, resumeId) {
+      await ensureSchema();
+      const targetRes = await pool.query(
+        `SELECT * FROM resumes WHERE user_id = $1 AND id = $2 LIMIT 1`,
+        [userId, resumeId]
+      );
+      if (targetRes.rows.length === 0) {
+        return { ok: false, error: "Resume not found" };
+      }
+      const mapped = await pool.query(
+        `SELECT role_id FROM role_resume_mapping WHERE user_id = $1 AND resume_id = $2 LIMIT 1`,
+        [userId, resumeId]
+      );
+      if (mapped.rows.length > 0) {
+        return {
+          ok: false,
+          conflict: true,
+          error:
+            "Resume is currently mapped to active role(s). Remap or delete the role first.",
+        };
+      }
+      const deleted = mapResumeRow(targetRes.rows[0] as Record<string, unknown>);
+      try {
+        await pool.query(`DELETE FROM resumes WHERE user_id = $1 AND id = $2`, [
+          userId,
+          resumeId,
+        ]);
+      } catch {
+        return {
+          ok: false,
+          conflict: true,
+          error:
+            "Resume is currently mapped to active role(s). Remap or delete the role first.",
+        };
+      }
+      await removeResumeBlob({
+        storageDriver: deleted.storageDriver,
+        storageKey: deleted.storageKey,
+      });
+      return { ok: true, deleted };
+    },
+    async getResumeBufferForRole(userId, roleId) {
+      await ensureSchema();
+      const mapRes = await pool.query(
+        `SELECT resume_id FROM role_resume_mapping WHERE user_id = $1 AND role_id = $2 LIMIT 1`,
+        [userId, roleId]
+      );
+      if (mapRes.rows[0]?.resume_id) {
+        const resItem = await this.getResumeWithBuffer(
+          userId,
+          String(mapRes.rows[0].resume_id)
+        );
+        if (resItem?.pdfBuffer) {
+          return {
+            fileName: resItem.resume.fileName,
+            buffer: resItem.pdfBuffer,
+          };
+        }
+      }
+      const roleRes = await pool.query(
+        `SELECT resume_file_name, pdf_bytes FROM role_profiles WHERE user_id = $1 AND id = $2 LIMIT 1`,
+        [userId, roleId]
+      );
+      const rRow = roleRes.rows[0] as Record<string, unknown> | undefined;
+      if (rRow && Buffer.isBuffer(rRow.pdf_bytes)) {
+        return {
+          fileName: String(rRow.resume_file_name),
+          buffer: rRow.pdf_bytes,
+        };
+      }
+      return null;
     },
     async listOpportunities(userId) {
       await ensureSchema();
