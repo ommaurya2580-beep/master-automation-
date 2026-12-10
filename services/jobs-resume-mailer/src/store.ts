@@ -9,6 +9,18 @@ export type JobSource =
   | "Unstop"
   | "Direct HR";
 
+export type OpportunityType = "internship" | "fulltime" | "both";
+
+export interface ParsedResumeProfile {
+  candidateName?: string;
+  email?: string;
+  phone?: string;
+  links?: string[];
+  skills?: string[];
+  highlights?: string[];
+  summary?: string;
+}
+
 export interface RoleResumeRecord {
   id: string;
   userId: string;
@@ -19,6 +31,11 @@ export interface RoleResumeRecord {
   resumeUpdatedAt: string;
   resumePath: string;
   enabled: boolean;
+  opportunityType?: OpportunityType;
+  parsedProfile?: ParsedResumeProfile;
+  scheduleTimes?: string[];
+  dailyQuota?: number;
+  lastAutoSlot?: string;
 }
 
 export interface OpportunityRecord {
@@ -38,6 +55,10 @@ export interface OpportunityRecord {
   recipientEmail: string;
   mailStatus: "queued" | "sent" | "drafted" | "replied";
   jdSummary: string;
+  opportunityType?: "internship" | "fulltime";
+  contactName?: string;
+  verificationStatus?: "verified" | "risky" | "unverified";
+  batchLabel?: string;
   tailoredResume: {
     headline: string;
     targetSummary: string;
@@ -51,9 +72,75 @@ export interface OpportunityRecord {
   };
 }
 
+export interface MailAutomationSettingsRecord {
+  userId: string;
+  enabled: boolean;
+  scheduleMode: "global" | "per-role";
+  globalScheduleTimes: string[];
+  scheduleTzOffset: number;
+  dailyCap: number;
+  lastAutoSlot: string;
+  updatedAt: string;
+}
+
+export interface MailRunRecord {
+  id: string;
+  userId: string;
+  opportunityId: string;
+  roleId: string;
+  roleName: string;
+  company: string;
+  recipientEmail: string;
+  attachedResume: string;
+  triggerSource: "manual-send" | "manual-batch" | "scheduled-cron" | "test-self";
+  status: "sent" | "skipped" | "error";
+  deliveryMode: string;
+  messageId: string;
+  gmailThreadId?: string;
+  retryCount?: number;
+  errorMessage: string;
+  createdAt: string;
+}
+
+export interface GmailAccountRecord {
+  id: string;
+  userId: string;
+  email: string;
+  providerMode: "oauth2" | "smtp_adapter";
+  status: "active" | "revoked" | "disconnected" | "error";
+  lastError: string;
+  lastCheckedAt: string;
+  updatedAt: string;
+}
+
+export interface OAuthTokenMetaRecord {
+  id: string;
+  gmailAccountId: string;
+  userId: string;
+  vaultCredId: string;
+  expiresAt: string | null;
+  scopes: string[];
+  updatedAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  userId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
 interface JobsDb {
   roles: RoleResumeRecord[];
   opportunities: OpportunityRecord[];
+  mailSettings?: MailAutomationSettingsRecord[];
+  mailRuns?: MailRunRecord[];
+  gmailAccounts?: GmailAccountRecord[];
+  oauthTokens?: OAuthTokenMetaRecord[];
+  auditLogs?: AuditLogRecord[];
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -324,5 +411,123 @@ export class JobsMailStore {
     db.opportunities[idx] = { ...db.opportunities[idx], ...patch };
     this.write(db);
     return db.opportunities[idx];
+  }
+
+  getMailSettings(userId: string): MailAutomationSettingsRecord {
+    const db = this.read();
+    const existing = (db.mailSettings || []).find((s) => s.userId === userId);
+    if (existing) return existing;
+    return {
+      userId,
+      enabled: false,
+      scheduleMode: "global",
+      globalScheduleTimes: ["09:30"],
+      scheduleTzOffset: -330,
+      dailyCap: 15,
+      lastAutoSlot: "",
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  updateMailSettings(
+    userId: string,
+    patch: Partial<Omit<MailAutomationSettingsRecord, "userId" | "updatedAt">>
+  ): MailAutomationSettingsRecord {
+    const db = this.read();
+    const current = this.getMailSettings(userId);
+    const next: MailAutomationSettingsRecord = {
+      ...current,
+      ...patch,
+      userId,
+      updatedAt: new Date().toISOString(),
+    };
+    const rest = (db.mailSettings || []).filter((s) => s.userId !== userId);
+    this.write({ ...db, mailSettings: [next, ...rest] });
+    return next;
+  }
+
+  insertMailRun(run: Omit<MailRunRecord, "createdAt">): MailRunRecord {
+    const db = this.read();
+    const created: MailRunRecord = {
+      ...run,
+      createdAt: new Date().toISOString(),
+    };
+    const runs = [created, ...(db.mailRuns || [])].slice(0, 200);
+    this.write({ ...db, mailRuns: runs });
+    return created;
+  }
+
+  listMailRuns(userId: string, limit = 30): MailRunRecord[] {
+    return (this.read().mailRuns || [])
+      .filter((r) => r.userId === userId)
+      .slice(0, limit);
+  }
+
+  upsertGmailAccount(
+    account: Omit<GmailAccountRecord, "lastCheckedAt" | "updatedAt">
+  ): GmailAccountRecord {
+    const db = this.read();
+    const now = new Date().toISOString();
+    const next: GmailAccountRecord = {
+      ...account,
+      lastCheckedAt: now,
+      updatedAt: now,
+    };
+    const rest = (db.gmailAccounts || []).filter((a) => a.userId !== account.userId);
+    this.write({ ...db, gmailAccounts: [next, ...rest] });
+    return next;
+  }
+
+  getGmailAccount(userId: string): GmailAccountRecord | null {
+    return (this.read().gmailAccounts || []).find((a) => a.userId === userId) || null;
+  }
+
+  markGmailAccountStatus(
+    userId: string,
+    status: GmailAccountRecord["status"],
+    lastError = ""
+  ): void {
+    const db = this.read();
+    const now = new Date().toISOString();
+    const updated = (db.gmailAccounts || []).map((a) =>
+      a.userId === userId
+        ? { ...a, status, lastError, lastCheckedAt: now, updatedAt: now }
+        : a
+    );
+    this.write({ ...db, gmailAccounts: updated });
+  }
+
+  upsertOAuthTokenMeta(
+    meta: Omit<OAuthTokenMetaRecord, "updatedAt">
+  ): OAuthTokenMetaRecord {
+    const db = this.read();
+    const next: OAuthTokenMetaRecord = {
+      ...meta,
+      updatedAt: new Date().toISOString(),
+    };
+    const rest = (db.oauthTokens || []).filter((t) => t.userId !== meta.userId);
+    this.write({ ...db, oauthTokens: [next, ...rest] });
+    return next;
+  }
+
+  getOAuthTokenMeta(userId: string): OAuthTokenMetaRecord | null {
+    return (this.read().oauthTokens || []).find((t) => t.userId === userId) || null;
+  }
+
+  insertAuditLog(entry: Omit<AuditLogRecord, "createdAt">): AuditLogRecord {
+    const db = this.read();
+    const created: AuditLogRecord = {
+      ...entry,
+      createdAt: new Date().toISOString(),
+    };
+    const logs = [created, ...(db.auditLogs || [])].slice(0, 300);
+    this.write({ ...db, auditLogs: logs });
+    return created;
+  }
+
+  listAuditLogs(userId: string, limit = 50): AuditLogRecord[] {
+    return (this.read().auditLogs || [])
+      .filter((l) => l.userId === userId)
+      .slice(0, limit);
   }
 }

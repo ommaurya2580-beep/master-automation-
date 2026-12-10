@@ -6,9 +6,30 @@ import {
   crawlPublicStartupFeeds,
   matchBestRoleProfile,
 } from "./crawler.js";
-import { dispatchOpportunityMail, generateEmailWithSlm } from "./mailer.js";
+import {
+  dispatchOpportunityMail,
+  ensureFreshOAuthAccessToken,
+  fetchMailAuth,
+  generateEmailWithSlm,
+  inspectMailAuth,
+  sendTestMailForUser,
+  verifyGmailSmtpCredentials,
+} from "./mailer.js";
 import { createJobsMailRepository, type RoleWithBuffer } from "./pg-store.js";
-import type { OpportunityRecord } from "./store.js";
+import type { MailRunRecord, OpportunityRecord } from "./store.js";
+
+function stripMailRun(r: MailRunRecord) {
+  const { userId: _u, ...rest } = r;
+  return rest;
+}
+
+function sanitizeScheduleTimes(times: unknown): string[] {
+  if (!Array.isArray(times)) return ["09:30"];
+  const valid = times
+    .map((t) => String(t).trim())
+    .filter((t) => /^\d{2}:\d{2}$/.test(t));
+  return valid.length > 0 ? Array.from(new Set(valid)).slice(0, 6) : ["09:30"];
+}
 
 function stripRole(r: RoleWithBuffer) {
   const { resumePath: _p, userId: _u, pdfBuffer: _b, ...rest } = r;
@@ -141,6 +162,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email"
       );
       url.searchParams.set("access_type", "offline");
+      url.searchParams.set("include_granted_scopes", "true");
       url.searchParams.set("prompt", "consent");
       url.searchParams.set("state", state);
 
@@ -149,10 +171,17 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   );
 
   // Google Gmail OAuth2 Callback
-  app.get<{ Querystring: { code?: string; state?: string } }>(
+  app.get<{ Querystring: { code?: string; state?: string; error?: string } }>(
     "/oauth/callback",
     async (req, reply) => {
-      const { code, state } = req.query;
+      const { code, state, error: oauthErr } = req.query;
+      if (oauthErr) {
+        return reply
+          .type("text/html")
+          .send(
+            `<html><body style="font-family:sans-serif;padding:24px;"><h3>Google OAuth Cancelled</h3><p>${escapeHtml(oauthErr)}</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth-error',provider:'gmail',error:'${escapeHtml(oauthErr)}'},'*');window.close();}</script></body></html>`
+          );
+      }
       const clientId = process.env.GOOGLE_CLIENT_ID || "";
       const clientSecret = process.env.GOOGLE_CLIENT_SECRET || "";
       if (!code || !state || !clientId || !clientSecret) {
@@ -183,6 +212,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       const tokenData = (await tokenRes.json()) as {
         access_token?: string;
         refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
       };
       if (!tokenData.access_token) {
         return reply.code(400).send({ error: "Failed to exchange Google code" });
@@ -193,7 +224,21 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         { headers: { authorization: `Bearer ${tokenData.access_token}` } }
       );
       const profile = (await profileRes.json()) as { email?: string };
-      const email = profile.email || "user@gmail.com";
+      const email = (profile.email || "user@gmail.com").toLowerCase();
+
+      // Preserve existing offline refresh_token if Google omitted it on repeat auth
+      const existingAuth = await fetchMailAuth(userId);
+      const existingRefresh =
+        existingAuth?.kind === "oauth2" ? existingAuth.refreshToken : "";
+      const refreshToken = tokenData.refresh_token || existingRefresh;
+      const expiresAt = new Date(
+        Date.now() + Math.max(60, Number(tokenData.expires_in || 3500)) * 1000
+      ).toISOString();
+      const scopes = (
+        tokenData.scope || "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email"
+      )
+        .split(/\s+/)
+        .filter(Boolean);
 
       await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
         method: "POST",
@@ -204,16 +249,43 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         body: JSON.stringify({
           userId,
           id: "cred-gmail",
-          provider: "Gmail API (OAuth2 / SMTP)",
+          provider: "Gmail API (OAuth2)",
           label: email,
           secret: JSON.stringify({
             type: "oauth2",
             email,
             accessToken: tokenData.access_token,
-            refreshToken: tokenData.refresh_token || tokenData.access_token,
+            refreshToken,
+            expiresAt,
+            scopes,
           }),
           scopes: ["gmail.send", "userinfo.email"],
         }),
+      });
+
+      const acct = await repo.upsertGmailAccount({
+        id: `gmail-${userId}-${email}`,
+        userId,
+        email,
+        providerMode: "oauth2",
+        status: "active",
+        lastError: "",
+      });
+      await repo.upsertOAuthTokenMeta({
+        id: `tok-${userId}`,
+        gmailAccountId: acct.id,
+        userId,
+        vaultCredId: "cred-gmail",
+        expiresAt,
+        scopes,
+      });
+      await repo.insertAuditLog({
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        action: "gmail.oauth.connected",
+        entityType: "gmail_account",
+        entityId: email,
+        details: { hasRefreshToken: Boolean(refreshToken), expiresAt },
       });
 
       return reply
@@ -223,6 +295,251 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         );
     }
   );
+
+  app.get("/gmail/status", async (req) => {
+    const userId = getUserId(req.headers);
+    const status = await inspectMailAuth(userId, repo);
+    return {
+      ...status,
+      oauthConfigured: Boolean(
+        process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+      ),
+    };
+  });
+
+  app.post("/gmail/refresh", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const authCfg = await fetchMailAuth(userId);
+    if (!authCfg) {
+      return reply.code(400).send({ error: "No connected Gmail account to refresh." });
+    }
+    if (authCfg.kind === "smtp") {
+      const status = await inspectMailAuth(userId, repo);
+      return {
+        ok: true,
+        refreshed: false,
+        ...status,
+        oauthConfigured: Boolean(
+          process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+        ),
+      };
+    }
+    const refreshRes = await ensureFreshOAuthAccessToken({
+      userId,
+      authCfg,
+      repo,
+      forceRefresh: true,
+    });
+    const status = await inspectMailAuth(userId, repo);
+    if (!refreshRes.ok) {
+      return reply.code(refreshRes.revoked ? 401 : 400).send({
+        error: refreshRes.error || "Failed to refresh Gmail OAuth token.",
+        status,
+      });
+    }
+    return {
+      ok: true,
+      refreshed: true,
+      ...status,
+      oauthConfigured: Boolean(
+        process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+      ),
+    };
+  });
+
+  app.post("/gmail/disconnect", async (req) => {
+    const userId = getUserId(req.headers);
+    await fetch(buildVaultUrl("/vault/internal/disconnect"), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": JOBS_CONFIG.internalSecret,
+      },
+      body: JSON.stringify({ userId, credId: "cred-gmail" }),
+    }).catch(() => undefined);
+
+    await repo.markGmailAccountStatus(
+      userId,
+      "disconnected",
+      "Disconnected by user"
+    );
+    await repo.updateMailSettings(userId, { enabled: false });
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "gmail.disconnected",
+      entityType: "gmail_account",
+      entityId: "cred-gmail",
+      details: {},
+    });
+
+    const status = await inspectMailAuth(userId, repo);
+    return {
+      ok: true,
+      ...status,
+      oauthConfigured: Boolean(
+        process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+      ),
+    };
+  });
+
+  app.post<{ Body: { email?: string; appPassword?: string } }>(
+    "/gmail/connect-smtp",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const cleanEmail = (req.body?.email || "").trim().toLowerCase();
+      const cleanPass = (req.body?.appPassword || "").replace(/\s+/g, "").trim();
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return reply.code(400).send({ error: "Enter a valid Gmail address." });
+      }
+      if (cleanPass.length < 8) {
+        return reply.code(400).send({
+          error: "Enter your 16-character Google App Password (without spaces needed).",
+        });
+      }
+
+      const verifyRes = await verifyGmailSmtpCredentials({
+        email: cleanEmail,
+        appPassword: cleanPass,
+      });
+      if (!verifyRes.ok) {
+        return reply.code(400).send({
+          error: verifyRes.error || "Could not verify Gmail SMTP credentials.",
+        });
+      }
+
+      const vaultRes = await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": JOBS_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          userId,
+          id: "cred-gmail",
+          provider: "Gmail API (OAuth2 / SMTP)",
+          label: cleanEmail,
+          secret: JSON.stringify({
+            type: "smtp",
+            host: "smtp.gmail.com",
+            port: 465,
+            secure: true,
+            user: cleanEmail,
+            pass: cleanPass,
+          }),
+          scopes: ["smtp.send"],
+        }),
+      });
+      if (!vaultRes.ok) {
+        return reply.code(502).send({ error: "Failed to save encrypted Gmail credentials in Vault." });
+      }
+      await repo.upsertGmailAccount({
+        id: `gmail-${userId}-${cleanEmail}`,
+        userId,
+        email: cleanEmail,
+        providerMode: "smtp_adapter",
+        status: "active",
+        lastError: "",
+      });
+      await repo.insertAuditLog({
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        action: "gmail.smtp.connected",
+        entityType: "gmail_account",
+        entityId: cleanEmail,
+        details: { providerMode: "smtp_adapter" },
+      });
+      return {
+        ok: true,
+        connected: true,
+        status: "active",
+        mode: "smtp",
+        email: cleanEmail,
+      };
+    }
+  );
+
+  app.post<{ Body: { toEmail?: string } }>(
+    "/gmail/test-send",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const res = await sendTestMailForUser({
+        userId,
+        toEmail: req.body?.toEmail,
+        repo,
+      });
+      await repo.insertMailRun({
+        id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        opportunityId: "test-self",
+        roleId: "",
+        roleName: "Verification",
+        company: "Self Test",
+        recipientEmail: res.to || req.body?.toEmail || "",
+        attachedResume: "",
+        triggerSource: "test-self",
+        status: res.ok ? "sent" : "error",
+        deliveryMode: res.deliveryMode || "",
+        messageId: res.messageId || "",
+        gmailThreadId: res.threadId || "",
+        errorMessage: res.error || "",
+      });
+      if (!res.ok) {
+        return reply.code(400).send({ error: res.error || "Test email failed" });
+      }
+      return res;
+    }
+  );
+
+  app.get("/mail/settings", async (req) => {
+    const userId = getUserId(req.headers);
+    const settings = await repo.getMailSettings(userId);
+    const { userId: _u, ...rest } = settings;
+    return { settings: rest };
+  });
+
+  app.patch<{
+    Body: {
+      enabled?: boolean;
+      scheduleMode?: "global" | "per-role";
+      globalScheduleTimes?: string[];
+      scheduleTzOffset?: number;
+      dailyCap?: number;
+    };
+  }>("/mail/settings", async (req) => {
+    const userId = getUserId(req.headers);
+    const cap =
+      typeof req.body?.dailyCap === "number"
+        ? Math.max(1, Math.min(100, Math.floor(req.body.dailyCap)))
+        : undefined;
+    const saved = await repo.updateMailSettings(userId, {
+      ...(typeof req.body?.enabled === "boolean"
+        ? { enabled: req.body.enabled }
+        : {}),
+      ...(req.body?.scheduleMode === "global" || req.body?.scheduleMode === "per-role"
+        ? { scheduleMode: req.body.scheduleMode }
+        : {}),
+      ...(Array.isArray(req.body?.globalScheduleTimes)
+        ? {
+            globalScheduleTimes: sanitizeScheduleTimes(req.body.globalScheduleTimes),
+            lastAutoSlot: "",
+          }
+        : {}),
+      ...(typeof req.body?.scheduleTzOffset === "number"
+        ? { scheduleTzOffset: req.body.scheduleTzOffset }
+        : {}),
+      ...(cap !== undefined ? { dailyCap: cap } : {}),
+    });
+    const { userId: _u, ...rest } = saved;
+    return { settings: rest };
+  });
+
+  app.get("/mail/runs", async (req) => {
+    const userId = getUserId(req.headers);
+    const runs = await repo.listMailRuns(userId, 30);
+    return { runs: runs.map(stripMailRun) };
+  });
 
   app.get("/roles", async (req) => {
     const userId = getUserId(req.headers);
@@ -415,35 +732,82 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { opportunity: updated ? stripOpp(updated) : null };
   });
 
-  const handleSendSingle = async (userId: string, jobId: string) => {
+  const handleSendSingle = async (
+    userId: string,
+    jobId: string,
+    triggerSource: MailRunRecord["triggerSource"] = "manual-send"
+  ) => {
     const opp = await repo.findOpportunity(userId, jobId);
     if (!opp) return null;
     const roleProfile = (await repo.listRoles(userId)).find(
       (r) => r.id === opp.matchedRoleId
     );
 
-    const delivery = await dispatchOpportunityMail({
-      userId,
-      opportunity: opp,
-      roleProfile,
-      outboxDir: repo.outboxDir,
-    });
-    const updated = await repo.updateOpportunity(userId, jobId, {
-      mailStatus: "sent",
-    });
-    return { delivery, opportunity: updated ? stripOpp(updated) : null };
+    try {
+      const delivery = await dispatchOpportunityMail({
+        userId,
+        opportunity: opp,
+        roleProfile,
+        outboxDir: repo.outboxDir,
+        repo,
+      });
+      const updated = await repo.updateOpportunity(userId, jobId, {
+        mailStatus: "sent",
+      });
+      await repo.insertMailRun({
+        id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        opportunityId: opp.id,
+        roleId: roleProfile?.id || opp.matchedRoleId,
+        roleName: roleProfile?.roleName || opp.role,
+        company: opp.company,
+        recipientEmail: opp.recipientEmail,
+        attachedResume: delivery.attachedFile,
+        triggerSource,
+        status: "sent",
+        deliveryMode: delivery.deliveryMode,
+        messageId: delivery.messageId || "",
+        gmailThreadId: delivery.threadId || "",
+        errorMessage: "",
+      });
+      return { delivery, opportunity: updated ? stripOpp(updated) : null };
+    } catch (err) {
+      await repo.insertMailRun({
+        id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        opportunityId: opp.id,
+        roleId: roleProfile?.id || opp.matchedRoleId,
+        roleName: roleProfile?.roleName || opp.role,
+        company: opp.company,
+        recipientEmail: opp.recipientEmail,
+        attachedResume: opp.attachedResumeName,
+        triggerSource,
+        status: "error",
+        deliveryMode: "",
+        messageId: "",
+        errorMessage: err instanceof Error ? err.message : "Failed to dispatch email",
+      });
+      throw err;
+    }
   };
 
   app.post<{ Params: { id: string } }>("/send/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
-    const result = await handleSendSingle(userId, req.params.id);
-    if (!result) return reply.code(404).send({ error: "Opportunity not found" });
-    return result;
+    try {
+      const result = await handleSendSingle(userId, req.params.id, "manual-send");
+      if (!result) return reply.code(404).send({ error: "Opportunity not found" });
+      return result;
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "Mail dispatch failed",
+      });
+    }
   });
 
   app.post<{ Body: { dailyCap?: number } }>("/send-batch", async (req) => {
     const userId = getUserId(req.headers);
-    const cap = Number(req.body?.dailyCap || 15);
+    const settings = await repo.getMailSettings(userId);
+    const cap = Number(req.body?.dailyCap || settings.dailyCap || 15);
     const all = await repo.listOpportunities(userId);
     const sentToday = all.filter((o) => o.mailStatus === "sent").length;
     const remaining = Math.max(0, cap - sentToday);
@@ -451,8 +815,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const queued = all.filter((o) => o.mailStatus !== "sent").slice(0, remaining);
     const dispatched = [];
     for (const opp of queued) {
-      const res = await handleSendSingle(userId, opp.id);
-      if (res) dispatched.push(res.delivery);
+      try {
+        const res = await handleSendSingle(userId, opp.id, "manual-batch");
+        if (res) dispatched.push(res.delivery);
+      } catch {
+        // Error recorded in mail_runs; continue with remaining batch items
+      }
     }
 
     return {

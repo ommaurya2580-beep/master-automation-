@@ -1,7 +1,10 @@
 import {
   AutomationRun,
   CopilotApplication,
+  GmailConnectionStatus,
   InternshipOpportunity,
+  MailAutomationSettings,
+  MailRun,
   ManagedRepo,
   RoleResumeProfile,
   ServiceHealth,
@@ -415,6 +418,97 @@ export function sendBatchMailApi(token: string, dailyCap: number) {
     method: "POST",
     token,
     body: JSON.stringify({ dailyCap }),
+  });
+}
+
+export function fetchGmailStatusApi(token: string) {
+  return gatewayRequest<GmailConnectionStatus>("/api/v1/mail/gmail/status", {
+    token,
+  });
+}
+
+export function refreshGmailTokenApi(token: string) {
+  return gatewayRequest<GmailConnectionStatus & { ok?: boolean; refreshed?: boolean }>(
+    "/api/v1/mail/gmail/refresh",
+    {
+      method: "POST",
+      token,
+    }
+  );
+}
+
+export function disconnectGmailApi(token: string) {
+  return gatewayRequest<GmailConnectionStatus & { ok?: boolean }>(
+    "/api/v1/mail/gmail/disconnect",
+    {
+      method: "POST",
+      token,
+    }
+  );
+}
+
+export function connectGmailSmtpApi(
+  token: string,
+  payload: { email: string; appPassword: string }
+) {
+  return gatewayRequest<{
+    ok: boolean;
+    connected: boolean;
+    mode: "smtp";
+    email: string;
+  }>("/api/v1/mail/gmail/connect-smtp", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function sendGmailTestApi(token: string, toEmail?: string) {
+  return gatewayRequest<{
+    ok: boolean;
+    deliveryMode?: string;
+    to?: string;
+    messageId?: string;
+  }>("/api/v1/mail/gmail/test-send", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ toEmail }),
+  });
+}
+
+export function fetchMailSettingsApi(token: string) {
+  return gatewayRequest<{ settings: MailAutomationSettings }>(
+    "/api/v1/mail/mail/settings",
+    { token }
+  );
+}
+
+export function updateMailSettingsApi(
+  token: string,
+  patch: Partial<
+    Pick<
+      MailAutomationSettings,
+      | "enabled"
+      | "scheduleMode"
+      | "globalScheduleTimes"
+      | "scheduleTzOffset"
+      | "dailyCap"
+    >
+  >
+) {
+  return gatewayRequest<{ settings: MailAutomationSettings }>(
+    "/api/v1/mail/mail/settings",
+    {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function fetchMailRunsApi(token: string) {
+  return gatewayRequest<{ runs: MailRun[] }>("/api/v1/mail/mail/runs", {
+    token,
   });
 }
 

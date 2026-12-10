@@ -13,9 +13,11 @@ import {
   addGitHubRepo,
   approveGitHubRepoPatch,
   bulkUpdateGitHubRepos,
+  connectGmailSmtpApi,
   createCopilotPairTokenApi,
   createRoleProfileApi,
   deleteGitHubRepo,
+  disconnectGmailApi,
   disconnectVaultCredential,
   discoverOpportunitiesApi,
   enableAllGitHubRepos,
@@ -25,6 +27,9 @@ import {
   fetchGitHubRepos,
   fetchGitHubRuns,
   fetchGmailOAuthUrlApi,
+  fetchGmailStatusApi,
+  fetchMailRunsApi,
+  fetchMailSettingsApi,
   fetchOpportunitiesApi,
   fetchRemoteGitHubReposApi,
   fetchRoleProfiles,
@@ -32,17 +37,20 @@ import {
   getPublicGatewayBase,
   loginWithGateway,
   refreshGatewayToken,
+  refreshGmailTokenApi,
   registerWithGateway,
   resumeCopilotAppApi,
   runCopilotBatchApi,
   saveVaultCredential,
   scanGitHubRepos,
   sendBatchMailApi,
+  sendGmailTestApi,
   sendSingleMailApi,
   skipCopilotAppApi,
   toggleRoleProfileApi,
   updateCopilotAppApi,
   updateGitHubRepo,
+  updateMailSettingsApi,
   updateOpportunityApi,
   uploadRoleResumeApi,
   verifyAuthSessionApi,
@@ -73,7 +81,10 @@ import {
   CommitPolicy,
   CopilotApplication,
   EnvironmentMode,
+  GmailConnectionStatus,
   InternshipOpportunity,
+  MailAutomationSettings,
+  MailRun,
   MaintenanceMode,
   ManagedRepo,
   RoleResumeProfile,
@@ -190,6 +201,32 @@ interface AppContextValue {
   setAutoSendDailyMail: (val: boolean) => void;
   dailyMailCap: number;
   setDailyMailCap: (cap: number) => void;
+  gmailStatus: GmailConnectionStatus;
+  mailSettings: MailAutomationSettings;
+  mailRuns: MailRun[];
+  refreshGmailStatus: () => Promise<void>;
+  refreshGmailToken: () => Promise<void>;
+  connectGmailSmtp: (
+    email: string,
+    appPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  disconnectGmail: () => Promise<void>;
+  sendGmailTest: (
+    toEmail?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  updateMailSettings: (
+    patch: Partial<
+      Pick<
+        MailAutomationSettings,
+        | "enabled"
+        | "scheduleMode"
+        | "globalScheduleTimes"
+        | "scheduleTzOffset"
+        | "dailyCap"
+      >
+    >
+  ) => Promise<void>;
+  refreshMailRuns: () => Promise<void>;
   copilotQueue: CopilotApplication[];
   runCopilotBatch: () => void;
   resumePausedApplication: (appId: string) => void;
@@ -243,8 +280,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [pairingToken, setPairingToken] = useState<string | null>(null);
   const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>([]);
   const [internships, setInternships] = useState<InternshipOpportunity[]>([]);
-  const [autoSendDailyMail, setAutoSendDailyMail] = useState(false);
-  const [dailyMailCap, setDailyMailCap] = useState(15);
+  const [gmailStatus, setGmailStatus] = useState<GmailConnectionStatus>({
+    connected: false,
+    status: "none",
+    mode: "none",
+    email: "",
+    tokenExpiresAt: null,
+    lastCheckedAt: null,
+    lastError: "",
+    oauthConfigured: false,
+  });
+  const [mailSettings, setMailSettings] = useState<MailAutomationSettings>({
+    enabled: false,
+    scheduleMode: "global",
+    globalScheduleTimes: ["09:30"],
+    scheduleTzOffset: -330,
+    dailyCap: 15,
+    lastAutoSlot: "",
+    updatedAt: "",
+  });
+  const [mailRuns, setMailRuns] = useState<MailRun[]>([]);
+  const [autoSendDailyMail, setAutoSendDailyMailState] = useState(false);
+  const [dailyMailCap, setDailyMailCapState] = useState(15);
   const [copilotQueue, setCopilotQueue] = useState<CopilotApplication[]>([]);
   const [services, setServices] = useState<ServiceHealth[]>(INITIAL_SERVICES);
   const [credentials, setCredentials] = useState<VaultCredential[]>(INITIAL_CREDENTIALS);
@@ -350,6 +407,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAutomationRuns([]);
       setRoleProfiles([]);
       setInternships([]);
+      setMailRuns([]);
       setCopilotQueue([]);
       return false;
     }
@@ -365,6 +423,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         else setRoleProfiles([]);
         if (Array.isArray(parsed.internships)) setInternships(parsed.internships);
         else setInternships([]);
+        if (Array.isArray(parsed.mailRuns)) setMailRuns(parsed.mailRuns);
+        else setMailRuns([]);
+        if (parsed.mailSettings && typeof parsed.mailSettings === "object") {
+          setMailSettings(parsed.mailSettings);
+          setAutoSendDailyMailState(Boolean(parsed.mailSettings.enabled));
+          if (typeof parsed.mailSettings.dailyCap === "number") {
+            setDailyMailCapState(parsed.mailSettings.dailyCap);
+          }
+        }
         if (Array.isArray(parsed.copilotQueue)) setCopilotQueue(parsed.copilotQueue);
         else setCopilotQueue([]);
         if (Array.isArray(parsed.credentials)) setCredentials(parsed.credentials);
@@ -381,6 +448,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAutomationRuns([]);
     setRoleProfiles([]);
     setInternships([]);
+    setMailRuns([]);
     setCopilotQueue([]);
     return false;
   }, []);
@@ -395,6 +463,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           automationRuns: automationRuns.slice(0, 30),
           roleProfiles,
           internships,
+          mailSettings,
+          mailRuns: mailRuns.slice(0, 30),
           copilotQueue,
           credentials,
           activities: activities.slice(0, 20),
@@ -404,7 +474,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage quota errors
     }
-  }, [session, repos, automationRuns, roleProfiles, internships, copilotQueue, credentials, activities, slmPrimaryModel]);
+  }, [session, repos, automationRuns, roleProfiles, internships, mailSettings, mailRuns, copilotQueue, credentials, activities, slmPrimaryModel]);
 
   // Global Cmd/Ctrl + K shortcut
   useEffect(() => {
@@ -499,6 +569,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setInternships([]);
         }
       });
+      const gmailStatusTask = fetchGmailStatusApi(token).then((gRes) => {
+        if (gRes.ok && gRes.data) {
+          setGmailStatus(gRes.data);
+        }
+      });
+      const mailSettingsTask = fetchMailSettingsApi(token).then((msRes) => {
+        if (msRes.ok && msRes.data?.settings) {
+          setMailSettings(msRes.data.settings);
+          setAutoSendDailyMailState(msRes.data.settings.enabled);
+          setDailyMailCapState(msRes.data.settings.dailyCap);
+        }
+      });
+      const mailRunsTask = fetchMailRunsApi(token).then((mrRes) => {
+        if (mrRes.ok && Array.isArray(mrRes.data?.runs)) {
+          setMailRuns(mrRes.data.runs);
+        } else if (!hadCache) {
+          setMailRuns([]);
+        }
+      });
       const copTask = fetchCopilotApplicationsApi(token).then((copRes) => {
         if (copRes.ok && Array.isArray(copRes.data?.applications)) {
           setCopilotQueue(copRes.data.applications);
@@ -521,6 +610,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         runsTask,
         rolesTask,
         oppsTask,
+        gmailStatusTask,
+        mailSettingsTask,
+        mailRunsTask,
         copTask,
       ]);
       setIsHydrating(false);
@@ -568,6 +660,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const vaultRes = await fetchVaultCredentials(session.accessToken);
         if (vaultRes.ok && vaultRes.data?.credentials) {
           setCredentials(vaultRes.data.credentials);
+        }
+        if (event.data?.provider === "gmail") {
+          const gRes = await fetchGmailStatusApi(session.accessToken);
+          if (gRes.ok && gRes.data) {
+            setGmailStatus(gRes.data);
+          }
         }
         pushToast({
           title: `${String(event.data.provider || "Provider").toUpperCase()} Connected`,
@@ -852,6 +950,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAutomationRuns([]);
     setRoleProfiles([]);
     setInternships([]);
+    setMailRuns([]);
+    setGmailStatus({ connected: false, mode: "none", email: "", oauthConfigured: false });
+    setMailSettings({
+      enabled: false,
+      scheduleMode: "global",
+      globalScheduleTimes: ["09:30"],
+      scheduleTzOffset: -330,
+      dailyCap: 15,
+      lastAutoSlot: "",
+      updatedAt: "",
+    });
+    setAutoSendDailyMailState(false);
+    setDailyMailCapState(15);
     setCopilotQueue([]);
     setRemoteGitHubRepos([]);
     setPairingToken(null);
@@ -1692,6 +1803,194 @@ github.com/om-maurya`,
     []
   );
 
+  const refreshGmailStatus = useCallback(async () => {
+    if (!session?.accessToken || envMode !== "gateway") return;
+    const res = await fetchGmailStatusApi(session.accessToken);
+    if (res.ok && res.data) {
+      setGmailStatus(res.data);
+    }
+  }, [envMode, session]);
+
+  const refreshMailRuns = useCallback(async () => {
+    if (!session?.accessToken || envMode !== "gateway") return;
+    const res = await fetchMailRunsApi(session.accessToken);
+    if (res.ok && Array.isArray(res.data?.runs)) {
+      setMailRuns(res.data.runs);
+    }
+  }, [envMode, session]);
+
+  const refreshGmailToken = useCallback(async () => {
+    if (!session?.accessToken || envMode !== "gateway") return;
+    const res = await refreshGmailTokenApi(session.accessToken);
+    if (res.ok && res.data) {
+      setGmailStatus(res.data);
+      pushToast({
+        title: res.data.refreshed ? "Gmail OAuth Token Refreshed" : "Gmail Status Verified",
+        detail: `${res.data.email} · ${res.data.status || "active"}`,
+        tone: "success",
+      });
+    } else {
+      await refreshGmailStatus();
+      pushToast({
+        title: "Gmail Token Check Failed",
+        detail: res.error || "Please reconnect Gmail OAuth2",
+        tone: "warning",
+      });
+    }
+  }, [envMode, pushToast, refreshGmailStatus, session]);
+
+  const connectGmailSmtp = useCallback(
+    async (
+      email: string,
+      appPassword: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!session?.accessToken || envMode !== "gateway") {
+        return { ok: false, error: "Sign in to Gateway workspace first." };
+      }
+      const res = await connectGmailSmtpApi(session.accessToken, {
+        email,
+        appPassword,
+      });
+      if (res.ok && res.data?.connected) {
+        setGmailStatus((prev) => ({
+          ...prev,
+          connected: true,
+          mode: "smtp",
+          email: res.data!.email,
+        }));
+        const vaultRes = await fetchVaultCredentials(session.accessToken);
+        if (vaultRes.ok && vaultRes.data?.credentials) {
+          setCredentials(vaultRes.data.credentials);
+        }
+        appendActivity({
+          module: "mail",
+          message: `Connected Gmail SMTP (${res.data.email})`,
+          detail: "Encrypted in Auth Vault (:8001) & verified via smtp.gmail.com:465",
+          status: "success",
+        });
+        pushToast({
+          title: "Gmail Connected & Verified",
+          detail: `${res.data.email} ready to send live emails`,
+          tone: "success",
+        });
+        return { ok: true };
+      }
+      const err = res.error || "Could not verify Gmail SMTP credentials";
+      pushToast({
+        title: "Gmail Verification Failed",
+        detail: err,
+        tone: "warning",
+      });
+      return { ok: false, error: err };
+    },
+    [appendActivity, envMode, pushToast, session]
+  );
+
+  const disconnectGmail = useCallback(async () => {
+    if (!session?.accessToken || envMode !== "gateway") return;
+    const res = await disconnectGmailApi(session.accessToken);
+    if (res.ok && res.data) {
+      setGmailStatus(res.data);
+    } else {
+      await disconnectVaultCredential(session.accessToken, "cred-gmail");
+      setGmailStatus((prev) => ({
+        ...prev,
+        connected: false,
+        status: "disconnected",
+        mode: "none",
+        email: "",
+      }));
+    }
+    setMailSettings((prev) => ({ ...prev, enabled: false }));
+    setAutoSendDailyMailState(false);
+    const vaultRes = await fetchVaultCredentials(session.accessToken);
+    if (vaultRes.ok && vaultRes.data?.credentials) {
+      setCredentials(vaultRes.data.credentials);
+    }
+    pushToast({
+      title: "Gmail Disconnected",
+      detail: "Removed encrypted Gmail OAuth/SMTP token from Vault & paused automation",
+      tone: "info",
+    });
+  }, [envMode, pushToast, session]);
+
+  const sendGmailTest = useCallback(
+    async (toEmail?: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!session?.accessToken || envMode !== "gateway") {
+        return { ok: false, error: "Sign in to Gateway workspace first." };
+      }
+      const res = await sendGmailTestApi(session.accessToken, toEmail);
+      void refreshMailRuns();
+      if (res.ok) {
+        appendActivity({
+          module: "mail",
+          message: `Sent Gmail verification email to ${res.data?.to || gmailStatus.email}`,
+          detail: `Delivery: ${res.data?.deliveryMode || "smtp-live"}`,
+          status: "success",
+        });
+        pushToast({
+          title: "Test Email Sent",
+          detail: `Check inbox: ${res.data?.to || gmailStatus.email}`,
+          tone: "success",
+        });
+        return { ok: true };
+      }
+      const err = res.error || "Test email failed";
+      pushToast({
+        title: "Test Email Failed",
+        detail: err,
+        tone: "warning",
+      });
+      return { ok: false, error: err };
+    },
+    [appendActivity, envMode, gmailStatus.email, pushToast, refreshMailRuns, session]
+  );
+
+  const updateMailSettings = useCallback(
+    async (
+      patch: Partial<
+        Pick<
+          MailAutomationSettings,
+          | "enabled"
+          | "scheduleMode"
+          | "globalScheduleTimes"
+          | "scheduleTzOffset"
+          | "dailyCap"
+        >
+      >
+    ) => {
+      setMailSettings((prev) => ({ ...prev, ...patch }));
+      if (typeof patch.enabled === "boolean") setAutoSendDailyMailState(patch.enabled);
+      if (typeof patch.dailyCap === "number") setDailyMailCapState(patch.dailyCap);
+      if (envMode === "gateway" && session?.accessToken) {
+        const res = await updateMailSettingsApi(session.accessToken, {
+          ...patch,
+          scheduleTzOffset: new Date().getTimezoneOffset(),
+        });
+        if (res.ok && res.data?.settings) {
+          setMailSettings(res.data.settings);
+          setAutoSendDailyMailState(res.data.settings.enabled);
+          setDailyMailCapState(res.data.settings.dailyCap);
+        }
+      }
+    },
+    [envMode, session]
+  );
+
+  const setAutoSendDailyMail = useCallback(
+    (val: boolean) => {
+      void updateMailSettings({ enabled: val });
+    },
+    [updateMailSettings]
+  );
+
+  const setDailyMailCap = useCallback(
+    (cap: number) => {
+      void updateMailSettings({ dailyCap: cap });
+    },
+    [updateMailSettings]
+  );
+
   const sendTailoredMail = useCallback(
     async (jobId: string) => {
       const job = internships.find((j) => j.id === jobId);
@@ -1707,6 +2006,7 @@ github.com/om-maurya`,
           setInternships((prev) =>
             prev.map((j) => (j.id === jobId ? res.data!.opportunity : j))
           );
+          void refreshMailRuns();
           appendActivity({
             module: "mail",
             message: `Dispatched ${res.data.delivery.attachedFile} (${res.data.delivery.attachmentBytes}B) to ${job.company}`,
@@ -1737,7 +2037,7 @@ github.com/om-maurya`,
         tone: "success",
       });
     },
-    [appendActivity, envMode, internships, pushToast, session]
+    [appendActivity, envMode, internships, pushToast, refreshMailRuns, session]
   );
 
   const sendAllQueuedMails = useCallback(async () => {
@@ -1745,6 +2045,7 @@ github.com/om-maurya`,
       const res = await sendBatchMailApi(session.accessToken, dailyMailCap);
       if (res.ok && Array.isArray(res.data?.opportunities)) {
         setInternships(res.data.opportunities);
+        void refreshMailRuns();
         if (res.data.dispatchedCount > 0) {
           appendActivity({
             module: "mail",
@@ -1801,7 +2102,7 @@ github.com/om-maurya`,
         tone: "warning",
       });
     }
-  }, [appendActivity, dailyMailCap, envMode, internships, pushToast, session]);
+  }, [appendActivity, dailyMailCap, envMode, internships, pushToast, refreshMailRuns, session]);
 
   const runCopilotBatch = useCallback(async () => {
     if (envMode === "gateway" && session?.accessToken) {
@@ -2097,6 +2398,16 @@ github.com/om-maurya`,
       setAutoSendDailyMail,
       dailyMailCap,
       setDailyMailCap,
+      gmailStatus,
+      mailSettings,
+      mailRuns,
+      refreshGmailStatus,
+      refreshGmailToken,
+      connectGmailSmtp,
+      disconnectGmail,
+      sendGmailTest,
+      updateMailSettings,
+      refreshMailRuns,
       copilotQueue,
       runCopilotBatch,
       resumePausedApplication,
@@ -2159,7 +2470,19 @@ github.com/om-maurya`,
       sendTailoredMail,
       sendAllQueuedMails,
       autoSendDailyMail,
+      setAutoSendDailyMail,
       dailyMailCap,
+      setDailyMailCap,
+      gmailStatus,
+      mailSettings,
+      mailRuns,
+      refreshGmailStatus,
+      refreshGmailToken,
+      connectGmailSmtp,
+      disconnectGmail,
+      sendGmailTest,
+      updateMailSettings,
+      refreshMailRuns,
       copilotQueue,
       runCopilotBatch,
       resumePausedApplication,

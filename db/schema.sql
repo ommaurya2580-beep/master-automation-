@@ -137,3 +137,84 @@ CREATE TABLE IF NOT EXISTS automation_runs (
 
 CREATE INDEX IF NOT EXISTS idx_automation_runs_user_created
   ON automation_runs (user_id, created_at DESC);
+
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS opportunity_type TEXT NOT NULL DEFAULT 'both';
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS parsed_profile JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS daily_quota INTEGER NOT NULL DEFAULT 5;
+ALTER TABLE role_profiles ADD COLUMN IF NOT EXISTS last_auto_slot TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS opportunity_type TEXT NOT NULL DEFAULT 'internship';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS contact_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS batch_label TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS mail_automation_settings (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  schedule_mode TEXT NOT NULL DEFAULT 'global',
+  global_schedule_times JSONB NOT NULL DEFAULT '["09:30"]'::jsonb,
+  schedule_tz_offset INTEGER NOT NULL DEFAULT -330,
+  daily_cap INTEGER NOT NULL DEFAULT 15,
+  last_auto_slot TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS mail_runs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  opportunity_id TEXT NOT NULL,
+  role_id TEXT NOT NULL DEFAULT '',
+  role_name TEXT NOT NULL DEFAULT '',
+  company TEXT NOT NULL,
+  recipient_email TEXT NOT NULL,
+  attached_resume TEXT NOT NULL DEFAULT '',
+  trigger_source TEXT NOT NULL DEFAULT 'manual-send',
+  status TEXT NOT NULL DEFAULT 'sent',
+  delivery_mode TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_runs_user_created
+  ON mail_runs (user_id, created_at DESC);
+
+ALTER TABLE mail_runs ADD COLUMN IF NOT EXISTS gmail_thread_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE mail_runs ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS gmail_accounts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  provider_mode TEXT NOT NULL DEFAULT 'oauth2',
+  status TEXT NOT NULL DEFAULT 'active',
+  last_error TEXT NOT NULL DEFAULT '',
+  last_checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, email)
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  id TEXT PRIMARY KEY,
+  gmail_account_id TEXT NOT NULL REFERENCES gmail_accounts(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  vault_cred_id TEXT NOT NULL DEFAULT 'cred-gmail',
+  expires_at TIMESTAMPTZ,
+  scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL DEFAULT '',
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
+  ON audit_logs (user_id, created_at DESC);

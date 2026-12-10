@@ -2,17 +2,22 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  CheckCircle2,
+  Clock,
   ExternalLink,
   FileText,
   Globe,
+  Loader2,
   Mail,
   Paperclip,
   Plus,
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Upload,
+  X,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
 import {
@@ -32,6 +37,29 @@ const CRAWLER_SOURCES = [
   "Direct HR Feeds",
 ];
 
+function formatTime12h(hhmm: string): string {
+  const parts = hhmm.split(":");
+  if (parts.length !== 2) return hhmm;
+  const h24 = Number(parts[0]);
+  const mm = parts[1].padStart(2, "0");
+  if (Number.isNaN(h24)) return hhmm;
+  const period = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${mm} ${period}`;
+}
+
+function formatRunTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
 export default function InternshipsStudioPage() {
   const {
     internships,
@@ -48,12 +76,33 @@ export default function InternshipsStudioPage() {
     setAutoSendDailyMail,
     dailyMailCap,
     setDailyMailCap,
+    gmailStatus,
+    mailSettings,
+    mailRuns,
+    refreshGmailToken,
+    connectGmailOAuth,
+    connectGmailSmtp,
+    disconnectGmail,
+    sendGmailTest,
+    updateMailSettings,
+    refreshMailRuns,
   } = useApp();
 
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"All" | JobSource>("All");
   const [selectedId, setSelectedId] = useState<string>(internships[0]?.id ?? "");
   const [activeTab, setActiveTab] = useState<"email" | "resume" | "jd">("email");
+
+  // Gmail Sender connection state (Phase M1)
+  const [showSmtpForm, setShowSmtpForm] = useState(false);
+  const [gmailEmailInput, setGmailEmailInput] = useState("");
+  const [gmailAppPassInput, setGmailAppPassInput] = useState("");
+  const [connectingGmail, setConnectingGmail] = useState(false);
+  const [refreshingGmail, setRefreshingGmail] = useState(false);
+  const [gmailFormError, setGmailFormError] = useState<string | null>(null);
+  const [sendingTestMail, setSendingTestMail] = useState(false);
+  const [newMailTime, setNewMailTime] = useState("");
+  const [refreshingRuns, setRefreshingRuns] = useState(false);
 
   // Add new role + resume form state
   const [showAddRole, setShowAddRole] = useState(false);
@@ -149,6 +198,220 @@ export default function InternshipsStudioPage() {
           </>
         }
       />
+
+      {/* Step 0: Gmail Sender Connection Hub (Phase M1) */}
+      <Panel className="no-print p-4 space-y-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 ${
+                  gmailStatus.connected ? "text-emerald-500" : "text-muted"
+                }`}
+              />
+              <h2 className="text-[14px] font-semibold text-ink">
+                Gmail Sender Account
+              </h2>
+              <StatusBadge
+                label={
+                  gmailStatus.status === "revoked"
+                    ? "OAuth Revoked · Reconnect"
+                    : gmailStatus.connected
+                      ? `Active · ${gmailStatus.mode === "oauth2" ? "Gmail REST API (OAuth2)" : "Optional SMTP Adapter"}`
+                      : gmailStatus.status === "disconnected"
+                        ? "Disconnected"
+                        : "Not Connected"
+                }
+                tone={
+                  gmailStatus.status === "revoked"
+                    ? "danger"
+                    : gmailStatus.connected
+                      ? "success"
+                      : "warning"
+                }
+              />
+              {gmailStatus.email && (
+                <span className="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink">
+                  {gmailStatus.email}
+                </span>
+              )}
+              {gmailStatus.tokenExpiresAt && gmailStatus.connected && (
+                <span className="rounded border border-line bg-subtle px-2 py-0.5 font-mono text-[10px] text-muted">
+                  Token expires {formatRunTimestamp(gmailStatus.tokenExpiresAt)}
+                </span>
+              )}
+            </div>
+            <p className="text-[12px] text-muted">
+              {gmailStatus.status === "revoked"
+                ? gmailStatus.lastError ||
+                  "Gmail OAuth permission was revoked or expired. Reconnect Google OAuth2 to resume sending."
+                : gmailStatus.connected
+                  ? "Encrypted tokens stored with AES-256-GCM in Auth Vault (:8001). Automatic OAuth2 refresh enabled."
+                  : "Primary: Connect with Google OAuth 2.0 (minimum gmail.send + email scope). Optional SMTP adapter also supported."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => connectGmailOAuth()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
+              title={
+                gmailStatus.oauthConfigured
+                  ? "Authorize via Google OAuth 2.0 (Primary Gmail REST API)"
+                  : "Set GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET on server to enable OAuth2"
+              }
+            >
+              <Mail className="h-3.5 w-3.5" />
+              {gmailStatus.status === "revoked" || gmailStatus.status === "disconnected"
+                ? "Reconnect Gmail (OAuth2)"
+                : gmailStatus.connected && gmailStatus.mode === "oauth2"
+                  ? "Re-authorize OAuth2"
+                  : "Connect Gmail (Google OAuth2)"}
+            </button>
+
+            {gmailStatus.connected && (
+              <>
+                <button
+                  type="button"
+                  disabled={refreshingGmail}
+                  onClick={async () => {
+                    setRefreshingGmail(true);
+                    try {
+                      await refreshGmailToken();
+                    } finally {
+                      setRefreshingGmail(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
+                >
+                  {refreshingGmail ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  Check / Refresh
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingTestMail}
+                  onClick={async () => {
+                    setSendingTestMail(true);
+                    try {
+                      await sendGmailTest();
+                    } finally {
+                      setSendingTestMail(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
+                >
+                  {sendingTestMail ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  {sendingTestMail ? "Sending..." : "Send Test Email"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => disconnectGmail()}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] text-muted hover:text-rose-600"
+                >
+                  Disconnect
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowSmtpForm((prev) => !prev);
+                setGmailFormError(null);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 text-[11px] font-medium text-muted hover:text-ink"
+            >
+              Optional: SMTP Adapter
+            </button>
+          </div>
+        </div>
+
+        {showSmtpForm && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setGmailFormError(null);
+              setConnectingGmail(true);
+              try {
+                const res = await connectGmailSmtp(
+                  gmailEmailInput,
+                  gmailAppPassInput
+                );
+                if (res.ok) {
+                  setGmailAppPassInput("");
+                  setShowSmtpForm(false);
+                } else {
+                  setGmailFormError(res.error || "Verification failed");
+                }
+              } finally {
+                setConnectingGmail(false);
+              }
+            }}
+            className="rounded-md border border-line bg-canvas p-3.5 space-y-3"
+          >
+            <div className="text-[11px] text-muted">
+              <strong className="text-ink">3-Step Setup:</strong> Google Account &rarr;{" "}
+              <span className="font-mono">Security</span> &rarr; Turn ON{" "}
+              <span className="font-mono">2-Step Verification</span> &rarr; Search{" "}
+              <span className="font-mono">App passwords</span>, generate a 16-digit password, and paste below.
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end">
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] font-medium text-muted">
+                  Gmail Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={gmailEmailInput}
+                  onChange={(e) => setGmailEmailInput(e.target.value)}
+                  placeholder="you@gmail.com"
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] font-medium text-muted">
+                  16-Digit Google App Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={gmailAppPassInput}
+                  onChange={(e) => setGmailAppPassInput(e.target.value)}
+                  placeholder="abcd efgh ijkl mnop"
+                  className="mt-1 w-full rounded border border-line bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
+                />
+              </div>
+              <div className="sm:col-span-2 flex gap-2">
+                <button
+                  type="submit"
+                  disabled={connectingGmail}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-60"
+                >
+                  {connectingGmail ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : null}
+                  {connectingGmail ? "Verifying..." : "Verify & Save"}
+                </button>
+              </div>
+            </div>
+            {gmailFormError && (
+              <p className="text-[12px] text-rose-600 dark:text-rose-400">
+                {gmailFormError}
+              </p>
+            )}
+          </form>
+        )}
+      </Panel>
 
       {/* Step 1: User Role Profiles & Dedicated Resumes */}
       <Panel className="no-print p-4 space-y-3">
@@ -309,7 +572,7 @@ export default function InternshipsStudioPage() {
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 text-[12px] shrink-0">
+          <div className="flex flex-wrap items-center gap-3 text-[12px] shrink-0">
             <div className="flex items-center gap-2">
               <ToggleSwitch
                 checked={autoSendDailyMail}
@@ -317,9 +580,23 @@ export default function InternshipsStudioPage() {
                 label="Auto-Send Daily Mail"
               />
               <span className="font-medium text-ink">
-                {autoSendDailyMail ? "Auto-Send (09:30 IST)" : "Approval Queue"}
+                {autoSendDailyMail ? "Auto-Send Active" : "Approval Queue"}
               </span>
             </div>
+
+            <select
+              value={mailSettings.scheduleMode}
+              onChange={(e) =>
+                void updateMailSettings({
+                  scheduleMode: e.target.value === "per-role" ? "per-role" : "global",
+                })
+              }
+              className="rounded border border-line bg-canvas px-2 py-1 text-[11px] font-medium text-ink outline-none"
+            >
+              <option value="global">Global Daily Time</option>
+              <option value="per-role">Per-Role Batch Times</option>
+            </select>
+
             <div className="flex items-center gap-1.5">
               <span className="text-muted">Cap:</span>
               <select
@@ -331,11 +608,67 @@ export default function InternshipsStudioPage() {
                 <option value={15}>15 / day</option>
                 <option value={20}>20 / day</option>
                 <option value={25}>25 / day</option>
+                <option value={50}>50 / day</option>
               </select>
             </div>
             <span className="font-mono text-[11px] tabular-nums text-muted">
               Sent: <strong className="text-ink">{sentCount}/{dailyMailCap}</strong>
             </span>
+          </div>
+        </div>
+
+        {/* Persisted Daily Send Times (PostgreSQL mail_automation_settings) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted">
+              <Clock className="h-3 w-3" />
+              Scheduled Daily Times:
+            </span>
+            {(mailSettings.globalScheduleTimes || ["09:30"]).map((t) => (
+              <span
+                key={t}
+                className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
+              >
+                {formatTime12h(t)}
+                {(mailSettings.globalScheduleTimes || []).length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateMailSettings({
+                        globalScheduleTimes: mailSettings.globalScheduleTimes.filter(
+                          (x) => x !== t
+                        ),
+                      })
+                    }
+                    className="text-muted hover:text-ink"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="time"
+              value={newMailTime}
+              onChange={(e) => setNewMailTime(e.target.value)}
+              className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (!newMailTime) return;
+                const next = Array.from(
+                  new Set([...(mailSettings.globalScheduleTimes || []), newMailTime])
+                );
+                void updateMailSettings({ globalScheduleTimes: next });
+                setNewMailTime("");
+              }}
+              className="rounded border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
+            >
+              + Add Time
+            </button>
           </div>
         </div>
 
@@ -678,6 +1011,105 @@ export default function InternshipsStudioPage() {
           </div>
         )}
       </div>
+
+      {/* Step 4: Mail Execution Audit History (PostgreSQL mail_runs) */}
+      <Panel className="no-print overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-ink">
+              Mail Delivery &amp; Execution History
+            </h2>
+            <p className="text-[12px] text-muted">
+              Live Gmail test &amp; role application dispatches saved per account in PostgreSQL
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={refreshingRuns}
+            onClick={async () => {
+              setRefreshingRuns(true);
+              try {
+                await refreshMailRuns();
+              } finally {
+                setRefreshingRuns(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
+          >
+            {refreshingRuns ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            Refresh Logs
+          </button>
+        </div>
+
+        {mailRuns.length === 0 ? (
+          <div className="px-4 py-6 text-center text-[12px] text-muted">
+            No emails dispatched yet. Connect Gmail above and click{" "}
+            <strong className="font-medium text-ink">Send Test Email</strong> or dispatch any queued role application.
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {mailRuns.slice(0, 15).map((run) => {
+              const tone =
+                run.status === "sent"
+                  ? "success"
+                  : run.status === "error"
+                    ? "danger"
+                    : "warning";
+              const triggerLabel =
+                run.triggerSource === "test-self"
+                  ? "Test Email"
+                  : run.triggerSource === "manual-batch"
+                    ? "Batch Send"
+                    : run.triggerSource === "scheduled-cron"
+                      ? "24x7 Cron"
+                      : "Manual Send";
+              return (
+                <div
+                  key={run.id}
+                  className="flex flex-col gap-2 px-4 py-3 text-[12px] sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge
+                        tone={tone}
+                        label={run.status === "sent" ? "Sent" : run.status === "error" ? "Error" : "Skipped"}
+                      />
+                      <span className="font-medium text-ink">{run.company}</span>
+                      {run.roleName && (
+                        <span className="rounded border border-line bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                          {run.roleName}
+                        </span>
+                      )}
+                      <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                        {triggerLabel}
+                        {run.deliveryMode ? ` · ${run.deliveryMode}` : ""}
+                      </span>
+                    </div>
+                    <p
+                      className={`text-[12px] ${
+                        run.status === "error"
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-muted"
+                      }`}
+                    >
+                      To: <span className="font-mono text-ink">{run.recipientEmail || "—"}</span>
+                      {run.attachedResume ? ` · Attachment: ${run.attachedResume}` : ""}
+                      {run.errorMessage ? ` · ${run.errorMessage}` : ""}
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] text-muted">
+                    {formatRunTimestamp(run.createdAt)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Panel>
     </div>
   );
 }

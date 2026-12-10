@@ -305,6 +305,21 @@ export function buildAuthVaultApp(dataFile?: string): FastifyInstance {
     }
   );
 
+  app.post<{ Body: { userId?: string; credId?: string } }>(
+    "/vault/internal/disconnect",
+    async (req, reply) => {
+      if (req.headers["x-internal-secret"] !== AUTH_CONFIG.internalSecret) {
+        return reply.code(403).send({ error: "Forbidden internal call" });
+      }
+      const { userId, credId } = req.body || {};
+      if (!userId || !credId) {
+        return reply.code(400).send({ error: "userId and credId required" });
+      }
+      const ok = await repo.disconnectCredential(userId, credId);
+      return { disconnected: ok, id: credId };
+    }
+  );
+
   return app;
 }
 

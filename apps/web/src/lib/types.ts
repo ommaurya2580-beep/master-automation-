@@ -83,6 +83,45 @@ export interface RoleResumeProfile {
   enabled: boolean;
 }
 
+export interface GmailConnectionStatus {
+  connected: boolean;
+  status?: "active" | "revoked" | "disconnected" | "error" | "none";
+  mode: "oauth2" | "smtp" | "none";
+  email: string;
+  tokenExpiresAt?: string | null;
+  lastCheckedAt?: string | null;
+  lastError?: string;
+  oauthConfigured: boolean;
+}
+
+export interface MailAutomationSettings {
+  enabled: boolean;
+  scheduleMode: "global" | "per-role";
+  globalScheduleTimes: string[];
+  scheduleTzOffset: number;
+  dailyCap: number;
+  lastAutoSlot: string;
+  updatedAt: string;
+}
+
+export interface MailRun {
+  id: string;
+  opportunityId: string;
+  roleId: string;
+  roleName: string;
+  company: string;
+  recipientEmail: string;
+  attachedResume: string;
+  triggerSource: "manual-send" | "manual-batch" | "scheduled-cron" | "test-self";
+  status: "sent" | "skipped" | "error";
+  deliveryMode: string;
+  messageId: string;
+  gmailThreadId?: string;
+  retryCount?: number;
+  errorMessage: string;
+  createdAt: string;
+}
+
 export interface InternshipOpportunity {
   id: string;
   role: string;
