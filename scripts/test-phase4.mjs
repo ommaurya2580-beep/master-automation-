@@ -245,6 +245,20 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   };
 
   try {
+    const evilRedirectRes = await fetch(
+      `${gwBase}/api/v1/mail/oauth/url?redirectUri=${encodeURIComponent("https://evil.example.com/api/v1/mail/oauth/callback")}`,
+      { headers: { authorization: `Bearer ${accessToken}` } }
+    );
+    assert.equal(evilRedirectRes.status, 400);
+
+    const cancelCbRes = await fetch(
+      `${gwBase}/api/v1/mail/oauth/callback?error=${encodeURIComponent("access_denied';alert(1);//")}`
+    );
+    assert.equal(cancelCbRes.status, 200);
+    const cancelHtml = await cancelCbRes.text();
+    assert.ok(!cancelHtml.includes(",'*')"));
+    assert.ok(cancelHtml.includes("window.location.origin"));
+
     const oauthUrlRes = await fetch(
       `${gwBase}/api/v1/mail/oauth/url?redirectUri=${encodeURIComponent(`${gwBase}/api/v1/mail/oauth/callback`)}`,
       { headers: { authorization: `Bearer ${accessToken}` } }

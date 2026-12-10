@@ -94,6 +94,24 @@ function escapeHtml(text: string): string {
   );
 }
 
+function isAllowedOAuthRedirectUri(rawUri: string): boolean {
+  if (!rawUri) return false;
+  try {
+    const parsed = new URL(rawUri);
+    const host = parsed.hostname.toLowerCase();
+    const isLocal = host === "localhost" || host === "127.0.0.1";
+    const isVercel = host.endsWith(".vercel.app");
+    const corsOrigin = process.env.CORS_ORIGIN || "";
+    const matchesCors = corsOrigin ? parsed.origin === corsOrigin : false;
+    if (!parsed.pathname.endsWith("/api/v1/mail/oauth/callback")) return false;
+    if (parsed.protocol === "https:") return isVercel || isLocal || matchesCors;
+    if (parsed.protocol === "http:") return isLocal || matchesCors;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   const app = Fastify({ logger: false });
   const repo = createJobsMailRepository(dataDir || JOBS_CONFIG.dataDir);
@@ -142,7 +160,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         });
       }
       const userId = getUserId(req.headers);
-      const redirectUri = req.query.redirectUri || "";
+      const redirectUri = (req.query.redirectUri || "").trim();
+      if (!isAllowedOAuthRedirectUri(redirectUri)) {
+        return reply.code(400).send({
+          error: "Invalid redirectUri for Gmail OAuth callback.",
+        });
+      }
       const state = signOAuthState(
         {
           userId,
@@ -179,7 +202,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         return reply
           .type("text/html")
           .send(
-            `<html><body style="font-family:sans-serif;padding:24px;"><h3>Google OAuth Cancelled</h3><p>${escapeHtml(oauthErr)}</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth-error',provider:'gmail',error:'${escapeHtml(oauthErr)}'},'*');window.close();}</script></body></html>`
+            `<html><body style="font-family:sans-serif;padding:24px;"><h3>Google OAuth Cancelled</h3><p>${escapeHtml(oauthErr)}</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth-error',provider:'gmail',error:${JSON.stringify(oauthErr)}},window.location.origin);window.close();}</script></body></html>`
           );
       }
       const clientId = process.env.GOOGLE_CLIENT_ID || "";
@@ -223,8 +246,14 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         "https://www.googleapis.com/oauth2/v2/userinfo",
         { headers: { authorization: `Bearer ${tokenData.access_token}` } }
       );
+      if (!profileRes.ok) {
+        return reply.code(400).send({ error: "Failed to verify Google user profile" });
+      }
       const profile = (await profileRes.json()) as { email?: string };
-      const email = (profile.email || "user@gmail.com").toLowerCase();
+      const email = (profile.email || "").trim().toLowerCase();
+      if (!email) {
+        return reply.code(400).send({ error: "Google account did not return an email address" });
+      }
 
       // Preserve existing offline refresh_token if Google omitted it on repeat auth
       const existingAuth = await fetchMailAuth(userId);
@@ -240,7 +269,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         .split(/\s+/)
         .filter(Boolean);
 
-      await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
+      const vaultUpsertRes = await fetch(buildVaultUrl("/vault/internal/upsert-oauth"), {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -262,6 +291,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
           scopes: ["gmail.send", "userinfo.email"],
         }),
       });
+      if (!vaultUpsertRes.ok) {
+        return reply.code(502).send({ error: "Failed to persist encrypted OAuth token in Vault." });
+      }
 
       const acct = await repo.upsertGmailAccount({
         id: `gmail-${userId}-${email}`,
@@ -291,7 +323,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       return reply
         .type("text/html")
         .send(
-          `<html><body style="font-family:sans-serif;padding:24px;"><h3>Gmail Connected (${escapeHtml(email)})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'gmail'},'*');window.close();}</script></body></html>`
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>Gmail Connected (${escapeHtml(email)})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'gmail'},window.location.origin);window.close();}</script></body></html>`
         );
     }
   );

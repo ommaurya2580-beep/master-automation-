@@ -272,7 +272,7 @@ export async function ensureFreshOAuthAccessToken(params: {
     const nextRefresh = tokenData.refresh_token || authCfg.refreshToken;
     const scopes = authCfg.scopes || ["gmail.send", "userinfo.email"];
 
-    await fetch(buildVaultUrl("vault/internal/upsert-oauth"), {
+    const vaultUpsertRes = await fetch(buildVaultUrl("vault/internal/upsert-oauth"), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -294,6 +294,12 @@ export async function ensureFreshOAuthAccessToken(params: {
         scopes,
       }),
     });
+    if (!vaultUpsertRes.ok) {
+      return {
+        ok: false,
+        error: "Refreshed token could not be persisted in Vault.",
+      };
+    }
 
     if (repo) {
       const acct = await repo.upsertGmailAccount({

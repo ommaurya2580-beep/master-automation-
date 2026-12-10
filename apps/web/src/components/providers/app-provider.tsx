@@ -672,6 +672,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           detail: "Encrypted OAuth token stored in Vault",
           tone: "success",
         });
+      } else if (event.data?.type === "cadence-oauth-error") {
+        pushToast({
+          title: `${String(event.data.provider || "Provider").toUpperCase()} OAuth Failed`,
+          detail: String(event.data.error || "Authorization cancelled"),
+          tone: "warning",
+        });
       }
     };
     window.addEventListener("message", onMsg);

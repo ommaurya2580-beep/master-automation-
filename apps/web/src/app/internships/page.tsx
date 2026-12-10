@@ -653,7 +653,7 @@ export default function InternshipsStudioPage() {
               type="time"
               value={newMailTime}
               onChange={(e) => setNewMailTime(e.target.value)}
-              className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink outline-none"
+              className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink outline-none dark:[color-scheme:dark]"
             />
             <button
               type="button"
