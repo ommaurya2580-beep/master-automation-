@@ -1617,16 +1617,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
         if (res.ok && res.data?.resume) {
           const saved = res.data.resume;
+          const meta = res.data.meta;
+          const parseSummary = meta?.pdfType
+            ? `${meta.pdfType === "scanned" ? "Scanned PDF OCR" : "Text PDF"} · ${meta.engineUsed || "parser"}`
+            : `Confidence ${saved.parsedProfile?.confidenceScore ?? 0}%`;
           setResumes((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
           appendActivity({
             module: "mail",
             message: `Uploaded PDF resume ${fileName} (v${saved.version})`,
-            detail: `Confidence ${saved.parsedProfile?.confidenceScore ?? 0}% · Awaiting user verification`,
+            detail: `${parseSummary} · Confidence ${saved.parsedProfile?.confidenceScore ?? 0}% · Awaiting user verification`,
             status: "success",
           });
           pushToast({
             title: "Resume Uploaded & Parsed",
-            detail: `${fileName} (v${saved.version}) — verify extracted profile details.`,
+            detail: `${fileName} (v${saved.version}) [${parseSummary}] — verify extracted details.`,
             tone: "success",
           });
           const rolesRes = await fetchRoleProfiles(session.accessToken);

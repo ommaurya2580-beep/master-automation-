@@ -16,8 +16,7 @@ import {
   verifyGmailSmtpCredentials,
 } from "./mailer.js";
 import {
-  extractStructuredProfileFromText,
-  extractTextFromPdfBuffer,
+  extractStructuredProfileHybrid,
   type StructuredResumeProfile,
   validatePdfBuffer,
 } from "./pdf-parser.js";
@@ -616,15 +615,18 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       return reply.code(400).send({ error: validation.error });
     }
 
-    const rawText = await extractTextFromPdfBuffer(buffer);
-    const parsedProfile = extractStructuredProfileFromText(rawText, safeFileName);
+    const hybrid = await extractStructuredProfileHybrid({
+      buffer,
+      fileName: safeFileName,
+      slmRouterUrl: JOBS_CONFIG.slmRouterUrl,
+    });
     const saved = await repo.saveNormalizedResume({
       userId,
       resumeId: req.body?.resumeId,
       fileName: safeFileName,
       sha256Hash: validation.sha256,
       buffer,
-      parsedProfile,
+      parsedProfile: hybrid.parsedProfile,
     });
 
     await repo.insertAuditLog({
@@ -637,6 +639,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         fileName: saved.resume.fileName,
         version: saved.resume.version,
         confidenceScore: saved.parsedProfile.confidenceScore,
+        pdfType: hybrid.pdfType,
+        engineUsed: hybrid.engineUsed,
+        embeddedLinksCount: hybrid.embeddedLinksCount,
       },
     });
 
@@ -649,6 +654,11 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         mappedRoleIds: [],
       },
       parsedProfile: cleanProfile,
+      meta: {
+        pdfType: hybrid.pdfType,
+        engineUsed: hybrid.engineUsed,
+        embeddedLinksCount: hybrid.embeddedLinksCount,
+      },
     });
   });
 
@@ -845,14 +855,17 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       );
       if (mapped) finalRole = mapped.role;
     } else if (validatedBuffer) {
-      const rawText = await extractTextFromPdfBuffer(validatedBuffer);
-      const parsedProfile = extractStructuredProfileFromText(rawText, resumeFileName);
+      const hybrid = await extractStructuredProfileHybrid({
+        buffer: validatedBuffer,
+        fileName: resumeFileName,
+        slmRouterUrl: JOBS_CONFIG.slmRouterUrl,
+      });
       const savedResume = await repo.saveNormalizedResume({
         userId,
         fileName: resumeFileName,
         sha256Hash: validatedSha,
         buffer: validatedBuffer,
-        parsedProfile,
+        parsedProfile: hybrid.parsedProfile,
       });
       const mapped = await repo.mapRoleToResume(
         userId,
@@ -885,15 +898,18 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       if (!check.ok) {
         return reply.code(400).send({ error: check.error });
       }
-      const rawText = await extractTextFromPdfBuffer(buf);
-      const parsedProfile = extractStructuredProfileFromText(rawText, targetFileName);
+      const hybrid = await extractStructuredProfileHybrid({
+        buffer: buf,
+        fileName: targetFileName,
+        slmRouterUrl: JOBS_CONFIG.slmRouterUrl,
+      });
       const savedResume = await repo.saveNormalizedResume({
         userId,
         resumeId: existing.mappedResumeId || undefined,
         fileName: targetFileName,
         sha256Hash: check.sha256,
         buffer: buf,
-        parsedProfile,
+        parsedProfile: hybrid.parsedProfile,
       });
       const mapped = await repo.mapRoleToResume(
         userId,

@@ -1,9 +1,10 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { analyzeCodeWithRouter, type MaintenanceMode } from "./analyzer.js";
 import { SLM_CONFIG } from "./config.js";
+import { parseResumeWithSlm } from "./resume-parser.js";
 
 export function buildSlmRouterApp(): FastifyInstance {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
 
   app.get("/health", async () => {
     let ollamaOnline = false;
@@ -138,6 +139,40 @@ ${candidateName}`;
       body,
       engineUsed: "slm-template-synthesizer",
     };
+  });
+
+  app.post<{
+    Body: {
+      pdfType?: "text" | "scanned";
+      cleanedText?: string;
+      embeddedLinks?: string[];
+      pdfBase64?: string;
+      fileName?: string;
+    };
+  }>("/parse-resume", async (req, reply) => {
+    const body = req.body || {};
+    const pdfType = body.pdfType === "scanned" ? "scanned" : "text";
+    const cleanedText = typeof body.cleanedText === "string" ? body.cleanedText : "";
+    const embeddedLinks = Array.isArray(body.embeddedLinks) ? body.embeddedLinks : [];
+    const pdfBase64 = typeof body.pdfBase64 === "string" ? body.pdfBase64 : undefined;
+
+    if (!cleanedText.trim() && !pdfBase64) {
+      return reply
+        .code(400)
+        .send({ error: "cleanedText or pdfBase64 is required" });
+    }
+
+    const parsed = await parseResumeWithSlm({
+      pdfType,
+      cleanedText,
+      embeddedLinks,
+      pdfBase64,
+      fileName: body.fileName,
+    });
+    if (!parsed) {
+      return { ok: false, parsed: null };
+    }
+    return { ok: true, parsed };
   });
 
   return app;

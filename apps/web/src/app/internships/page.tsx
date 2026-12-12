@@ -428,8 +428,11 @@ export default function InternshipsStudioPage() {
                 </span>
               )}
               {gmailStatus.tokenExpiresAt && gmailStatus.connected && (
-                <span className="rounded border border-line bg-subtle px-2 py-0.5 font-mono text-[10px] text-muted">
-                  Token expires {formatRunTimestamp(gmailStatus.tokenExpiresAt)}
+                <span
+                  title="Short-lived access token auto-refreshes silently using your encrypted Vault refresh_token. No reconnect required."
+                  className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                >
+                  Auto-refresh ON · Next token cycle {formatRunTimestamp(gmailStatus.tokenExpiresAt)}
                 </span>
               )}
             </div>
@@ -438,7 +441,7 @@ export default function InternshipsStudioPage() {
                 ? gmailStatus.lastError ||
                   "Gmail OAuth permission was revoked or expired. Reconnect Google OAuth2 to resume sending."
                 : gmailStatus.connected
-                  ? "Encrypted tokens stored with AES-256-GCM in Auth Vault (:8001). Automatic OAuth2 refresh enabled."
+                  ? "Connected permanently via encrypted Vault refresh token (AES-256-GCM). Access tokens auto-renew hourly — no manual reconnect needed."
                   : "Primary: Connect with Google OAuth 2.0 (minimum gmail.send + email scope). Optional SMTP adapter also supported."}
             </p>
           </div>

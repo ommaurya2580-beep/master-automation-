@@ -63,20 +63,36 @@ const KNOWN_SKILLS = [
   "LangChain",
 ];
 
-const DANGEROUS_PDF_PATTERNS: { label: string; regex: RegExp }[] = [
-  { label: "/JavaScript", regex: /\/JavaScript(?=[\s/<\[()\r\n]|$)/i },
-  { label: "/JS", regex: /\/JS(?=[\s/<\[()\r\n]|$)/ },
-  { label: "/Launch", regex: /\/Launch(?=[\s/<\[()\r\n]|$)/i },
-  { label: "/RichMedia", regex: /\/RichMedia(?=[\s/<\[()\r\n]|$)/i },
-  { label: "/EmbeddedFile", regex: /\/EmbeddedFile(?=[\s/<\[()\r\n]|$)/i },
-  { label: "/SubmitForm", regex: /\/SubmitForm(?=[\s/<\[()\r\n]|$)/i },
-  { label: "/ImportData", regex: /\/ImportData(?=[\s/<\[()\r\n]|$)/i },
-  {
-    label: "/OpenAction",
-    regex:
-      /\/OpenAction\s*<<[\s\S]{0,200}?\/S\s*\/(?:JavaScript|JS|Launch|SubmitForm|ImportData|URI|GoToR|GoToE)\b/i,
-  },
+const STRICT_DANGEROUS_PDF_REGEXES: { label: string; re: RegExp }[] = [
+  { label: "/JavaScript", re: /\/JavaScript\b/ },
+  { label: "/JS", re: /\/JS(?![A-Za-z0-9])/ },
+  { label: "/Launch", re: /\/Launch\b/ },
+  { label: "/RichMedia", re: /\/RichMedia\b/ },
+  { label: "/EmbeddedFile", re: /\/EmbeddedFile\b/ },
+  { label: "/SubmitForm", re: /\/SubmitForm\b/ },
+  { label: "/ImportData", re: /\/ImportData\b/ },
 ];
+
+function stripPdfBinaryStreams(rawLatin1: string): string {
+  // Inspect only PDF object dictionaries/syntax so compressed Flate image/font bytes never false-trigger
+  return rawLatin1.replace(/stream\r?\n[\s\S]*?\r?\n?endstream/g, "\nstream\nendstream");
+}
+
+function hasUnsafeOpenAction(objectSyntax: string): boolean {
+  const re = /\/OpenAction\b/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(objectSyntax)) !== null) {
+    const windowSlice = objectSyntax.slice(match.index, match.index + 240);
+    // Allow standard PDF viewer zoom/page fit destinations like `/OpenAction [3 0 R /Fit]`
+    if (/^\s*\/OpenAction\s*\[\s*\d+\s+\d+\s+R\s+\/(?:XYZ|Fit|FitH|FitV|FitR|FitB|FitBH|FitBV)\b/.test(windowSlice)) {
+      continue;
+    }
+    if (/\/(?:JavaScript|JS|Launch|SubmitForm|ImportData|URI|GoToR)\b/.test(windowSlice)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function validatePdfBuffer(
   buffer: Buffer,
@@ -98,22 +114,64 @@ export function validatePdfBuffer(
       error: "Invalid file signature: file must start with %PDF- magic header.",
     };
   }
-  // Inspect PDF object dictionaries outside compressed image/font binary streams
-  const rawLatin = buffer.toString("latin1");
-  const dictionarySurface = rawLatin.replace(
-    /stream[\r\n][\s\S]*?endstream/g,
-    "stream endstream"
-  );
-  for (const rule of DANGEROUS_PDF_PATTERNS) {
-    if (rule.regex.test(dictionarySurface)) {
+  const objectSyntax = stripPdfBinaryStreams(buffer.toString("latin1"));
+  for (const rule of STRICT_DANGEROUS_PDF_REGEXES) {
+    if (rule.re.test(objectSyntax)) {
       return {
         ok: false,
         error: `Rejected PDF: potentially unsafe active token (${rule.label}) detected.`,
       };
     }
   }
+  if (hasUnsafeOpenAction(objectSyntax)) {
+    return {
+      ok: false,
+      error: "Rejected PDF: unsafe executable /OpenAction script detected.",
+    };
+  }
   const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
   return { ok: true, sha256 };
+}
+
+function extractPdfEmbeddedUris(buffer: Buffer): string[] {
+  const raw = buffer.toString("latin1");
+  const urls = new Set<string>();
+  const scanChunk = (chunk: string) => {
+    const uriRe = /\/URI\s*\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+    for (const m of chunk.matchAll(uriRe)) {
+      const val = m[1].replace(/\\([()\\])/g, "$1").trim();
+      if (/^(?:https?:\/\/|mailto:)/i.test(val)) {
+        urls.add(val);
+      }
+    }
+  };
+  scanChunk(raw);
+  const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
+  for (const m of raw.matchAll(streamRe)) {
+    try {
+      const inflated = zlib.inflateSync(Buffer.from(m[1], "latin1")).toString("latin1");
+      scanChunk(inflated);
+    } catch {
+      // Ignore non-deflate streams
+    }
+  }
+  return Array.from(urls).slice(0, 20);
+}
+
+export function cleanExtractedResumeText(rawText: string): string {
+  return rawText
+    .replace(/\r\n/g, "\n")
+    .replace(/\ufb00/g, "ff")
+    .replace(/\ufb01/g, "fi")
+    .replace(/\ufb02/g, "fl")
+    .replace(/\ufb03/g, "ffi")
+    .replace(/\ufb04/g, "ffl")
+    .replace(/([A-Za-z])-\n([a-z])/g, "$1$2")
+    .replace(/[●▪◦‣▸►]/g, "• ")
+    .replace(/[^\x09\x0A\x20-\x7E\u00A0-\u024F\u2013\u2014\u2022]/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function extractPdfStringsFallback(buffer: Buffer): string {
@@ -153,6 +211,7 @@ function extractPdfStringsFallback(buffer: Buffer): string {
 }
 
 export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
+  let pdfParseText = "";
   try {
     // Load internal entry directly so pdf-parse skips debug test-file lookup on import
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -160,12 +219,30 @@ export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> 
       buf: Buffer
     ) => Promise<{ text?: string }>;
     const parsed = await pdfParse(buffer);
-    const text = (parsed?.text || "").replace(/\r\n/g, "\n").trim();
-    if (text.length > 0) return text;
+    pdfParseText = cleanExtractedResumeText(parsed?.text || "");
   } catch {
     // Fall back to zero-dependency stream parser below
   }
-  return extractPdfStringsFallback(buffer);
+  if (pdfParseText.length >= 120) {
+    return pdfParseText;
+  }
+  const fallbackText = cleanExtractedResumeText(extractPdfStringsFallback(buffer));
+  return fallbackText.length > pdfParseText.length ? fallbackText : pdfParseText;
+}
+
+export async function inspectPdfBuffer(buffer: Buffer): Promise<{
+  pdfType: "text" | "scanned";
+  cleanedText: string;
+  embeddedLinks: string[];
+}> {
+  const [cleanedText, embeddedLinks] = await Promise.all([
+    extractTextFromPdfBuffer(buffer),
+    Promise.resolve(extractPdfEmbeddedUris(buffer)),
+  ]);
+  const readableWords = cleanedText.match(/[A-Za-z]{2,}/g) || [];
+  const pdfType: "text" | "scanned" =
+    cleanedText.length >= 140 && readableWords.length >= 25 ? "text" : "scanned";
+  return { pdfType, cleanedText, embeddedLinks };
 }
 
 function escapeRegExp(val: string): string {
@@ -197,16 +274,27 @@ function collectSectionLines(lines: string[], sectionPattern: RegExp): string[] 
 
 export function extractStructuredProfileFromText(
   rawText: string,
-  fileName = ""
+  fileName = "",
+  embeddedLinks: string[] = []
 ): StructuredResumeProfile {
-  const text = rawText.replace(/\r\n/g, "\n").trim();
-  const lines = text
+  const mailtoUrl = embeddedLinks.find((u) => u.toLowerCase().startsWith("mailto:"));
+  const httpLinks = embeddedLinks.filter((u) => /^https?:\/\//i.test(u));
+  const combinedLinkText =
+    httpLinks.length > 0 ? `${rawText}\n${httpLinks.join("\n")}` : rawText;
+
+  const text = combinedLinkText.replace(/\r\n/g, "\n").trim();
+  const lines = rawText
+    .replace(/\r\n/g, "\n")
     .split("\n")
     .map((l) => l.replace(/\s+/g, " ").trim())
     .filter(Boolean);
 
   const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-  const email = emailMatch ? emailMatch[0].toLowerCase() : "";
+  const email = emailMatch
+    ? emailMatch[0].toLowerCase()
+    : mailtoUrl
+      ? mailtoUrl.replace(/^mailto:/i, "").trim().toLowerCase()
+      : "";
 
   const phoneMatch = text.match(
     /(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3,5}\)?[\s.-]?)\d{3,5}[\s.-]?\d{4}/
@@ -347,5 +435,127 @@ export function extractStructuredProfileFromText(
     rawSummary,
     confidenceScore: confidence,
     verifiedByUser: false,
+  };
+}
+
+export interface HybridParseResult {
+  parsedProfile: StructuredResumeProfile;
+  pdfType: "text" | "scanned";
+  engineUsed: string;
+  embeddedLinksCount: number;
+}
+
+export async function extractStructuredProfileHybrid(params: {
+  buffer: Buffer;
+  fileName: string;
+  slmRouterUrl: string;
+}): Promise<HybridParseResult> {
+  const { pdfType, cleanedText, embeddedLinks } = await inspectPdfBuffer(params.buffer);
+  const fallback = extractStructuredProfileFromText(
+    cleanedText,
+    params.fileName,
+    embeddedLinks
+  );
+
+  try {
+    const slmBase = params.slmRouterUrl.endsWith("/")
+      ? params.slmRouterUrl
+      : `${params.slmRouterUrl}/`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(new URL("parse-resume", slmBase).toString(), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        pdfType,
+        cleanedText,
+        embeddedLinks,
+        pdfBase64:
+          pdfType === "scanned" ? params.buffer.toString("base64") : undefined,
+        fileName: params.fileName,
+      }),
+    });
+    clearTimeout(timer);
+
+    if (res.ok) {
+      const json = (await res.json()) as {
+        ok?: boolean;
+        parsed?: {
+          candidateName?: string;
+          email?: string;
+          phone?: string;
+          education?: string[];
+          skills?: string[];
+          experience?: string[];
+          projects?: ParsedResumeProject[];
+          githubUrl?: string;
+          linkedinUrl?: string;
+          portfolioUrl?: string;
+          rawSummary?: string;
+          engineUsed?: string;
+          modelUsed?: string;
+        } | null;
+      };
+
+      const ai = json.parsed;
+      if (json.ok && ai) {
+        const mergedSkills = Array.from(
+          new Set([
+            ...(Array.isArray(ai.skills) ? ai.skills : []),
+            ...fallback.skills,
+          ])
+        ).slice(0, 24);
+        const merged: StructuredResumeProfile = {
+          candidateName: ai.candidateName || fallback.candidateName,
+          email: ai.email || fallback.email,
+          phone: ai.phone || fallback.phone,
+          education:
+            Array.isArray(ai.education) && ai.education.length > 0
+              ? ai.education.slice(0, 6)
+              : fallback.education,
+          skills: mergedSkills,
+          experience:
+            Array.isArray(ai.experience) && ai.experience.length > 0
+              ? ai.experience.slice(0, 8)
+              : fallback.experience,
+          projects:
+            Array.isArray(ai.projects) && ai.projects.length > 0
+              ? ai.projects.slice(0, 8)
+              : fallback.projects,
+          githubUrl: ai.githubUrl || fallback.githubUrl,
+          linkedinUrl: ai.linkedinUrl || fallback.linkedinUrl,
+          portfolioUrl: ai.portfolioUrl || fallback.portfolioUrl,
+          rawSummary: ai.rawSummary || fallback.rawSummary,
+          confidenceScore: 15,
+          verifiedByUser: false,
+        };
+
+        let conf = 20;
+        if (merged.candidateName) conf += 15;
+        if (merged.email) conf += 15;
+        if (merged.phone || merged.githubUrl || merged.linkedinUrl) conf += 10;
+        if (merged.skills.length >= 3) conf += 15;
+        if (merged.education.length > 0) conf += 10;
+        if (merged.projects.length > 0 || merged.experience.length > 0) conf += 15;
+        merged.confidenceScore = Math.min(100, conf);
+
+        return {
+          parsedProfile: merged,
+          pdfType,
+          engineUsed: ai.engineUsed || "slm-json",
+          embeddedLinksCount: embeddedLinks.length,
+        };
+      }
+    }
+  } catch {
+    // Gracefully keep deterministic regex + embeddedLinks fallback
+  }
+
+  return {
+    parsedProfile: fallback,
+    pdfType,
+    engineUsed: "deterministic-text-regex",
+    embeddedLinksCount: embeddedLinks.length,
   };
 }

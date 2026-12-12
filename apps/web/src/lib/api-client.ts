@@ -328,6 +328,11 @@ export function uploadResumeApi(
   return gatewayRequest<{
     resume: ResumeVaultItem;
     parsedProfile: ParsedResumeProfile;
+    meta?: {
+      pdfType?: "text" | "scanned";
+      engineUsed?: string;
+      embeddedLinksCount?: number;
+    };
   }>("/api/v1/jobs/resumes/upload", {
     method: "POST",
     token,
