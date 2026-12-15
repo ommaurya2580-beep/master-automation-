@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -82,19 +83,77 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   const resumeFiles = fs.readdirSync(path.join(jobsDataDir, "resumes"));
   assert.ok(resumeFiles.some((f) => f.includes(createdRole.id)));
 
-  // 3. Crawl & Discover Internships via Gateway
-  const discoverRes = await fetch(`${gwBase}/api/v1/jobs/discover`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({}),
-  });
-  assert.equal(discoverRes.status, 200);
-  const discoverData = await discoverRes.json();
+  // 3. Crawl & Discover Internships via Gateway (using permitted Remotive mock; zero fabricated fallback)
+  const step3OrigFetch = globalThis.fetch;
+  const step3OrigLookup = dns.promises.lookup;
+  dns.promises.lookup = async (hostname, opts) => {
+    if (hostname === "remotive.com") {
+      return Array.isArray(opts) || (opts && opts.all)
+        ? [{ address: "104.26.10.22", family: 4 }]
+        : { address: "104.26.10.22", family: 4 };
+    }
+    return step3OrigLookup(hostname, opts);
+  };
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (u.startsWith("https://remotive.com/api/remote-jobs")) {
+      return new Response(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 7001,
+              title: "DevOps & Cloud Intern",
+              company_name: "SkyForge Systems",
+              candidate_required_location: "Remote",
+              url: "https://skyforge.example.dev/careers/devops-intern?utm_source=remotive",
+              tags: ["Docker", "Kubernetes", "CI/CD", "Linux"],
+              description: "<p>Hiring DevOps Intern with Docker, Kubernetes, Linux and CI/CD.</p>",
+              job_type: "internship",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (
+      u.startsWith("https://www.arbeitnow.com/") ||
+      u.startsWith("https://remoteok.com/") ||
+      u.startsWith("https://boards-api.greenhouse.io/") ||
+      u.startsWith("https://api.lever.co/") ||
+      u.startsWith("https://api.ashbyhq.com/")
+    ) {
+      return new Response("{}", { status: 404 });
+    }
+    return step3OrigFetch(input, init);
+  };
+  let discoverData;
+  try {
+    const discoverRes = await step3OrigFetch(`${gwBase}/api/v1/jobs/discover`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(discoverRes.status, 200);
+    discoverData = await discoverRes.json();
+  } finally {
+    globalThis.fetch = step3OrigFetch;
+    dns.promises.lookup = step3OrigLookup;
+  }
   assert.ok(discoverData.discoveredCount >= 1);
-  const firstOpp = discoverData.opportunities[0];
+  // Zero guessed emails: SkyForge had no email in JD so recipientEmail MUST remain empty!
+  const skyforgeOpp = discoverData.opportunities.find((o) => o.company === "SkyForge Systems");
+  assert.ok(skyforgeOpp);
+  assert.equal(skyforgeOpp.recipientEmail, "");
+  assert.equal(skyforgeOpp.verificationStatus, "no_public_contact");
+
+  // Pick a seeded deliverable opportunity (job-101) for end-to-end MIME dispatch test
+  const firstOpp =
+    discoverData.opportunities.find((o) => o.id === "job-101") ||
+    discoverData.opportunities.find((o) => Boolean(o.recipientEmail));
+  assert.ok(firstOpp);
   assert.ok(firstOpp.attachedResumeName.endsWith(".pdf"));
   assert.ok(firstOpp.emailDraft.subject.length > 5);
 
@@ -551,13 +610,15 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   assert.equal(patchedRoleJson.role.workMode, "hybrid");
   assert.equal(patchedRoleJson.role.dailyQuota, 9);
 
-  // Strict Role-Resume attachment resolution during email dispatch
+  // Remapping to a verified public-contact opportunity works on deliverable items
   const oppsList = await (
     await fetch(`${gwBase}/api/v1/jobs/opportunities`, {
       headers: { authorization: `Bearer ${accessToken}` },
     })
   ).json();
-  const targetOpp = oppsList.opportunities.find((o) => o.mailStatus !== "sent");
+  const targetOpp = oppsList.opportunities.find(
+    (o) => o.mailStatus !== "sent" && Boolean(o.recipientEmail)
+  );
   if (targetOpp) {
     const remapOppRes = await fetch(
       `${gwBase}/api/v1/jobs/opportunities/${encodeURIComponent(targetOpp.id)}`,
@@ -640,7 +701,233 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   );
   assert.equal(okDelRes.status, 200);
 
-  // 9. Health check sees jobs-resume-mailer healthy
+  // 9. Phase P3: SSRF Guard + Internal Secret Guard + ATS Dedup + Suppression List + Eligibility Hard Gate
+  const directBypassRes = await fetch(`http://127.0.0.1:${jobsPort}/roles`);
+  assert.equal(directBypassRes.status, 401);
+
+  const ssrfLocal = await fetch(`${gwBase}/api/v1/jobs/discover`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ careerUrl: "http://127.0.0.1:8001/vault" }),
+  });
+  assert.equal(ssrfLocal.status, 400);
+
+  const ssrfMetadata = await fetch(`${gwBase}/api/v1/jobs/discover`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ careerUrl: "http://169.254.169.254/latest/meta-data/" }),
+  });
+  assert.equal(ssrfMetadata.status, 400);
+
+  // Greenhouse ATS mock: 1 eligible DevOps Intern + 1 Duplicate + 1 Senior Architect (should reject via Hard Gate)
+  const p3OrigFetch = globalThis.fetch;
+  const p3OrigLookup = dns.promises.lookup;
+  const p3OrigResolveMx = dns.promises.resolveMx;
+  dns.promises.lookup = async (hostname, opts) => {
+    if (hostname === "boards-api.greenhouse.io" || hostname === "demogh.io") {
+      return Array.isArray(opts) || (opts && opts.all)
+        ? [{ address: "104.18.2.5", family: 4 }]
+        : { address: "104.18.2.5", family: 4 };
+    }
+    return p3OrigLookup(hostname, opts);
+  };
+  dns.promises.resolveMx = async (domain) => {
+    if (domain === "demogh.io") {
+      return [{ priority: 10, exchange: "aspmx.l.google.com" }];
+    }
+    return p3OrigResolveMx(domain);
+  };
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (u.includes("boards-api.greenhouse.io/v1/boards/demo-gh/jobs")) {
+      return new Response(
+        JSON.stringify({
+          jobs: [
+            {
+              id: "gh-1",
+              title: "DevOps Cloud Engineer Intern",
+              absolute_url: "https://boards.greenhouse.io/demo-gh/jobs/1",
+              location: { name: "Remote · India" },
+              content:
+                "<p>Docker Kubernetes CI/CD Linux. Contact recruiter <a href='mailto:talent@demogh.io'>Jane Doe</a></p>",
+              updated_at: "2026-12-10T00:00:00Z",
+            },
+            {
+              id: "gh-2-dup",
+              title: "DevOps Cloud Engineer Intern",
+              absolute_url: "https://boards.greenhouse.io/demo-gh/jobs/2?utm_source=test",
+              location: { name: "Remote · India" },
+              content: "<p>Docker Kubernetes CI/CD Linux role.</p>",
+            },
+            {
+              id: "gh-3-senior",
+              title: "Senior Principal Kubernetes Architect",
+              absolute_url: "https://boards.greenhouse.io/demo-gh/jobs/3",
+              location: { name: "San Francisco" },
+              content: "<p>Requires 8+ years experience leading platform teams.</p>",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (
+      u.startsWith("https://remotive.com/") ||
+      u.startsWith("https://www.arbeitnow.com/") ||
+      u.startsWith("https://remoteok.com/") ||
+      u.startsWith("https://boards-api.greenhouse.io/") ||
+      u.startsWith("https://api.lever.co/") ||
+      u.startsWith("https://api.ashbyhq.com/")
+    ) {
+      return new Response("{}", { status: 404 });
+    }
+    return p3OrigFetch(input, init);
+  };
+  let p3DiscoverJson;
+  try {
+    const p3Res = await p3OrigFetch(`${gwBase}/api/v1/jobs/discover`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        atsTargets: [
+          {
+            provider: "greenhouse",
+            slug: "demo-gh",
+            companyName: "DemoGH Labs",
+            companyDomain: "demogh.io",
+            careersUrl: "https://demogh.io/careers",
+          },
+        ],
+      }),
+    });
+    assert.equal(p3Res.status, 200);
+    p3DiscoverJson = await p3Res.json();
+  } finally {
+    globalThis.fetch = p3OrigFetch;
+    dns.promises.lookup = p3OrigLookup;
+    dns.promises.resolveMx = p3OrigResolveMx;
+  }
+
+  assert.equal(p3DiscoverJson.discoveredCount, 1);
+  assert.ok(p3DiscoverJson.telemetry.duplicatesRemoved >= 1);
+  const ghOpp = p3DiscoverJson.added[0];
+  assert.equal(ghOpp.atsProvider, "greenhouse");
+  assert.equal(ghOpp.recipientEmail, "talent@demogh.io");
+  assert.ok(ghOpp.matchBreakdown && ghOpp.matchBreakdown.weightedTotal >= 55);
+
+  // Verify companies, contacts & discovery-runs API endpoints
+  const [compList, cntList, drList] = await Promise.all([
+    fetch(`${gwBase}/api/v1/jobs/companies`, { headers: { authorization: `Bearer ${accessToken}` } }).then((r) => r.json()),
+    fetch(`${gwBase}/api/v1/jobs/contacts`, { headers: { authorization: `Bearer ${accessToken}` } }).then((r) => r.json()),
+    fetch(`${gwBase}/api/v1/jobs/discovery-runs`, { headers: { authorization: `Bearer ${accessToken}` } }).then((r) => r.json()),
+  ]);
+  assert.ok(compList.companies.some((c) => c.normalizedDomain === "demogh.io"));
+  assert.ok(cntList.contacts.some((c) => c.email === "talent@demogh.io" && c.sources.length >= 1));
+  assert.ok(drList.runs.length >= 1);
+
+  // Clean assertion using a dedicated uploaded resume so mapped PDF bytes are verified end-to-end on discovered ATS opp
+  const resForAttach = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      fileName: "Strict_Mapped_Resume.pdf",
+      pdfBase64: validPdf.toString("base64"),
+    }),
+  });
+  assert.equal(resForAttach.status, 201);
+  const resForAttachJson = await resForAttach.json();
+  const roleForAttach = await (
+    await fetch(`${gwBase}/api/v1/jobs/roles`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        roleName: "DevOps Strict Attached Role",
+        requiredSkills: ["Docker", "Kubernetes"],
+        opportunityType: "internship",
+        resumeId: resForAttachJson.resume.id,
+      }),
+    })
+  ).json();
+
+  assert.equal(
+    (
+      await fetch(`${gwBase}/api/v1/jobs/opportunities/${encodeURIComponent(ghOpp.id)}`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ matchedRoleId: roleForAttach.role.id }),
+      })
+    ).status,
+    200
+  );
+
+  const strictSendRes = await fetch(
+    `${gwBase}/api/v1/mail/send/${encodeURIComponent(ghOpp.id)}`,
+    { method: "POST", headers: { authorization: `Bearer ${accessToken}` } }
+  );
+  assert.equal(strictSendRes.status, 200);
+  const strictSendJson = await strictSendRes.json();
+  assert.equal(strictSendJson.delivery.attachedFile, "Strict_Mapped_Resume.pdf");
+  assert.equal(strictSendJson.delivery.attachmentBytes, validPdf.length);
+
+  await fetch(`${gwBase}/api/v1/jobs/roles/${encodeURIComponent(roleForAttach.role.id)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  await fetch(`${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(resForAttachJson.resume.id)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+
+  // Suppression list blocks sending immediately
+  const supAdd = await fetch(`${gwBase}/api/v1/jobs/suppression`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ email: "talent@demogh.io", reason: "user_opt_out" }),
+  });
+  assert.equal(supAdd.status, 201);
+
+  const blockedSend = await fetch(`${gwBase}/api/v1/mail/send/${encodeURIComponent(ghOpp.id)}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  assert.equal(blockedSend.status, 400);
+
+  // No-public-contact listing cannot be sent via email (400)
+  const noContactSend = await fetch(`${gwBase}/api/v1/mail/send/${encodeURIComponent(skyforgeOpp.id)}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  assert.equal(noContactSend.status, 400);
+
+  // Clean up suppression entry
+  const supDel = await fetch(
+    `${gwBase}/api/v1/jobs/suppression/${encodeURIComponent("talent@demogh.io")}`,
+    { method: "DELETE", headers: { authorization: `Bearer ${accessToken}` } }
+  );
+  assert.equal(supDel.status, 200);
+
+  // 10. Health check sees jobs-resume-mailer healthy
   const healthRes = await fetch(`${gwBase}/api/v1/gateway/health`);
   assert.equal(healthRes.status, 200);
   const healthData = await healthRes.json();

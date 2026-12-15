@@ -11,6 +11,7 @@ import React, {
 } from "react";
 import {
   addGitHubRepo,
+  addSuppressionApi,
   approveGitHubRepoPatch,
   bulkUpdateGitHubRepos,
   connectGmailSmtpApi,
@@ -24,7 +25,9 @@ import {
   discoverOpportunitiesApi,
   downloadResumeBlobApi,
   enableAllGitHubRepos,
+  fetchContactsApi,
   fetchCopilotApplicationsApi,
+  fetchDiscoveryRunsApi,
   fetchGatewayHealth,
   fetchGitHubOAuthUrlApi,
   fetchGitHubRepos,
@@ -37,6 +40,7 @@ import {
   fetchRemoteGitHubReposApi,
   fetchResumesApi,
   fetchRoleProfiles,
+  fetchSuppressionsApi,
   fetchVaultCredentials,
   getPublicGatewayBase,
   loginWithGateway,
@@ -44,6 +48,7 @@ import {
   refreshGatewayToken,
   refreshGmailTokenApi,
   registerWithGateway,
+  removeSuppressionApi,
   resumeCopilotAppApi,
   runCopilotBatchApi,
   saveVaultCredential,
@@ -61,6 +66,7 @@ import {
   uploadResumeApi,
   uploadRoleResumeApi,
   verifyAuthSessionApi,
+  verifyContactApi,
   verifyResumeProfileApi,
 } from "@/lib/api-client";
 import {
@@ -87,7 +93,9 @@ import {
   ActivityEvent,
   AutomationRun,
   CommitPolicy,
+  ContactEntry,
   CopilotApplication,
+  DiscoveryRunSummary,
   EnvironmentMode,
   GmailConnectionStatus,
   InternshipOpportunity,
@@ -100,6 +108,7 @@ import {
   ResumeVaultItem,
   RoleResumeProfile,
   ServiceHealth,
+  SuppressionEntry,
   ThemeMode,
   UserSession,
   VaultCredential,
@@ -246,7 +255,13 @@ interface AppContextValue {
   deleteRoleProfile: (roleId: string) => Promise<void>;
   toggleRoleProfile: (roleId: string) => void;
   assignJobResume: (jobId: string, roleId: string) => void;
-  discoverInternships: (careerUrl?: string) => void;
+  discoverInternships: (careerUrl?: string) => Promise<void>;
+  discoveryTelemetry: DiscoveryRunSummary | null;
+  suppressions: SuppressionEntry[];
+  contacts: ContactEntry[];
+  suppressEmail: (email: string, reason?: string) => Promise<void>;
+  removeSuppressedEmail: (email: string) => Promise<void>;
+  verifyContactById: (contactId: string) => Promise<void>;
   updateEmailDraft: (jobId: string, subject: string, body: string) => void;
   sendTailoredMail: (jobId: string) => void;
   sendAllQueuedMails: () => void;
@@ -334,6 +349,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [resumes, setResumes] = useState<ResumeVaultItem[]>([]);
   const [roleProfiles, setRoleProfiles] = useState<RoleResumeProfile[]>([]);
   const [internships, setInternships] = useState<InternshipOpportunity[]>([]);
+  const [discoveryTelemetry, setDiscoveryTelemetry] =
+    useState<DiscoveryRunSummary | null>(null);
+  const [suppressions, setSuppressions] = useState<SuppressionEntry[]>([]);
+  const [contacts, setContacts] = useState<ContactEntry[]>([]);
   const [gmailStatus, setGmailStatus] = useState<GmailConnectionStatus>({
     connected: false,
     status: "none",
@@ -635,6 +654,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setInternships([]);
         }
       });
+      const discoveryRunsTask = fetchDiscoveryRunsApi(token).then((drRes) => {
+        if (drRes.ok && Array.isArray(drRes.data?.runs) && drRes.data.runs[0]) {
+          setDiscoveryTelemetry(drRes.data.runs[0]);
+        }
+      });
+      const contactsTask = fetchContactsApi(token).then((cRes) => {
+        if (cRes.ok && Array.isArray(cRes.data?.contacts)) {
+          setContacts(cRes.data.contacts);
+        }
+      });
+      const suppressTask = fetchSuppressionsApi(token).then((sRes) => {
+        if (sRes.ok && Array.isArray(sRes.data?.suppressions)) {
+          setSuppressions(sRes.data.suppressions);
+        }
+      });
       const gmailStatusTask = fetchGmailStatusApi(token).then((gRes) => {
         if (gRes.ok && gRes.data) {
           setGmailStatus(gRes.data);
@@ -677,6 +711,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         resumesTask,
         rolesTask,
         oppsTask,
+        discoveryRunsTask,
+        contactsTask,
+        suppressTask,
         gmailStatusTask,
         mailSettingsTask,
         mailRunsTask,
@@ -2043,91 +2080,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
         if (res.ok && Array.isArray(res.data?.opportunities)) {
           setInternships(res.data.opportunities);
+          if (res.data.telemetry) {
+            setDiscoveryTelemetry(res.data.telemetry);
+          }
+          const cRes = await fetchContactsApi(session.accessToken);
+          if (cRes.ok && Array.isArray(cRes.data?.contacts)) {
+            setContacts(cRes.data.contacts);
+          }
           appendActivity({
             module: "mail",
-            message: `Crawler discovered ${res.data.discoveredCount} new role(s) via :8003`,
+            message: `Discovery found ${res.data.discoveredCount} matched role(s)`,
             detail: careerUrl
               ? `Scanned official site: ${careerUrl}`
-              : "Crawled startup feeds & matched uploaded role PDFs",
+              : `ATS + Feeds: ${res.data.telemetry?.listingsFound ?? 0} scanned, ${res.data.telemetry?.duplicatesRemoved ?? 0} deduplicated`,
             status: "info",
           });
           pushToast({
-            title: `Discovered ${res.data.discoveredCount} Role(s) (:8003)`,
-            detail: "Auto-matched PDF resumes & generated SLM pitches",
+            title: `Discovered ${res.data.discoveredCount} Verified Match(es)`,
+            detail: `${res.data.telemetry?.companiesDiscovered ?? 0} companies checked · ${res.data.telemetry?.duplicatesRemoved ?? 0} duplicates prevented`,
             tone: "success",
           });
           return;
         }
+        pushToast({
+          title: "Discovery Blocked / Failed",
+          detail: res.error || "Unable to discover roles right now",
+          tone: "warning",
+        });
+        return;
       }
 
-      const activeRoles = roleProfiles.filter((r) => r.enabled);
-      const chosenRole =
-        activeRoles[Math.floor(Math.random() * activeRoles.length)] ??
-        roleProfiles[0];
-      const newJob: InternshipOpportunity = {
-        id: `job-${Date.now()}`,
-        role: `${chosenRole?.roleName || "Software Engineering Intern"}`,
-        company: "Arcadia Infra",
-        location: "Bengaluru · Startup Career",
-        stipend: "INR 40,000 / mo",
-        source: "Startup Career",
-        sourceUrl: careerUrl || "https://arcadiainfra.dev/careers/intern",
-        matchedRoleId: chosenRole?.id || "role-fullstack",
-        attachedResumeName:
-          chosenRole?.resumeFileName || "Om_Maurya_FullStack_Resume.pdf",
-        matchScore: 95,
-        postedAgo: "Just now",
-        techStack: chosenRole?.keywords.slice(0, 5) ?? [
-          "TypeScript",
-          "Next.js",
-          "Python",
-        ],
-        recipientEmail: "eng-hiring@arcadiainfra.dev",
-        mailStatus: "queued",
-        jdSummary:
-          "Discovered from startup career portal & official site crawler. Looking for an intern matching your configured role skills.",
-        tailoredResume: {
-          headline: `${chosenRole?.roleName || "Software Intern"} · ${chosenRole?.keywords.slice(0, 3).join(", ")}`,
-          targetSummary:
-            "Engineering student matching startup requirements with verified project work and role-specific resume attachment.",
-          highlightedSkills: chosenRole?.keywords ?? ["TypeScript", "Next.js"],
-          featuredProjects: [
-            {
-              name: "Cadence Career & Repo Ops",
-              impact:
-                "Unified microservices platform with JWT gateway, AST GitHub maintainer, and multi-role mail automation.",
-              stack: ["Next.js", "TypeScript", "FastAPI", "Redis"],
-            },
-          ],
-          atsScore: 95,
-        },
-        emailDraft: {
-          subject: `Application: ${chosenRole?.roleName || "Software Intern"} — Om Maurya`,
-          body: `Hi Arcadia Infra Team,
-
-I found your opening on your official careers page for the ${chosenRole?.roleName || "Software Intern"} role.
-
-Based on your stack requirements (${(chosenRole?.keywords ?? ["TypeScript"]).slice(0, 4).join(", ")}), I have attached my dedicated role resume (${chosenRole?.resumeFileName || "Resume.pdf"}) and would welcome a brief technical chat.
-
-Best,
-Om Maurya
-github.com/om-maurya`,
-        },
-      };
-      setInternships((prev) => [newJob, ...prev]);
-      appendActivity({
-        module: "mail",
-        message: `Crawled startup & official sites → matched ${newJob.company}`,
-        detail: `Auto-attached ${newJob.attachedResumeName} + drafted role-specific mail`,
-        status: "info",
-      });
       pushToast({
-        title: "New Startup Role Discovered (95%)",
-        detail: `${newJob.company} → Attached ${newJob.attachedResumeName}`,
-        tone: "success",
+        title: "Sign in to Gateway Mode",
+        detail: "Live ATS & career discovery requires an active authenticated session.",
+        tone: "warning",
       });
     },
-    [appendActivity, envMode, pushToast, roleProfiles, session]
+    [appendActivity, envMode, pushToast, session]
+  );
+
+  const suppressEmail = useCallback(
+    async (email: string, reason = "user_opt_out") => {
+      if (envMode !== "gateway" || !session?.accessToken) return;
+      const res = await addSuppressionApi(session.accessToken, { email, reason });
+      if (res.ok && res.data?.suppression) {
+        const saved = res.data.suppression;
+        setSuppressions((prev) => [saved, ...prev.filter((s) => s.email !== saved.email)]);
+        setInternships((prev) =>
+          prev.map((j) =>
+            j.recipientEmail.toLowerCase() === email.toLowerCase()
+              ? { ...j, verificationStatus: "invalid_or_bounced" }
+              : j
+          )
+        );
+        pushToast({
+          title: "Added to Suppression List",
+          detail: `${email} will never be emailed automatically.`,
+          tone: "info",
+        });
+      }
+    },
+    [envMode, pushToast, session]
+  );
+
+  const removeSuppressedEmail = useCallback(
+    async (email: string) => {
+      if (envMode !== "gateway" || !session?.accessToken) return;
+      const res = await removeSuppressionApi(session.accessToken, email);
+      if (res.ok) {
+        setSuppressions((prev) => prev.filter((s) => s.email !== email.toLowerCase()));
+      }
+    },
+    [envMode, session]
+  );
+
+  const verifyContactById = useCallback(
+    async (contactId: string) => {
+      if (envMode !== "gateway" || !session?.accessToken) return;
+      const res = await verifyContactApi(session.accessToken, contactId);
+      if (res.ok && res.data?.contact) {
+        setContacts((prev) =>
+          prev.map((c) => (c.id === contactId ? res.data!.contact : c))
+        );
+      }
+    },
+    [envMode, session]
   );
 
   const updateEmailDraft = useCallback(
@@ -2737,6 +2774,12 @@ github.com/om-maurya`,
       toggleRoleProfile,
       assignJobResume,
       discoverInternships,
+      discoveryTelemetry,
+      suppressions,
+      contacts,
+      suppressEmail,
+      removeSuppressedEmail,
+      verifyContactById,
       updateEmailDraft,
       sendTailoredMail,
       sendAllQueuedMails,
@@ -2820,6 +2863,12 @@ github.com/om-maurya`,
       toggleRoleProfile,
       assignJobResume,
       discoverInternships,
+      discoveryTelemetry,
+      suppressions,
+      contacts,
+      suppressEmail,
+      removeSuppressedEmail,
+      verifyContactById,
       updateEmailDraft,
       sendTailoredMail,
       sendAllQueuedMails,

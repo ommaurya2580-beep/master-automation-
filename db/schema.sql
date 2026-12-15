@@ -275,3 +275,110 @@ CREATE TABLE IF NOT EXISTS role_resume_mapping (
   UNIQUE (user_id, role_id),
   FOREIGN KEY (user_id, role_id) REFERENCES role_profiles(user_id, id) ON DELETE CASCADE
 );
+
+-- Phase P3: Shared Companies, Upgraded Opportunity Dedup, Contacts, Evidence & Suppression
+CREATE TABLE IF NOT EXISTS companies (
+  id TEXT PRIMARY KEY,
+  normalized_name TEXT NOT NULL,
+  normalized_domain TEXT UNIQUE NOT NULL,
+  official_website TEXT NOT NULL DEFAULT '',
+  careers_url TEXT NOT NULL DEFAULT '',
+  ats_provider TEXT NOT NULL DEFAULT '',
+  ats_slug TEXT NOT NULL DEFAULT '',
+  etag TEXT NOT NULL DEFAULT '',
+  last_modified TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  last_checked_at TIMESTAMPTZ,
+  next_scan_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  consecutive_unchanged INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_companies_next_scan
+  ON companies (status, next_scan_at);
+
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS company_id TEXT;
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS ats_provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS ats_job_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS canonical_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS job_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS normalized_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'any';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS source_references JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS match_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS opportunity_status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS published_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS expires_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS apply_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS contact_source_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS source_confidence INTEGER NOT NULL DEFAULT 70;
+ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS eligibility_notes TEXT NOT NULL DEFAULT '';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_opp_user_job_hash
+  ON internship_opportunities (user_id, job_hash)
+  WHERE job_hash <> '';
+
+CREATE TABLE IF NOT EXISTS contacts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  company_id TEXT REFERENCES companies(id) ON DELETE CASCADE,
+  opportunity_id TEXT NOT NULL DEFAULT '',
+  role_id TEXT NOT NULL DEFAULT '',
+  recruiter_name TEXT NOT NULL DEFAULT '',
+  designation TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL,
+  verification_status TEXT NOT NULL DEFAULT 'mailbox_unknown',
+  verification_details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, email)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_user_company
+  ON contacts (user_id, company_id);
+
+CREATE TABLE IF NOT EXISTS contact_sources (
+  id TEXT PRIMARY KEY,
+  contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  source_url TEXT NOT NULL,
+  discovery_method TEXT NOT NULL DEFAULT 'official_careers',
+  evidence_snippet TEXT NOT NULL DEFAULT '',
+  discovered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS suppression_list (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  domain TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT 'user_opt_out',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, email)
+);
+
+CREATE INDEX IF NOT EXISTS idx_suppression_user_domain
+  ON suppression_list (user_id, domain);
+
+CREATE TABLE IF NOT EXISTS discovery_runs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  trigger_source TEXT NOT NULL DEFAULT 'manual',
+  companies_discovered INTEGER NOT NULL DEFAULT 0,
+  career_pages_checked INTEGER NOT NULL DEFAULT 0,
+  listings_found INTEGER NOT NULL DEFAULT 0,
+  active_internships INTEGER NOT NULL DEFAULT 0,
+  relevant_matches INTEGER NOT NULL DEFAULT 0,
+  duplicates_removed INTEGER NOT NULL DEFAULT 0,
+  verified_contacts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'completed',
+  errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovery_runs_user_created
+  ON discovery_runs (user_id, created_at DESC);

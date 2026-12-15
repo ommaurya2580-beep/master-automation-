@@ -1,171 +1,387 @@
-import type { JobSource, RoleResumeRecord } from "./store.js";
+import {
+  type DiscoveredAtsTarget,
+  type DiscoveredJobCandidate,
+  fetchJobsFromAtsTarget,
+  PUBLIC_ATS_SEEDS,
+} from "./ats-discovery.js";
+import {
+  type ContactVerificationStatus,
+  verifyContactEmail,
+} from "./contact-verifier.js";
+import {
+  canonicalizeJobUrl,
+  computeJobHash,
+  normalizeCompanyName,
+  normalizeDomain,
+  normalizeJobTitle,
+  trigramSimilarity,
+} from "./dedup.js";
+import { evaluateJobAgainstRoles, type MatchBreakdown } from "./matching-engine.js";
+import {
+  crawlOfficialCareerDomain,
+  fetchPermittedJobFeeds,
+  searchSerperAtsBoards,
+} from "./search-discovery.js";
+import { validatePublicHttpUrl } from "./security-net.js";
+import type { JobSource, RoleResumeRecord, WorkMode } from "./store.js";
 
 export interface RawDiscoveredRole {
   role: string;
   company: string;
+  companyDomain: string;
   location: string;
+  workMode: WorkMode;
   stipend: string;
+  opportunityType: "internship" | "fulltime";
   source: JobSource;
   sourceUrl: string;
+  applyUrl: string;
+  atsProvider: string;
+  atsJobId: string;
   techStack: string[];
   recipientEmail: string;
+  contactName: string;
+  contactDesignation: string;
+  contactSourceUrl: string;
+  contactDiscoveryMethod:
+    | "job_description"
+    | "official_careers"
+    | "official_contact"
+    | "official_about_team";
+  contactEvidenceSnippet: string;
+  verificationStatus: ContactVerificationStatus;
+  verificationDetails: Record<string, unknown>;
   jdSummary: string;
+  jdRawText: string;
+  publishedAt: string;
+  sourceConfidence: number;
+  jobHash: string;
+  normalizedTitle: string;
+  sourceReferences: { source: string; url: string; discoveredAt: string }[];
+  matchedRole: RoleResumeRecord;
+  matchScore: number;
+  matchBreakdown: MatchBreakdown;
+}
+
+export interface DiscoveryRunTelemetry {
+  companiesDiscovered: number;
+  careerPagesChecked: number;
+  listingsFound: number;
+  activeInternships: number;
+  relevantMatches: number;
+  duplicatesRemoved: number;
+  verifiedContacts: number;
+  errors: string[];
 }
 
 export async function crawlOfficialCareerUrl(
   url: string
-): Promise<RawDiscoveredRole | null> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { "user-agent": "CadenceCareerCrawler/1.0" },
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const html = await res.text();
-
-    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-    const emailMatch = html.match(
-      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/
-    );
-    const host = new URL(url).hostname.replace(/^www\./, "");
-    const company = host.split(".")[0] || "Company";
-    const cleanedTitle = (titleMatch?.[1] || `${company} Engineering Intern`)
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 72);
-
-    const detectedStack = [
-      "TypeScript",
-      "React",
-      "Next.js",
-      "Node.js",
-      "Python",
-      "FastAPI",
-      "PostgreSQL",
-      "Docker",
-    ].filter((kw) => html.toLowerCase().includes(kw.toLowerCase()));
-
-    return {
-      role: cleanedTitle,
-      company: company.charAt(0).toUpperCase() + company.slice(1),
-      location: "Official Career Portal",
-      stipend: "Per company norms",
-      source: "Official Site",
-      sourceUrl: url,
-      techStack:
-        detectedStack.length > 0 ? detectedStack : ["TypeScript", "Python"],
-      recipientEmail: emailMatch?.[0] || `careers@${host}`,
-      jdSummary: `Crawled directly from ${url}. Found ${detectedStack.join(", ") || "engineering"} stack indicators.`,
-    };
-  } catch {
-    return null;
+): Promise<DiscoveredJobCandidate[]> {
+  const urlCheck = await validatePublicHttpUrl(url);
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.error);
   }
+  const crawled = await crawlOfficialCareerDomain(urlCheck.url.toString());
+  return crawled.jobs;
 }
 
-export async function crawlPublicStartupFeeds(): Promise<RawDiscoveredRole[]> {
-  const discovered: RawDiscoveredRole[] = [];
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(
-      "https://remotive.com/api/remote-jobs?category=software-dev&limit=8",
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = (await res.json()) as {
-        jobs?: {
-          title?: string;
-          company_name?: string;
-          candidate_required_location?: string;
-          url?: string;
-          tags?: string[];
-        }[];
-      };
-      const techRegex =
-        /(software|developer|engineer|react|next|node|typescript|javascript|python|fastapi|frontend|backend|full[- ]?stack|devops|intern|web|mobile|data|ai|ml)/i;
-      const techJobs = (data.jobs || []).filter((job) => {
-        const hay = `${job.title || ""} ${(job.tags || []).join(" ")}`;
-        return techRegex.test(hay);
-      });
-
-      for (const job of techJobs.slice(0, 3)) {
-        if (!job.title || !job.company_name) continue;
-        const domainGuess =
-          job.company_name.toLowerCase().replace(/[^a-z0-9]/g, "") + ".com";
-        discovered.push({
-          role: job.title,
-          company: job.company_name,
-          location: job.candidate_required_location || "Remote",
-          stipend: "Startup Competitive",
-          source: "Startup Career",
-          sourceUrl: job.url || `https://${domainGuess}/careers`,
-          techStack: (job.tags || []).slice(0, 5),
-          recipientEmail: `careers@${domainGuess}`,
-          jdSummary: `Live listing discovered from startup feed for ${job.title} at ${job.company_name}.`,
-        });
-      }
-    }
-  } catch {
-    // Offline or rate-limited: fall back to curated startup/official discoveries
-  }
-
-  if (discovered.length === 0) {
-    discovered.push(
-      {
-        role: "Software Development Intern (TypeScript + Python)",
-        company: "Arcadia Infra",
-        location: "Bengaluru · Startup Career",
-        stipend: "INR 40,000 / mo",
-        source: "Startup Career",
-        sourceUrl: "https://arcadiainfra.dev/careers/intern",
-        techStack: ["TypeScript", "Next.js", "Python", "FastAPI", "PostgreSQL"],
-        recipientEmail: "eng-hiring@arcadiainfra.dev",
-        jdSummary:
-          "Discovered from startup career portal & official site crawler. Looking for an intern building Next.js dashboards & FastAPI workers.",
-      },
-      {
-        role: "Frontend React Intern (UI Architecture)",
-        company: "PixelForge Labs",
-        location: "Remote · India",
-        stipend: "INR 28,000 / mo",
-        source: "Official Site",
-        sourceUrl: "https://pixelforge.in/careers/react-intern",
-        techStack: ["React", "TypeScript", "Tailwind CSS", "Design Systems"],
-        recipientEmail: "talent@pixelforge.in",
-        jdSummary:
-          "Build modular React component primitives and responsive design systems.",
-      }
-    );
-  }
-
-  return discovered;
+export async function crawlPublicStartupFeeds(): Promise<DiscoveredJobCandidate[]> {
+  const { jobs } = await fetchPermittedJobFeeds();
+  return jobs;
 }
 
 export function matchBestRoleProfile(
-  raw: RawDiscoveredRole,
+  raw: {
+    role: string;
+    jdSummary: string;
+    techStack: string[];
+    location?: string;
+    opportunityType?: "internship" | "fulltime";
+    workMode?: WorkMode;
+  },
   roles: RoleResumeRecord[]
-): { roleProfile: RoleResumeRecord; matchScore: number } {
-  const active = roles.filter((r) => r.enabled);
-  const pool = active.length > 0 ? active : roles;
-  const hay = `${raw.role} ${raw.jdSummary} ${raw.techStack.join(" ")}`.toLowerCase();
+): { roleProfile: RoleResumeRecord; matchScore: number; breakdown: MatchBreakdown } {
+  const evaluated = evaluateJobAgainstRoles(
+    {
+      title: raw.role,
+      jdSummary: raw.jdSummary,
+      techStack: raw.techStack,
+      location: raw.location || "Remote",
+      opportunityType: raw.opportunityType || "internship",
+      workMode: raw.workMode || "any",
+    },
+    roles
+  );
+  return {
+    roleProfile: evaluated.roleProfile || roles[0],
+    matchScore: evaluated.matchScore,
+    breakdown: evaluated.breakdown,
+  };
+}
 
-  let best = pool[0];
-  let bestScore = 76;
+/**
+ * Full zero-manual-URL discovery pipeline:
+ * 1. Validates optional careerUrl via SSRF firewall
+ * 2. Scans Public ATS APIs (Greenhouse, Lever, Ashby) + Permitted Feeds (Remotive, Arbeitnow, RemoteOK)
+ *    + optional Serper Search ATS targets + Official career sites
+ * 3. Deduplicates companies & cross-platform jobs (canonical URL, ATS ID, SHA256 hash, trigram JD similarity)
+ * 4. Scores & filters using weighted 35/25/15/10/5/10 matching + eligibility hard gate (reject < 55)
+ * 5. Extracts ONLY publicly published contacts & runs honest DNS MX / risk / suppression checks
+ */
+export async function runAutonomousDiscoveryPipeline(params: {
+  roles: RoleResumeRecord[];
+  careerUrl?: string;
+  existingJobHashes?: Set<string>;
+  suppressedEmails?: Set<string>;
+  suppressedDomains?: Set<string>;
+  extraAtsTargets?: DiscoveredAtsTarget[];
+}): Promise<{
+  candidates: RawDiscoveredRole[];
+  companyEntries: {
+    normalizedName: string;
+    normalizedDomain: string;
+    officialWebsite: string;
+    careersUrl: string;
+    atsProvider: string;
+    atsSlug: string;
+  }[];
+  telemetry: DiscoveryRunTelemetry;
+}> {
+  const activeRoles = params.roles.filter((r) => r.enabled);
+  const rolePool = activeRoles.length > 0 ? activeRoles : params.roles;
+  const errors: string[] = [];
+  let careerPagesChecked = 0;
+  const rawCandidates: DiscoveredJobCandidate[] = [];
+  const companyMap = new Map<
+    string,
+    {
+      normalizedName: string;
+      normalizedDomain: string;
+      officialWebsite: string;
+      careersUrl: string;
+      atsProvider: string;
+      atsSlug: string;
+    }
+  >();
 
-  for (const rp of pool) {
-    const hits = rp.keywords.filter((kw) => hay.includes(kw.toLowerCase())).length;
-    const roleNameHit = hay.includes(rp.roleName.split(" ")[0].toLowerCase()) ? 1 : 0;
-    const score = Math.min(98, 72 + hits * 6 + roleNameHit * 6);
-    if (score > bestScore) {
-      bestScore = score;
-      best = rp;
+  // 1. Optional custom career URL (strict SSRF guard!)
+  if (params.careerUrl && params.careerUrl.trim()) {
+    const check = await validatePublicHttpUrl(params.careerUrl);
+    if (!check.ok) {
+      throw new Error(`Unsafe or invalid URL rejected: ${check.error}`);
+    }
+    const crawled = await crawlOfficialCareerDomain(check.url.toString());
+    careerPagesChecked += crawled.pagesChecked;
+    rawCandidates.push(...crawled.jobs);
+
+    const domain = normalizeDomain(check.url.hostname);
+    companyMap.set(domain, {
+      normalizedName: normalizeCompanyName(domain.split(".")[0] || domain),
+      normalizedDomain: domain,
+      officialWebsite: `${check.url.protocol}//${check.url.host}`,
+      careersUrl: check.url.toString(),
+      atsProvider: crawled.atsTargetsDetected[0]?.provider || "",
+      atsSlug: crawled.atsTargetsDetected[0]?.slug || "",
+    });
+  } else {
+    // 2. Zero-manual-URL autonomous fan-out across ATS APIs, Permitted Feeds & Search
+    const roleNames = rolePool.map((r) => r.roleName);
+    const [feedResult, serperTargets] = await Promise.all([
+      fetchPermittedJobFeeds(),
+      searchSerperAtsBoards(roleNames),
+    ]);
+    errors.push(...feedResult.errors);
+    rawCandidates.push(...feedResult.jobs);
+
+    const combinedAtsTargets: DiscoveredAtsTarget[] = [
+      ...(params.extraAtsTargets || []),
+      ...serperTargets,
+      ...PUBLIC_ATS_SEEDS,
+    ];
+    // Deduplicate ATS targets & bound per-run count for serverless latency safety
+    const uniqueTargets = new Map<string, DiscoveredAtsTarget>();
+    for (const t of combinedAtsTargets) {
+      const k = `${t.provider}:${t.slug}`;
+      if (!uniqueTargets.has(k)) uniqueTargets.set(k, t);
+    }
+
+    const atsSlice = Array.from(uniqueTargets.values()).slice(0, 8);
+    const atsResults = await Promise.allSettled(
+      atsSlice.map(async (target) => {
+        const jobs = await fetchJobsFromAtsTarget(target);
+        careerPagesChecked += 1;
+        if (target.companyDomain || target.slug) {
+          const dom =
+            normalizeDomain(target.companyDomain) || `${target.slug}.${target.provider}.io`;
+          companyMap.set(dom, {
+            normalizedName: normalizeCompanyName(target.companyName || target.slug),
+            normalizedDomain: dom,
+            officialWebsite: target.companyDomain ? `https://${target.companyDomain}` : "",
+            careersUrl: target.careersUrl || "",
+            atsProvider: target.provider,
+            atsSlug: target.slug,
+          });
+        }
+        return jobs;
+      })
+    );
+    for (const r of atsResults) {
+      if (r.status === "fulfilled") {
+        rawCandidates.push(...r.value);
+      } else {
+        errors.push(`ATS scan error: ${r.reason instanceof Error ? r.reason.message : "failed"}`);
+      }
     }
   }
 
-  return { roleProfile: best, matchScore: bestScore };
+  // Register companies discovered from feed candidates too
+  for (const cand of rawCandidates) {
+    const dom =
+      normalizeDomain(cand.companyDomain) ||
+      normalizeDomain(cand.sourceUrl) ||
+      `${normalizeCompanyName(cand.company).replace(/\s+/g, "") || "company"}.unknown`;
+    if (dom && !companyMap.has(dom)) {
+      companyMap.set(dom, {
+        normalizedName: normalizeCompanyName(cand.company) || cand.company.toLowerCase(),
+        normalizedDomain: dom,
+        officialWebsite: cand.companyDomain ? `https://${cand.companyDomain}` : "",
+        careersUrl: cand.sourceUrl,
+        atsProvider: cand.atsProvider,
+        atsSlug: "",
+      });
+    }
+  }
+
+  // 3. Cross-platform Deduplication + Weighted Role Matching + Hard Gate
+  const seenHashes = new Set<string>(params.existingJobHashes || []);
+  const seenUrls = new Set<string>();
+  const acceptedByCompany = new Map<string, RawDiscoveredRole[]>();
+  const results: RawDiscoveredRole[] = [];
+
+  let activeInternships = 0;
+  let duplicatesRemoved = 0;
+  let verifiedContacts = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const cand of rawCandidates) {
+    if (cand.opportunityType === "internship") activeInternships += 1;
+
+    const cleanUrl = canonicalizeJobUrl(cand.sourceUrl);
+    const domainOrName = cand.companyDomain || cand.company;
+    const jobHash = computeJobHash({
+      companyDomainOrName: domainOrName,
+      title: cand.role,
+      location: cand.location,
+    });
+    const normTitle = normalizeJobTitle(cand.role);
+
+    if (seenUrls.has(cleanUrl) || seenHashes.has(jobHash)) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    // Near-duplicate check within same company (JD trigram similarity >= 0.85)
+    const compKey = normalizeCompanyName(cand.company) || domainOrName.toLowerCase();
+    const existingForComp = acceptedByCompany.get(compKey) || [];
+    const nearDup = existingForComp.find(
+      (prev) =>
+        trigramSimilarity(prev.jdRawText || prev.jdSummary, cand.jdRawText || cand.jdSummary) >= 0.85
+    );
+    if (nearDup) {
+      nearDup.sourceReferences.push({
+        source: cand.source,
+        url: cleanUrl,
+        discoveredAt: nowIso,
+      });
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    // Evaluate with Weighted 35/25/15/10/5/10 Formula + Hard Eligibility Gate
+    const evaluated = evaluateJobAgainstRoles(
+      {
+        title: cand.role,
+        jdSummary: cand.jdSummary,
+        techStack: cand.techStack,
+        location: cand.location,
+        opportunityType: cand.opportunityType,
+        workMode: cand.workMode,
+      },
+      rolePool
+    );
+
+    if (!evaluated.breakdown.eligible || !evaluated.roleProfile) {
+      continue; // Hard gate or < 55 reject
+    }
+
+    // 4. Honest Public HR Contact Extraction & 6-State DNS MX Verification (NEVER guess email!)
+    const topContact = cand.discoveredContacts[0];
+    const verified = await verifyContactEmail({
+      email: topContact?.email || "",
+      isPublishedPublicly: Boolean(topContact),
+      isOfficialDomain: Boolean(topContact?.isOfficialDomain),
+      suppressedEmails: params.suppressedEmails,
+      suppressedDomains: params.suppressedDomains,
+    });
+
+    if (verified.status === "verified_public" || verified.status === "mx_verified") {
+      verifiedContacts += 1;
+    }
+
+    seenUrls.add(cleanUrl);
+    seenHashes.add(jobHash);
+
+    const record: RawDiscoveredRole = {
+      role: cand.role,
+      company: cand.company,
+      companyDomain: normalizeDomain(cand.companyDomain || cand.sourceUrl),
+      location: cand.location,
+      workMode: cand.workMode,
+      stipend: cand.stipend,
+      opportunityType: cand.opportunityType,
+      source: cand.source,
+      sourceUrl: cleanUrl,
+      applyUrl: cand.applyUrl || cleanUrl,
+      atsProvider: cand.atsProvider,
+      atsJobId: cand.atsJobId,
+      techStack: cand.techStack,
+      recipientEmail: verified.email,
+      contactName: topContact?.recruiterName || "",
+      contactDesignation: topContact?.designation || "",
+      contactSourceUrl: topContact?.sourceUrl || cleanUrl,
+      contactDiscoveryMethod: topContact?.discoveryMethod || "job_description",
+      contactEvidenceSnippet: topContact?.evidenceSnippet || "",
+      verificationStatus: verified.status,
+      verificationDetails: verified.details,
+      jdSummary: cand.jdSummary,
+      jdRawText: cand.jdRawText,
+      publishedAt: cand.publishedAt,
+      sourceConfidence: cand.sourceConfidence,
+      jobHash,
+      normalizedTitle: normTitle,
+      sourceReferences: [{ source: cand.source, url: cleanUrl, discoveredAt: nowIso }],
+      matchedRole: evaluated.roleProfile,
+      matchScore: evaluated.matchScore,
+      matchBreakdown: evaluated.breakdown,
+    };
+
+    results.push(record);
+    acceptedByCompany.set(compKey, [...existingForComp, record]);
+    if (results.length >= 20) break;
+  }
+
+  return {
+    candidates: results,
+    companyEntries: Array.from(companyMap.values()),
+    telemetry: {
+      companiesDiscovered: companyMap.size,
+      careerPagesChecked,
+      listingsFound: rawCandidates.length,
+      activeInternships,
+      relevantMatches: results.length,
+      duplicatesRemoved,
+      verifiedContacts,
+      errors,
+    },
+  };
 }

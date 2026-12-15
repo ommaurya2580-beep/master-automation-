@@ -1,5 +1,14 @@
 const DEV_JWT_SECRET = "cadence_dev_jwt_secret_change_in_prod_32b";
 
+if (
+  process.env.VERCEL_ENV === "production" &&
+  (!process.env.JWT_SECRET || !process.env.INTERNAL_MESH_SECRET)
+) {
+  throw new Error(
+    "Missing critical production secrets: JWT_SECRET and INTERNAL_MESH_SECRET must be set."
+  );
+}
+
 export const GATEWAY_CONFIG = {
   port: Number(process.env.GATEWAY_PORT || 8000),
   host: process.env.HOST || "0.0.0.0",

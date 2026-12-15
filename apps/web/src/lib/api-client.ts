@@ -1,6 +1,8 @@
 import {
   AutomationRun,
+  ContactEntry,
   CopilotApplication,
+  DiscoveryRunSummary,
   GmailConnectionStatus,
   InternshipOpportunity,
   MailAutomationSettings,
@@ -11,6 +13,7 @@ import {
   ResumeVaultItem,
   RoleResumeProfile,
   ServiceHealth,
+  SuppressionEntry,
   VaultCredential,
   WorkMode,
 } from "./types";
@@ -504,12 +507,61 @@ export function fetchOpportunitiesApi(token: string) {
 export function discoverOpportunitiesApi(token: string, careerUrl?: string) {
   return gatewayRequest<{
     discoveredCount: number;
+    telemetry?: DiscoveryRunSummary;
     opportunities: InternshipOpportunity[];
   }>("/api/v1/jobs/discover", {
     method: "POST",
     token,
     body: JSON.stringify({ careerUrl }),
   });
+}
+
+export function fetchDiscoveryRunsApi(token: string) {
+  return gatewayRequest<{ runs: DiscoveryRunSummary[] }>(
+    "/api/v1/jobs/discovery-runs",
+    { token }
+  );
+}
+
+export function fetchContactsApi(token: string) {
+  return gatewayRequest<{ contacts: ContactEntry[] }>("/api/v1/jobs/contacts", {
+    token,
+  });
+}
+
+export function verifyContactApi(token: string, contactId: string) {
+  return gatewayRequest<{ contact: ContactEntry }>(
+    `/api/v1/jobs/contacts/${encodeURIComponent(contactId)}/verify`,
+    { method: "POST", token }
+  );
+}
+
+export function fetchSuppressionsApi(token: string) {
+  return gatewayRequest<{ suppressions: SuppressionEntry[] }>(
+    "/api/v1/jobs/suppression",
+    { token }
+  );
+}
+
+export function addSuppressionApi(
+  token: string,
+  payload: { email: string; reason?: string }
+) {
+  return gatewayRequest<{ suppression: SuppressionEntry }>(
+    "/api/v1/jobs/suppression",
+    {
+      method: "POST",
+      token,
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function removeSuppressionApi(token: string, email: string) {
+  return gatewayRequest<{ ok: boolean }>(
+    `/api/v1/jobs/suppression/${encodeURIComponent(email)}`,
+    { method: "DELETE", token }
+  );
 }
 
 export function updateOpportunityApi(

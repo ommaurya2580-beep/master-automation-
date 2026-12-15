@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ContactVerificationStatus } from "./contact-verifier.js";
+import type { MatchBreakdown } from "./matching-engine.js";
 import type { StructuredResumeProfile } from "./pdf-parser.js";
 
 export type JobSource =
@@ -86,8 +88,28 @@ export interface OpportunityRecord {
   jdSummary: string;
   opportunityType?: "internship" | "fulltime";
   contactName?: string;
-  verificationStatus?: "verified" | "risky" | "unverified";
+  verificationStatus?:
+    | ContactVerificationStatus
+    | "verified"
+    | "risky"
+    | "unverified";
   batchLabel?: string;
+  companyId?: string;
+  atsProvider?: string;
+  atsJobId?: string;
+  canonicalUrl?: string;
+  jobHash?: string;
+  normalizedTitle?: string;
+  workMode?: WorkMode;
+  sourceReferences?: { source: string; url: string; discoveredAt: string }[];
+  matchBreakdown?: MatchBreakdown;
+  opportunityStatus?: "active" | "expired" | "reposted";
+  publishedAt?: string;
+  expiresAt?: string;
+  applyUrl?: string;
+  contactSourceUrl?: string;
+  sourceConfidence?: number;
+  eligibilityNotes?: string;
   tailoredResume: {
     headline: string;
     targetSummary: string;
@@ -99,6 +121,70 @@ export interface OpportunityRecord {
     subject: string;
     body: string;
   };
+}
+
+export interface CompanyRecord {
+  id: string;
+  normalizedName: string;
+  normalizedDomain: string;
+  officialWebsite: string;
+  careersUrl: string;
+  atsProvider: string;
+  atsSlug: string;
+  lastCheckedAt: string;
+  status: "active" | "inactive" | "error";
+  updatedAt: string;
+}
+
+export interface ContactRecord {
+  id: string;
+  userId: string;
+  companyId: string;
+  opportunityId: string;
+  roleId: string;
+  recruiterName: string;
+  designation: string;
+  email: string;
+  verificationStatus: ContactVerificationStatus;
+  verificationDetails: Record<string, unknown>;
+  verifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContactSourceRecord {
+  id: string;
+  contactId: string;
+  sourceUrl: string;
+  discoveryMethod: string;
+  evidenceSnippet: string;
+  discoveredAt: string;
+}
+
+export interface SuppressionRecord {
+  id: string;
+  userId: string;
+  email: string;
+  domain: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface DiscoveryRunRecord {
+  id: string;
+  userId: string;
+  triggerSource: string;
+  companiesDiscovered: number;
+  careerPagesChecked: number;
+  listingsFound: number;
+  activeInternships: number;
+  relevantMatches: number;
+  duplicatesRemoved: number;
+  verifiedContacts: number;
+  status: string;
+  errors: string[];
+  createdAt: string;
 }
 
 export interface MailAutomationSettingsRecord {
@@ -168,6 +254,11 @@ interface JobsDb {
   parsedProfiles?: ParsedProfileRecord[];
   roleMappings?: RoleResumeMappingRecord[];
   opportunities: OpportunityRecord[];
+  companies?: CompanyRecord[];
+  contacts?: ContactRecord[];
+  contactSources?: ContactSourceRecord[];
+  suppressions?: SuppressionRecord[];
+  discoveryRuns?: DiscoveryRunRecord[];
   mailSettings?: MailAutomationSettingsRecord[];
   mailRuns?: MailRunRecord[];
   gmailAccounts?: GmailAccountRecord[];
@@ -661,7 +752,19 @@ export class JobsMailStore {
 
   addOpportunities(items: OpportunityRecord[]): void {
     const db = this.read();
-    db.opportunities = [...items, ...db.opportunities];
+    const existingHashes = new Set(
+      db.opportunities
+        .filter((o) => o.jobHash)
+        .map((o) => `${o.userId}:${o.jobHash}`)
+    );
+    const fresh = items.filter((item) => {
+      if (!item.jobHash) return true;
+      const key = `${item.userId}:${item.jobHash}`;
+      if (existingHashes.has(key)) return false;
+      existingHashes.add(key);
+      return true;
+    });
+    db.opportunities = [...fresh, ...db.opportunities];
     this.write(db);
   }
 
@@ -800,5 +903,185 @@ export class JobsMailStore {
     return (this.read().auditLogs || [])
       .filter((l) => l.userId === userId)
       .slice(0, limit);
+  }
+
+  upsertCompany(
+    entry: Omit<CompanyRecord, "id" | "updatedAt"> & { id?: string }
+  ): CompanyRecord {
+    const db = this.read();
+    const companies = db.companies || [];
+    const existing = companies.find(
+      (c) => c.normalizedDomain === entry.normalizedDomain
+    );
+    const now = new Date().toISOString();
+    const next: CompanyRecord = {
+      id: existing?.id || entry.id || `comp-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      normalizedName: entry.normalizedName || existing?.normalizedName || "",
+      normalizedDomain: entry.normalizedDomain,
+      officialWebsite: entry.officialWebsite || existing?.officialWebsite || "",
+      careersUrl: entry.careersUrl || existing?.careersUrl || "",
+      atsProvider: entry.atsProvider || existing?.atsProvider || "",
+      atsSlug: entry.atsSlug || existing?.atsSlug || "",
+      lastCheckedAt: entry.lastCheckedAt || now,
+      status: entry.status || "active",
+      updatedAt: now,
+    };
+    db.companies = [
+      next,
+      ...companies.filter((c) => c.normalizedDomain !== entry.normalizedDomain),
+    ].slice(0, 500);
+    this.write(db);
+    return next;
+  }
+
+  listCompanies(): CompanyRecord[] {
+    return this.read().companies || [];
+  }
+
+  upsertContactWithSource(
+    contact: Omit<ContactRecord, "id" | "createdAt" | "updatedAt"> & { id?: string },
+    source?: Omit<ContactSourceRecord, "id" | "contactId" | "discoveredAt">
+  ): ContactRecord {
+    const db = this.read();
+    const contacts = db.contacts || [];
+    const cleanEmail = contact.email.trim().toLowerCase();
+    const existing = contacts.find(
+      (c) => c.userId === contact.userId && c.email === cleanEmail
+    );
+    const now = new Date().toISOString();
+    const id = existing?.id || contact.id || `cnt-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    const next: ContactRecord = {
+      ...contact,
+      id,
+      email: cleanEmail,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    db.contacts = [
+      next,
+      ...contacts.filter((c) => !(c.userId === contact.userId && c.email === cleanEmail)),
+    ].slice(0, 500);
+
+    if (source?.sourceUrl) {
+      const srcRec: ContactSourceRecord = {
+        id: `csrc-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        contactId: id,
+        sourceUrl: source.sourceUrl,
+        discoveryMethod: source.discoveryMethod,
+        evidenceSnippet: source.evidenceSnippet,
+        discoveredAt: now,
+      };
+      db.contactSources = [srcRec, ...(db.contactSources || [])].slice(0, 800);
+    }
+    this.write(db);
+    return next;
+  }
+
+  listContacts(userId: string): (ContactRecord & { sources: ContactSourceRecord[] })[] {
+    const db = this.read();
+    const srcs = db.contactSources || [];
+    return (db.contacts || [])
+      .filter((c) => c.userId === userId)
+      .map((c) => ({
+        ...c,
+        sources: srcs.filter((s) => s.contactId === c.id),
+      }));
+  }
+
+  updateContactVerification(
+    userId: string,
+    contactId: string,
+    status: ContactVerificationStatus,
+    details: Record<string, unknown>
+  ): ContactRecord | null {
+    const db = this.read();
+    const contacts = db.contacts || [];
+    const idx = contacts.findIndex((c) => c.userId === userId && c.id === contactId);
+    if (idx < 0) return null;
+    const now = new Date().toISOString();
+    contacts[idx] = {
+      ...contacts[idx],
+      verificationStatus: status,
+      verificationDetails: details,
+      verifiedAt: now,
+      updatedAt: now,
+    };
+    db.contacts = contacts;
+    this.write(db);
+    return contacts[idx];
+  }
+
+  addSuppression(
+    entry: Omit<SuppressionRecord, "id" | "createdAt">
+  ): SuppressionRecord {
+    const db = this.read();
+    const cleanEmail = entry.email.trim().toLowerCase();
+    const list = db.suppressions || [];
+    const existing = list.find(
+      (s) => s.userId === entry.userId && s.email === cleanEmail
+    );
+    if (existing) return existing;
+    const created: SuppressionRecord = {
+      ...entry,
+      id: `sup-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      email: cleanEmail,
+      domain: entry.domain.trim().toLowerCase(),
+      createdAt: new Date().toISOString(),
+    };
+    db.suppressions = [created, ...list];
+    this.write(db);
+    return created;
+  }
+
+  listSuppressions(userId: string): SuppressionRecord[] {
+    return (this.read().suppressions || []).filter((s) => s.userId === userId);
+  }
+
+  removeSuppression(userId: string, email: string): boolean {
+    const db = this.read();
+    const clean = email.trim().toLowerCase();
+    const before = (db.suppressions || []).length;
+    db.suppressions = (db.suppressions || []).filter(
+      (s) => !(s.userId === userId && s.email === clean)
+    );
+    this.write(db);
+    return (db.suppressions || []).length < before;
+  }
+
+  insertDiscoveryRun(
+    run: Omit<DiscoveryRunRecord, "createdAt">
+  ): DiscoveryRunRecord {
+    const db = this.read();
+    const created: DiscoveryRunRecord = {
+      ...run,
+      createdAt: new Date().toISOString(),
+    };
+    db.discoveryRuns = [created, ...(db.discoveryRuns || [])].slice(0, 100);
+    this.write(db);
+    return created;
+  }
+
+  listDiscoveryRuns(userId: string, limit = 20): DiscoveryRunRecord[] {
+    return (this.read().discoveryRuns || [])
+      .filter((r) => r.userId === userId)
+      .slice(0, limit);
+  }
+
+  countSentToday(userId: string, tzOffsetMinutes = -330): number {
+    const shiftMs = -tzOffsetMinutes * 60_000;
+    const localNow = new Date(Date.now() + shiftMs);
+    const localMidnight = Date.UTC(
+      localNow.getUTCFullYear(),
+      localNow.getUTCMonth(),
+      localNow.getUTCDate()
+    );
+    const utcDayStartMs = localMidnight - shiftMs;
+    return (this.read().mailRuns || []).filter(
+      (r) =>
+        r.userId === userId &&
+        r.status === "sent" &&
+        r.triggerSource !== "test-self" &&
+        Date.parse(r.createdAt) >= utcDayStartMs
+    ).length;
   }
 }

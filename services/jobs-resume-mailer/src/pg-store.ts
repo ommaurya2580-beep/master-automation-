@@ -3,6 +3,10 @@ import path from "node:path";
 import pg from "pg";
 import {
   type AuditLogRecord,
+  type CompanyRecord,
+  type ContactRecord,
+  type ContactSourceRecord,
+  type DiscoveryRunRecord,
   type GmailAccountRecord,
   JobsMailStore,
   type MailAutomationSettingsRecord,
@@ -14,8 +18,11 @@ import {
   type ResumeRecord,
   type RoleResumeMappingRecord,
   type RoleResumeRecord,
+  type SuppressionRecord,
   type WorkMode,
 } from "./store.js";
+import type { ContactVerificationStatus } from "./contact-verifier.js";
+import type { MatchBreakdown } from "./matching-engine.js";
 import type { StructuredResumeProfile } from "./pdf-parser.js";
 import {
   loadResumeBlob,
@@ -126,6 +133,27 @@ export interface IJobsMailRepo {
   getOAuthTokenMeta(userId: string): Promise<OAuthTokenMetaRecord | null>;
   insertAuditLog(entry: Omit<AuditLogRecord, "createdAt">): Promise<AuditLogRecord>;
   listAuditLogs(userId: string, limit?: number): Promise<AuditLogRecord[]>;
+  upsertCompany(
+    entry: Omit<CompanyRecord, "id" | "updatedAt"> & { id?: string }
+  ): Promise<CompanyRecord>;
+  listCompanies(): Promise<CompanyRecord[]>;
+  upsertContactWithSource(
+    contact: Omit<ContactRecord, "id" | "createdAt" | "updatedAt"> & { id?: string },
+    source?: Omit<ContactSourceRecord, "id" | "contactId" | "discoveredAt">
+  ): Promise<ContactRecord>;
+  listContacts(userId: string): Promise<(ContactRecord & { sources: ContactSourceRecord[] })[]>;
+  updateContactVerification(
+    userId: string,
+    contactId: string,
+    status: ContactVerificationStatus,
+    details: Record<string, unknown>
+  ): Promise<ContactRecord | null>;
+  addSuppression(entry: Omit<SuppressionRecord, "id" | "createdAt">): Promise<SuppressionRecord>;
+  listSuppressions(userId: string): Promise<SuppressionRecord[]>;
+  removeSuppression(userId: string, email: string): Promise<boolean>;
+  insertDiscoveryRun(run: Omit<DiscoveryRunRecord, "createdAt">): Promise<DiscoveryRunRecord>;
+  listDiscoveryRuns(userId: string, limit?: number): Promise<DiscoveryRunRecord[]>;
+  countSentToday(userId: string, tzOffsetMinutes?: number): Promise<number>;
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -322,6 +350,39 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       },
       async listAuditLogs(userId, limit) {
         return jsonStore.listAuditLogs(userId, limit);
+      },
+      async upsertCompany(entry) {
+        return jsonStore.upsertCompany(entry);
+      },
+      async listCompanies() {
+        return jsonStore.listCompanies();
+      },
+      async upsertContactWithSource(contact, source) {
+        return jsonStore.upsertContactWithSource(contact, source);
+      },
+      async listContacts(userId) {
+        return jsonStore.listContacts(userId);
+      },
+      async updateContactVerification(userId, contactId, status, details) {
+        return jsonStore.updateContactVerification(userId, contactId, status, details);
+      },
+      async addSuppression(entry) {
+        return jsonStore.addSuppression(entry);
+      },
+      async listSuppressions(userId) {
+        return jsonStore.listSuppressions(userId);
+      },
+      async removeSuppression(userId, email) {
+        return jsonStore.removeSuppression(userId, email);
+      },
+      async insertDiscoveryRun(run) {
+        return jsonStore.insertDiscoveryRun(run);
+      },
+      async listDiscoveryRuns(userId, limit) {
+        return jsonStore.listDiscoveryRuns(userId, limit);
+      },
+      async countSentToday(userId, tzOffsetMinutes) {
+        return jsonStore.countSentToday(userId, tzOffsetMinutes);
       },
     };
   }
@@ -539,6 +600,94 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         UNIQUE (user_id, role_id),
         FOREIGN KEY (user_id, role_id) REFERENCES role_profiles(user_id, id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS companies (
+        id TEXT PRIMARY KEY,
+        normalized_name TEXT NOT NULL,
+        normalized_domain TEXT UNIQUE NOT NULL,
+        official_website TEXT NOT NULL DEFAULT '',
+        careers_url TEXT NOT NULL DEFAULT '',
+        ats_provider TEXT NOT NULL DEFAULT '',
+        ats_slug TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL DEFAULT '',
+        last_modified TEXT NOT NULL DEFAULT '',
+        content_hash TEXT NOT NULL DEFAULT '',
+        last_checked_at TIMESTAMPTZ,
+        next_scan_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        consecutive_unchanged INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS company_id TEXT;
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS ats_provider TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS ats_job_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS canonical_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS job_hash TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS normalized_title TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'any';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS source_references JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS match_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS opportunity_status TEXT NOT NULL DEFAULT 'active';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS published_at TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS expires_at TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS apply_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS contact_source_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS source_confidence INTEGER NOT NULL DEFAULT 70;
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS eligibility_notes TEXT NOT NULL DEFAULT '';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_opp_user_job_hash
+        ON internship_opportunities (user_id, job_hash)
+        WHERE job_hash <> '';
+      CREATE TABLE IF NOT EXISTS contacts (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        company_id TEXT REFERENCES companies(id) ON DELETE CASCADE,
+        opportunity_id TEXT NOT NULL DEFAULT '',
+        role_id TEXT NOT NULL DEFAULT '',
+        recruiter_name TEXT NOT NULL DEFAULT '',
+        designation TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL,
+        verification_status TEXT NOT NULL DEFAULT 'mailbox_unknown',
+        verification_details JSONB NOT NULL DEFAULT '{}'::jsonb,
+        verified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, email)
+      );
+      CREATE TABLE IF NOT EXISTS contact_sources (
+        id TEXT PRIMARY KEY,
+        contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+        source_url TEXT NOT NULL,
+        discovery_method TEXT NOT NULL DEFAULT 'official_careers',
+        evidence_snippet TEXT NOT NULL DEFAULT '',
+        discovered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS suppression_list (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT 'user_opt_out',
+        source TEXT NOT NULL DEFAULT 'manual',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, email)
+      );
+      CREATE TABLE IF NOT EXISTS discovery_runs (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        trigger_source TEXT NOT NULL DEFAULT 'manual',
+        companies_discovered INTEGER NOT NULL DEFAULT 0,
+        career_pages_checked INTEGER NOT NULL DEFAULT 0,
+        listings_found INTEGER NOT NULL DEFAULT 0,
+        active_internships INTEGER NOT NULL DEFAULT 0,
+        relevant_matches INTEGER NOT NULL DEFAULT 0,
+        duplicates_removed INTEGER NOT NULL DEFAULT 0,
+        verified_contacts INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'completed',
+        errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_discovery_runs_user_created ON discovery_runs (user_id, created_at DESC);
     `)
         .then(() => undefined)
         .catch((err) => {
@@ -648,6 +797,31 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       recipientEmail: String(row.recipient_email),
       mailStatus: row.mail_status as OpportunityRecord["mailStatus"],
       jdSummary: String(row.jd_summary),
+      opportunityType: (String(row.opportunity_type || "internship") as OpportunityRecord["opportunityType"]),
+      contactName: String(row.contact_name || ""),
+      verificationStatus: (String(row.verification_status || "unverified") as OpportunityRecord["verificationStatus"]),
+      batchLabel: String(row.batch_label || ""),
+      companyId: row.company_id ? String(row.company_id) : "",
+      atsProvider: String(row.ats_provider || ""),
+      atsJobId: String(row.ats_job_id || ""),
+      canonicalUrl: String(row.canonical_url || row.source_url || ""),
+      jobHash: String(row.job_hash || ""),
+      normalizedTitle: String(row.normalized_title || ""),
+      workMode: (String(row.work_mode || "any") as WorkMode),
+      sourceReferences: Array.isArray(row.source_references)
+        ? (row.source_references as OpportunityRecord["sourceReferences"])
+        : [],
+      matchBreakdown:
+        row.match_breakdown && Object.keys(row.match_breakdown as object).length > 0
+          ? (row.match_breakdown as MatchBreakdown)
+          : undefined,
+      opportunityStatus: (String(row.opportunity_status || "active") as OpportunityRecord["opportunityStatus"]),
+      publishedAt: String(row.published_at || ""),
+      expiresAt: String(row.expires_at || ""),
+      applyUrl: String(row.apply_url || row.source_url || ""),
+      contactSourceUrl: String(row.contact_source_url || ""),
+      sourceConfidence: Number(row.source_confidence ?? 70),
+      eligibilityNotes: String(row.eligibility_notes || ""),
       tailoredResume: row.tailored_resume as OpportunityRecord["tailoredResume"],
       emailDraft: row.email_draft as OpportunityRecord["emailDraft"],
     };
@@ -1191,9 +1365,19 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           `INSERT INTO internship_opportunities (
             id, user_id, role, company, location, stipend, source, source_url,
             matched_role_id, attached_resume_name, match_score, posted_ago,
-            tech_stack, recipient_email, mail_status, jd_summary, tailored_resume, email_draft
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17::jsonb,$18::jsonb)
-          ON CONFLICT (user_id, id) DO NOTHING`,
+            tech_stack, recipient_email, mail_status, jd_summary,
+            opportunity_type, contact_name, verification_status, batch_label,
+            company_id, ats_provider, ats_job_id, canonical_url, job_hash,
+            normalized_title, work_mode, source_references, match_breakdown,
+            opportunity_status, published_at, expires_at, apply_url,
+            contact_source_url, source_confidence, eligibility_notes,
+            tailored_resume, email_draft
+          ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,
+            $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28::jsonb,$29::jsonb,
+            $30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38::jsonb
+          )
+          ON CONFLICT DO NOTHING`,
           [
             o.id,
             o.userId,
@@ -1211,6 +1395,26 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
             o.recipientEmail,
             o.mailStatus,
             o.jdSummary,
+            o.opportunityType || "internship",
+            o.contactName || "",
+            o.verificationStatus || "unverified",
+            o.batchLabel || "",
+            o.companyId || "",
+            o.atsProvider || "",
+            o.atsJobId || "",
+            o.canonicalUrl || o.sourceUrl,
+            o.jobHash || "",
+            o.normalizedTitle || "",
+            o.workMode || "any",
+            JSON.stringify(o.sourceReferences || []),
+            JSON.stringify(o.matchBreakdown || {}),
+            o.opportunityStatus || "active",
+            o.publishedAt || "",
+            o.expiresAt || "",
+            o.applyUrl || o.sourceUrl,
+            o.contactSourceUrl || "",
+            o.sourceConfidence ?? 70,
+            o.eligibilityNotes || "",
             JSON.stringify(o.tailoredResume),
             JSON.stringify(o.emailDraft),
           ]
@@ -1533,6 +1737,337 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           ? new Date(r.created_at as string | Date).toISOString()
           : new Date().toISOString(),
       }));
+    },
+    async upsertCompany(entry) {
+      await ensureSchema();
+      const id = entry.id || `comp-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      const res = await pool.query(
+        `INSERT INTO companies (
+          id, normalized_name, normalized_domain, official_website, careers_url,
+          ats_provider, ats_slug, last_checked_at, status, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8,NOW())
+        ON CONFLICT (normalized_domain) DO UPDATE SET
+          normalized_name = COALESCE(NULLIF(EXCLUDED.normalized_name, ''), companies.normalized_name),
+          official_website = COALESCE(NULLIF(EXCLUDED.official_website, ''), companies.official_website),
+          careers_url = COALESCE(NULLIF(EXCLUDED.careers_url, ''), companies.careers_url),
+          ats_provider = COALESCE(NULLIF(EXCLUDED.ats_provider, ''), companies.ats_provider),
+          ats_slug = COALESCE(NULLIF(EXCLUDED.ats_slug, ''), companies.ats_slug),
+          last_checked_at = NOW(),
+          status = EXCLUDED.status,
+          updated_at = NOW()
+        RETURNING *`,
+        [
+          id,
+          entry.normalizedName,
+          entry.normalizedDomain,
+          entry.officialWebsite || "",
+          entry.careersUrl || "",
+          entry.atsProvider || "",
+          entry.atsSlug || "",
+          entry.status || "active",
+        ]
+      );
+      const r = res.rows[0] as Record<string, unknown>;
+      return {
+        id: String(r.id),
+        normalizedName: String(r.normalized_name),
+        normalizedDomain: String(r.normalized_domain),
+        officialWebsite: String(r.official_website || ""),
+        careersUrl: String(r.careers_url || ""),
+        atsProvider: String(r.ats_provider || ""),
+        atsSlug: String(r.ats_slug || ""),
+        lastCheckedAt: r.last_checked_at
+          ? new Date(r.last_checked_at as string | Date).toISOString()
+          : new Date().toISOString(),
+        status: (String(r.status || "active") as CompanyRecord["status"]),
+        updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+      };
+    },
+    async listCompanies() {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM companies ORDER BY updated_at DESC LIMIT 200`
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        normalizedName: String(r.normalized_name),
+        normalizedDomain: String(r.normalized_domain),
+        officialWebsite: String(r.official_website || ""),
+        careersUrl: String(r.careers_url || ""),
+        atsProvider: String(r.ats_provider || ""),
+        atsSlug: String(r.ats_slug || ""),
+        lastCheckedAt: r.last_checked_at
+          ? new Date(r.last_checked_at as string | Date).toISOString()
+          : new Date().toISOString(),
+        status: (String(r.status || "active") as CompanyRecord["status"]),
+        updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+      }));
+    },
+    async upsertContactWithSource(contact, source) {
+      await ensureSchema();
+      await ensureUserRow(contact.userId);
+      const cleanEmail = contact.email.trim().toLowerCase();
+      const id = contact.id || `cnt-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      const res = await pool.query(
+        `INSERT INTO contacts (
+          id, user_id, company_id, opportunity_id, role_id, recruiter_name,
+          designation, email, verification_status, verification_details, verified_at, updated_at
+        ) VALUES ($1,$2,NULLIF($3,''),$4,$5,$6,$7,$8,$9,$10::jsonb,NOW(),NOW())
+        ON CONFLICT (user_id, email) DO UPDATE SET
+          company_id = COALESCE(EXCLUDED.company_id, contacts.company_id),
+          opportunity_id = COALESCE(NULLIF(EXCLUDED.opportunity_id, ''), contacts.opportunity_id),
+          role_id = COALESCE(NULLIF(EXCLUDED.role_id, ''), contacts.role_id),
+          recruiter_name = COALESCE(NULLIF(EXCLUDED.recruiter_name, ''), contacts.recruiter_name),
+          designation = COALESCE(NULLIF(EXCLUDED.designation, ''), contacts.designation),
+          verification_status = EXCLUDED.verification_status,
+          verification_details = EXCLUDED.verification_details,
+          verified_at = NOW(),
+          updated_at = NOW()
+        RETURNING *`,
+        [
+          id,
+          contact.userId,
+          contact.companyId || "",
+          contact.opportunityId || "",
+          contact.roleId || "",
+          contact.recruiterName || "",
+          contact.designation || "",
+          cleanEmail,
+          contact.verificationStatus,
+          JSON.stringify(contact.verificationDetails || {}),
+        ]
+      );
+      const r = res.rows[0] as Record<string, unknown>;
+      const finalContactId = String(r.id);
+
+      if (source?.sourceUrl) {
+        await pool.query(
+          `INSERT INTO contact_sources (id, contact_id, source_url, discovery_method, evidence_snippet)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [
+            `csrc-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+            finalContactId,
+            source.sourceUrl,
+            source.discoveryMethod || "official_careers",
+            source.evidenceSnippet || "",
+          ]
+        );
+      }
+
+      return {
+        id: finalContactId,
+        userId: String(r.user_id),
+        companyId: String(r.company_id || ""),
+        opportunityId: String(r.opportunity_id || ""),
+        roleId: String(r.role_id || ""),
+        recruiterName: String(r.recruiter_name || ""),
+        designation: String(r.designation || ""),
+        email: String(r.email),
+        verificationStatus: String(r.verification_status) as ContactVerificationStatus,
+        verificationDetails: (r.verification_details as Record<string, unknown>) || {},
+        verifiedAt: r.verified_at
+          ? new Date(r.verified_at as string | Date).toISOString()
+          : null,
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+        updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+      };
+    },
+    async listContacts(userId) {
+      await ensureSchema();
+      const [cRes, sRes] = await Promise.all([
+        pool.query(
+          `SELECT * FROM contacts WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 200`,
+          [userId]
+        ),
+        pool.query(
+          `SELECT cs.* FROM contact_sources cs
+           JOIN contacts c ON c.id = cs.contact_id
+           WHERE c.user_id = $1
+           ORDER BY cs.discovered_at DESC`,
+          [userId]
+        ),
+      ]);
+      const srcByContact = new Map<string, ContactSourceRecord[]>();
+      for (const s of sRes.rows) {
+        const cid = String(s.contact_id);
+        const list = srcByContact.get(cid) || [];
+        list.push({
+          id: String(s.id),
+          contactId: cid,
+          sourceUrl: String(s.source_url),
+          discoveryMethod: String(s.discovery_method),
+          evidenceSnippet: String(s.evidence_snippet || ""),
+          discoveredAt: new Date(s.discovered_at as string | Date).toISOString(),
+        });
+        srcByContact.set(cid, list);
+      }
+      return cRes.rows.map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        companyId: String(r.company_id || ""),
+        opportunityId: String(r.opportunity_id || ""),
+        roleId: String(r.role_id || ""),
+        recruiterName: String(r.recruiter_name || ""),
+        designation: String(r.designation || ""),
+        email: String(r.email),
+        verificationStatus: String(r.verification_status) as ContactVerificationStatus,
+        verificationDetails: (r.verification_details as Record<string, unknown>) || {},
+        verifiedAt: r.verified_at
+          ? new Date(r.verified_at as string | Date).toISOString()
+          : null,
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+        updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+        sources: srcByContact.get(String(r.id)) || [],
+      }));
+    },
+    async updateContactVerification(userId, contactId, status, details) {
+      await ensureSchema();
+      const res = await pool.query(
+        `UPDATE contacts
+         SET verification_status = $3, verification_details = $4::jsonb, verified_at = NOW(), updated_at = NOW()
+         WHERE user_id = $1 AND id = $2
+         RETURNING *`,
+        [userId, contactId, status, JSON.stringify(details || {})]
+      );
+      const r = res.rows[0] as Record<string, unknown> | undefined;
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        userId: String(r.user_id),
+        companyId: String(r.company_id || ""),
+        opportunityId: String(r.opportunity_id || ""),
+        roleId: String(r.role_id || ""),
+        recruiterName: String(r.recruiter_name || ""),
+        designation: String(r.designation || ""),
+        email: String(r.email),
+        verificationStatus: String(r.verification_status) as ContactVerificationStatus,
+        verificationDetails: (r.verification_details as Record<string, unknown>) || {},
+        verifiedAt: r.verified_at
+          ? new Date(r.verified_at as string | Date).toISOString()
+          : null,
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+        updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+      };
+    },
+    async addSuppression(entry) {
+      await ensureSchema();
+      await ensureUserRow(entry.userId);
+      const cleanEmail = entry.email.trim().toLowerCase();
+      const id = `sup-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      const res = await pool.query(
+        `INSERT INTO suppression_list (id, user_id, email, domain, reason, source)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (user_id, email) DO UPDATE SET
+           reason = EXCLUDED.reason,
+           source = EXCLUDED.source
+         RETURNING *`,
+        [id, entry.userId, cleanEmail, entry.domain.toLowerCase(), entry.reason, entry.source]
+      );
+      const r = res.rows[0] as Record<string, unknown>;
+      return {
+        id: String(r.id),
+        userId: String(r.user_id),
+        email: String(r.email),
+        domain: String(r.domain || ""),
+        reason: String(r.reason),
+        source: String(r.source),
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+      };
+    },
+    async listSuppressions(userId) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM suppression_list WHERE user_id = $1 ORDER BY created_at DESC`,
+        [userId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        email: String(r.email),
+        domain: String(r.domain || ""),
+        reason: String(r.reason),
+        source: String(r.source),
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+      }));
+    },
+    async removeSuppression(userId, email) {
+      await ensureSchema();
+      const res = await pool.query(
+        `DELETE FROM suppression_list WHERE user_id = $1 AND email = $2`,
+        [userId, email.trim().toLowerCase()]
+      );
+      return (res.rowCount || 0) > 0;
+    },
+    async insertDiscoveryRun(run) {
+      await ensureSchema();
+      await ensureUserRow(run.userId);
+      const res = await pool.query(
+        `INSERT INTO discovery_runs (
+          id, user_id, trigger_source, companies_discovered, career_pages_checked,
+          listings_found, active_internships, relevant_matches, duplicates_removed,
+          verified_contacts, status, errors
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
+        RETURNING created_at`,
+        [
+          run.id,
+          run.userId,
+          run.triggerSource,
+          run.companiesDiscovered,
+          run.careerPagesChecked,
+          run.listingsFound,
+          run.activeInternships,
+          run.relevantMatches,
+          run.duplicatesRemoved,
+          run.verifiedContacts,
+          run.status,
+          JSON.stringify(run.errors || []),
+        ]
+      );
+      return {
+        ...run,
+        createdAt: res.rows[0]?.created_at
+          ? new Date(res.rows[0].created_at as string | Date).toISOString()
+          : new Date().toISOString(),
+      };
+    },
+    async listDiscoveryRuns(userId, limit = 20) {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT * FROM discovery_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        [userId, Math.max(1, Math.min(50, limit))]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        triggerSource: String(r.trigger_source),
+        companiesDiscovered: Number(r.companies_discovered || 0),
+        careerPagesChecked: Number(r.career_pages_checked || 0),
+        listingsFound: Number(r.listings_found || 0),
+        activeInternships: Number(r.active_internships || 0),
+        relevantMatches: Number(r.relevant_matches || 0),
+        duplicatesRemoved: Number(r.duplicates_removed || 0),
+        verifiedContacts: Number(r.verified_contacts || 0),
+        status: String(r.status || "completed"),
+        errors: Array.isArray(r.errors) ? (r.errors as string[]) : [],
+        createdAt: new Date(r.created_at as string | Date).toISOString(),
+      }));
+    },
+    async countSentToday(userId, tzOffsetMinutes = -330) {
+      await ensureSchema();
+      const shiftMs = -tzOffsetMinutes * 60_000;
+      const localNow = new Date(Date.now() + shiftMs);
+      const localMidnight = Date.UTC(
+        localNow.getUTCFullYear(),
+        localNow.getUTCMonth(),
+        localNow.getUTCDate()
+      );
+      const utcDayStart = new Date(localMidnight - shiftMs);
+      const res = await pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM mail_runs
+         WHERE user_id = $1 AND status = 'sent' AND trigger_source <> 'test-self' AND created_at >= $2`,
+        [userId, utcDayStart]
+      );
+      return Number(res.rows[0]?.cnt || 0);
     },
   };
 }

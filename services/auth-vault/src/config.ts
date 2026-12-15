@@ -6,6 +6,17 @@ const DEV_REFRESH_SECRET = "cadence_dev_refresh_secret_change_in_prod";
 const DEV_VAULT_KEY = "cadence_dev_aes256_master_key_change_in_prod";
 const DEV_INTERNAL_SECRET = "cadence_internal_mesh_secret_v1";
 
+if (
+  process.env.VERCEL_ENV === "production" &&
+  (!process.env.JWT_SECRET ||
+    !process.env.VAULT_MASTER_KEY ||
+    !process.env.INTERNAL_MESH_SECRET)
+) {
+  throw new Error(
+    "Missing critical production Vault secrets: JWT_SECRET, VAULT_MASTER_KEY, INTERNAL_MESH_SECRET."
+  );
+}
+
 export const AUTH_CONFIG = {
   port: Number(process.env.AUTH_VAULT_PORT || 8001),
   host: process.env.HOST || "0.0.0.0",

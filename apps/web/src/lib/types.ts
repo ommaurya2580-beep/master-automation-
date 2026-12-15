@@ -175,6 +175,75 @@ export interface MailRun {
   createdAt: string;
 }
 
+export type ContactVerificationStatus =
+  | "verified_public"
+  | "mx_verified"
+  | "domain_valid"
+  | "mailbox_unknown"
+  | "risky_contact"
+  | "invalid_or_bounced"
+  | "no_public_contact"
+  | "verified"
+  | "risky"
+  | "unverified";
+
+export interface MatchBreakdown {
+  skillsScore: number;
+  roleScore: number;
+  experienceScore: number;
+  educationScore: number;
+  locationScore: number;
+  projectsScore: number;
+  weightedTotal: number;
+  tier: "Excellent Match" | "Good Match" | "Review Required" | "Reject";
+  eligible: boolean;
+  eligibilityReason: string;
+}
+
+export interface DiscoveryRunSummary {
+  id: string;
+  triggerSource: string;
+  companiesDiscovered: number;
+  careerPagesChecked: number;
+  listingsFound: number;
+  activeInternships: number;
+  relevantMatches: number;
+  duplicatesRemoved: number;
+  verifiedContacts: number;
+  status: string;
+  errors: string[];
+  createdAt: string;
+}
+
+export interface SuppressionEntry {
+  id: string;
+  email: string;
+  domain: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface ContactEntry {
+  id: string;
+  companyId: string;
+  opportunityId: string;
+  roleId: string;
+  recruiterName: string;
+  designation: string;
+  email: string;
+  verificationStatus: ContactVerificationStatus;
+  verificationDetails: Record<string, unknown>;
+  verifiedAt: string | null;
+  sources: {
+    id: string;
+    sourceUrl: string;
+    discoveryMethod: string;
+    evidenceSnippet: string;
+    discoveredAt: string;
+  }[];
+}
+
 export interface InternshipOpportunity {
   id: string;
   role: string;
@@ -191,6 +260,17 @@ export interface InternshipOpportunity {
   recipientEmail: string;
   mailStatus: MailStatus;
   jdSummary: string;
+  opportunityType?: "internship" | "fulltime";
+  contactName?: string;
+  verificationStatus?: ContactVerificationStatus;
+  atsProvider?: string;
+  applyUrl?: string;
+  contactSourceUrl?: string;
+  sourceConfidence?: number;
+  eligibilityNotes?: string;
+  workMode?: WorkMode;
+  matchBreakdown?: MatchBreakdown;
+  sourceReferences?: { source: string; url: string; discoveredAt: string }[];
   tailoredResume: {
     headline: string;
     targetSummary: string;

@@ -5,7 +5,10 @@ import {
   crawlOfficialCareerUrl,
   crawlPublicStartupFeeds,
   matchBestRoleProfile,
+  runAutonomousDiscoveryPipeline,
 } from "./crawler.js";
+import { verifyContactEmail } from "./contact-verifier.js";
+import { normalizeCompanyName, normalizeDomain } from "./dedup.js";
 import {
   dispatchOpportunityMail,
   ensureFreshOAuthAccessToken,
@@ -132,11 +135,16 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   };
 
   app.addHook("preHandler", async (req, reply) => {
-    const fwd = req.headers["x-user-id"];
-    if (typeof fwd === "string" && fwd.trim()) {
-      if (req.headers["x-internal-secret"] !== JOBS_CONFIG.internalSecret) {
-        return reply.code(401).send({ error: "Untrusted forwarded user header" });
-      }
+    const urlPath = req.url.split("?")[0];
+    if (
+      urlPath === "/" ||
+      urlPath === "/health" ||
+      urlPath.startsWith("/oauth/callback")
+    ) {
+      return;
+    }
+    if (req.headers["x-internal-secret"] !== JOBS_CONFIG.internalSecret) {
+      return reply.code(401).send({ error: "Untrusted internal request" });
     }
   });
 
@@ -1039,7 +1047,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { opportunities: list.map(stripOpp) };
   });
 
-  app.post<{ Body: { careerUrl?: string } }>("/discover", async (req, reply) => {
+  app.post<{ Body: { careerUrl?: string; atsTargets?: { provider: "greenhouse" | "lever" | "ashby"; slug: string; companyName: string; companyDomain: string; careersUrl: string }[] } }>("/discover", async (req, reply) => {
     const userId = getUserId(req.headers);
     const roles = await repo.listRoles(userId);
     if (roles.length === 0) {
@@ -1048,29 +1056,104 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       });
     }
 
-    const rawList = [];
-    if (req.body?.careerUrl && req.body.careerUrl.startsWith("http")) {
-      const crawled = await crawlOfficialCareerUrl(req.body.careerUrl);
-      if (crawled) rawList.push(crawled);
+    const [existingOpps, suppressions] = await Promise.all([
+      repo.listOpportunities(userId),
+      repo.listSuppressions(userId),
+    ]);
+    const existingHashes = new Set(
+      existingOpps.map((o) => o.jobHash || "").filter(Boolean)
+    );
+    const suppressedEmails = new Set(suppressions.map((s) => s.email.toLowerCase()));
+    const suppressedDomains = new Set(
+      suppressions.map((s) => s.domain.toLowerCase()).filter(Boolean)
+    );
+
+    let pipelineOut;
+    try {
+      pipelineOut = await runAutonomousDiscoveryPipeline({
+        roles,
+        careerUrl: req.body?.careerUrl,
+        existingJobHashes: existingHashes,
+        suppressedEmails,
+        suppressedDomains,
+        extraAtsTargets: Array.isArray(req.body?.atsTargets)
+          ? req.body.atsTargets
+          : undefined,
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Discovery blocked or failed",
+      });
     }
 
-    if (rawList.length === 0) {
-      const feeds = await crawlPublicStartupFeeds();
-      rawList.push(...feeds.slice(0, 2));
+    // Persist normalized company registry & map companyId by domain
+    const companyIdByDomain = new Map<string, string>();
+    for (const comp of pipelineOut.companyEntries) {
+      const savedComp = await repo.upsertCompany({
+        normalizedName: comp.normalizedName,
+        normalizedDomain: comp.normalizedDomain,
+        officialWebsite: comp.officialWebsite,
+        careersUrl: comp.careersUrl,
+        atsProvider: comp.atsProvider,
+        atsSlug: comp.atsSlug,
+        lastCheckedAt: new Date().toISOString(),
+        status: "active",
+      });
+      companyIdByDomain.set(comp.normalizedDomain, savedComp.id);
     }
 
     const created: OpportunityRecord[] = [];
-    for (const raw of rawList) {
-      const { roleProfile, matchScore } = matchBestRoleProfile(raw, roles);
+    for (const raw of pipelineOut.candidates) {
+      const compId = companyIdByDomain.get(raw.companyDomain) || "";
+      const oppId = `job-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+
+      if (raw.recipientEmail) {
+        await repo.upsertContactWithSource(
+          {
+            userId,
+            companyId: compId,
+            opportunityId: oppId,
+            roleId: raw.matchedRole.id,
+            recruiterName: raw.contactName,
+            designation: raw.contactDesignation,
+            email: raw.recipientEmail,
+            verificationStatus: raw.verificationStatus,
+            verificationDetails: raw.verificationDetails,
+            verifiedAt: new Date().toISOString(),
+          },
+          {
+            sourceUrl: raw.contactSourceUrl,
+            discoveryMethod: raw.contactDiscoveryMethod,
+            evidenceSnippet: raw.contactEvidenceSnippet,
+          }
+        );
+      }
+
       const draft = await generateEmailWithSlm({
         roleName: raw.role,
         company: raw.company,
         jdSummary: raw.jdSummary,
-        resumeFileName: roleProfile.resumeFileName,
+        resumeFileName: raw.matchedRole.resumeFileName,
       });
 
+      const verifiedProfile = raw.matchedRole.parsedProfile;
+      const featuredProjects =
+        verifiedProfile && verifiedProfile.projects.length > 0
+          ? verifiedProfile.projects.slice(0, 2).map((p) => ({
+              name: p.name,
+              impact: p.summary,
+              stack: p.tech.length > 0 ? p.tech : raw.matchedRole.keywords.slice(0, 3),
+            }))
+          : [
+              {
+                name: "Verified Role Track Portfolio",
+                impact: `Weighted ${raw.matchScore}% match (${raw.matchBreakdown.tier}) with ${raw.matchedRole.roleName}.`,
+                stack: raw.matchedRole.keywords.slice(0, 4),
+              },
+            ];
+
       created.push({
-        id: `job-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        id: oppId,
         userId,
         role: raw.role,
         company: raw.company,
@@ -1078,38 +1161,181 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         stipend: raw.stipend,
         source: raw.source,
         sourceUrl: raw.sourceUrl,
-        matchedRoleId: roleProfile.id,
-        attachedResumeName: roleProfile.resumeFileName,
-        matchScore,
-        postedAgo: "Just now",
+        matchedRoleId: raw.matchedRole.id,
+        attachedResumeName: raw.matchedRole.resumeFileName,
+        matchScore: raw.matchScore,
+        postedAgo: raw.publishedAt ? raw.publishedAt.slice(0, 10) : "Just now",
         techStack: raw.techStack,
         recipientEmail: raw.recipientEmail,
-        mailStatus: "queued",
+        mailStatus: raw.recipientEmail ? "queued" : "drafted",
         jdSummary: raw.jdSummary,
+        opportunityType: raw.opportunityType,
+        contactName: raw.contactName,
+        verificationStatus: raw.verificationStatus,
+        companyId: compId,
+        atsProvider: raw.atsProvider,
+        atsJobId: raw.atsJobId,
+        canonicalUrl: raw.sourceUrl,
+        jobHash: raw.jobHash,
+        normalizedTitle: raw.normalizedTitle,
+        workMode: raw.workMode,
+        sourceReferences: raw.sourceReferences,
+        matchBreakdown: raw.matchBreakdown,
+        opportunityStatus: "active",
+        publishedAt: raw.publishedAt,
+        applyUrl: raw.applyUrl,
+        contactSourceUrl: raw.contactSourceUrl,
+        sourceConfidence: raw.sourceConfidence,
+        eligibilityNotes: raw.matchBreakdown.eligibilityReason,
         tailoredResume: {
-          headline: `${roleProfile.roleName} · ${roleProfile.keywords.slice(0, 3).join(", ")}`,
-          targetSummary: `Matched to ${roleProfile.roleName} with dedicated uploaded resume (${roleProfile.resumeFileName}).`,
-          highlightedSkills: roleProfile.keywords,
-          featuredProjects: [
-            {
-              name: "Role Portfolio Highlight",
-              impact: "Matched against target role keywords and uploaded resume.",
-              stack: roleProfile.keywords.slice(0, 4),
-            },
-          ],
-          atsScore: matchScore,
+          headline: `${raw.matchedRole.roleName} · ${raw.matchedRole.keywords.slice(0, 3).join(", ")}`,
+          targetSummary: `Weighted ${raw.matchScore}% (${raw.matchBreakdown.tier}) matched to ${raw.matchedRole.roleName} (${raw.matchedRole.resumeFileName}).`,
+          highlightedSkills: verifiedProfile?.verifiedByUser
+            ? verifiedProfile.skills.slice(0, 8)
+            : raw.matchedRole.keywords,
+          featuredProjects,
+          atsScore: raw.matchScore,
         },
         emailDraft: draft,
       });
     }
 
     await repo.addOpportunities(created);
+    const runRecord = await repo.insertDiscoveryRun({
+      id: `drun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      triggerSource: req.body?.careerUrl ? "manual-url" : "autonomous-discovery",
+      ...pipelineOut.telemetry,
+      status: pipelineOut.telemetry.errors.length > 0 && created.length === 0 ? "partial" : "completed",
+    });
+
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "discovery.run",
+      entityType: "discovery_run",
+      entityId: runRecord.id,
+      details: {
+        companiesDiscovered: pipelineOut.telemetry.companiesDiscovered,
+        listingsFound: pipelineOut.telemetry.listingsFound,
+        relevantMatches: created.length,
+        duplicatesRemoved: pipelineOut.telemetry.duplicatesRemoved,
+        verifiedContacts: pipelineOut.telemetry.verifiedContacts,
+      },
+    });
+
     const allOpps = await repo.listOpportunities(userId);
     return {
       discoveredCount: created.length,
+      telemetry: runRecord,
       added: created.map(stripOpp),
       opportunities: allOpps.map(stripOpp),
     };
+  });
+
+  app.get("/companies", async () => {
+    const companies = await repo.listCompanies();
+    return { companies };
+  });
+
+  app.get("/contacts", async (req) => {
+    const userId = getUserId(req.headers);
+    const contacts = await repo.listContacts(userId);
+    return {
+      contacts: contacts.map(({ userId: _u, ...rest }) => rest),
+    };
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/contacts/:id/verify",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const list = await repo.listContacts(userId);
+      const target = list.find((c) => c.id === req.params.id);
+      if (!target) {
+        return reply.code(404).send({ error: "Contact not found" });
+      }
+      const suppressions = await repo.listSuppressions(userId);
+      const suppressedEmails = new Set(suppressions.map((s) => s.email.toLowerCase()));
+      const suppressedDomains = new Set(
+        suppressions.map((s) => s.domain.toLowerCase()).filter(Boolean)
+      );
+      const verified = await verifyContactEmail({
+        email: target.email,
+        isPublishedPublicly: target.sources.length > 0,
+        isOfficialDomain: true,
+        suppressedEmails,
+        suppressedDomains,
+      });
+      const updated = await repo.updateContactVerification(
+        userId,
+        target.id,
+        verified.status,
+        verified.details
+      );
+      return { contact: updated };
+    }
+  );
+
+  app.get("/suppression", async (req) => {
+    const userId = getUserId(req.headers);
+    const list = await repo.listSuppressions(userId);
+    return {
+      suppressions: list.map(({ userId: _u, ...rest }) => rest),
+    };
+  });
+
+  app.post<{ Body: { email?: string; reason?: string } }>(
+    "/suppression",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const email = (req.body?.email || "").trim().toLowerCase();
+      if (!email || !email.includes("@")) {
+        return reply.code(400).send({ error: "Valid email is required" });
+      }
+      const domain = normalizeDomain(email.split("@")[1] || "");
+      const saved = await repo.addSuppression({
+        userId,
+        email,
+        domain,
+        reason: (req.body?.reason || "user_opt_out").trim(),
+        source: "manual",
+      });
+      // Update any matching contact record immediately
+      const contacts = await repo.listContacts(userId);
+      for (const c of contacts) {
+        if (c.email === email) {
+          await repo.updateContactVerification(userId, c.id, "invalid_or_bounced", {
+            reason: saved.reason,
+          });
+        }
+      }
+      await repo.insertAuditLog({
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        action: "suppression.added",
+        entityType: "suppression",
+        entityId: saved.id,
+        details: { email, reason: saved.reason },
+      });
+      return reply.code(201).send({ suppression: saved });
+    }
+  );
+
+  app.delete<{ Params: { email: string } }>(
+    "/suppression/:email",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const ok = await repo.removeSuppression(userId, decodeURIComponent(req.params.email));
+      if (!ok) return reply.code(404).send({ error: "Suppression entry not found" });
+      return { ok: true };
+    }
+  );
+
+  app.get("/discovery-runs", async (req) => {
+    const userId = getUserId(req.headers);
+    const runs = await repo.listDiscoveryRuns(userId, 20);
+    return { runs: runs.map(({ userId: _u, ...rest }) => rest) };
   });
 
   app.patch<{
@@ -1148,6 +1374,35 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   ) => {
     const opp = await repo.findOpportunity(userId, jobId);
     if (!opp) return null;
+
+    if (!opp.recipientEmail || !opp.recipientEmail.includes("@")) {
+      throw new Error(
+        `No public recruiter email published for ${opp.company}. Apply directly via ${opp.applyUrl || opp.sourceUrl}.`
+      );
+    }
+    if (
+      opp.verificationStatus === "invalid_or_bounced" ||
+      opp.verificationStatus === "risky_contact" ||
+      opp.verificationStatus === "no_public_contact"
+    ) {
+      throw new Error(
+        `Blocked sending to ${opp.recipientEmail}: contact status is "${opp.verificationStatus}".`
+      );
+    }
+
+    const suppressions = await repo.listSuppressions(userId);
+    const recipLower = opp.recipientEmail.trim().toLowerCase();
+    const recipDomain = normalizeDomain(recipLower.split("@")[1] || "");
+    if (
+      suppressions.some(
+        (s) => s.email === recipLower || (s.domain && s.domain === recipDomain)
+      )
+    ) {
+      throw new Error(
+        `Blocked sending to ${opp.recipientEmail}: recipient is in suppression/opt-out list.`
+      );
+    }
+
     const roleProfile = (await repo.listRoles(userId)).find(
       (r) => r.id === opp.matchedRoleId
     );
@@ -1207,9 +1462,11 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       if (!result) return reply.code(404).send({ error: "Opportunity not found" });
       return result;
     } catch (err) {
-      return reply.code(502).send({
-        error: err instanceof Error ? err.message : "Mail dispatch failed",
-      });
+      const msg = err instanceof Error ? err.message : "Mail dispatch failed";
+      const isValidationBlock =
+        msg.includes("No public recruiter email") ||
+        msg.includes("Blocked sending to");
+      return reply.code(isValidationBlock ? 400 : 502).send({ error: msg });
     }
   });
 
@@ -1217,11 +1474,13 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const userId = getUserId(req.headers);
     const settings = await repo.getMailSettings(userId);
     const cap = Number(req.body?.dailyCap || settings.dailyCap || 15);
-    const all = await repo.listOpportunities(userId);
-    const sentToday = all.filter((o) => o.mailStatus === "sent").length;
+    const sentToday = await repo.countSentToday(userId, settings.scheduleTzOffset);
     const remaining = Math.max(0, cap - sentToday);
 
-    const queued = all.filter((o) => o.mailStatus !== "sent").slice(0, remaining);
+    const all = await repo.listOpportunities(userId);
+    const queued = all
+      .filter((o) => o.mailStatus !== "sent" && Boolean(o.recipientEmail))
+      .slice(0, remaining);
     const dispatched = [];
     for (const opp of queued) {
       try {

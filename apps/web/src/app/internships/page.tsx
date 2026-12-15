@@ -38,13 +38,39 @@ import {
 } from "@/lib/types";
 
 const CRAWLER_SOURCES = [
-  "Official Career Sites",
-  "Startup / YC Portals",
-  "Wellfound",
-  "LinkedIn",
-  "Unstop",
-  "Direct HR Feeds",
+  "Greenhouse ATS",
+  "Lever ATS",
+  "Ashby ATS",
+  "Remotive API",
+  "Arbeitnow API",
+  "RemoteOK Feed",
+  "Official /careers",
 ];
+
+function getContactBadgeMeta(
+  status?: string,
+  hasEmail = true
+): { label: string; tone: "success" | "info" | "warning" | "danger" | "neutral" } {
+  if (!hasEmail || status === "no_public_contact") {
+    return { label: "No Public Contact · Apply Direct", tone: "warning" };
+  }
+  switch (status) {
+    case "verified_public":
+    case "verified":
+      return { label: "Verified Public · MX Valid", tone: "success" };
+    case "mx_verified":
+      return { label: "MX Verified (Inbox Unknown)", tone: "info" };
+    case "domain_valid":
+      return { label: "Domain Valid (No MX)", tone: "neutral" };
+    case "risky_contact":
+    case "risky":
+      return { label: "Risky Contact · Blocked", tone: "danger" };
+    case "invalid_or_bounced":
+      return { label: "Suppressed / Invalid", tone: "danger" };
+    default:
+      return { label: "Mailbox Unknown", tone: "neutral" };
+  }
+}
 
 function formatTime12h(hhmm: string): string {
   const parts = hhmm.split(":");
@@ -86,6 +112,10 @@ export default function InternshipsStudioPage() {
     toggleRoleProfile,
     assignJobResume,
     discoverInternships,
+    discoveryTelemetry,
+    suppressions,
+    suppressEmail,
+    removeSuppressedEmail,
     updateEmailDraft,
     sendTailoredMail,
     sendAllQueuedMails,
@@ -152,6 +182,7 @@ export default function InternshipsStudioPage() {
   const [sendingTestMail, setSendingTestMail] = useState(false);
   const [newMailTime, setNewMailTime] = useState("");
   const [refreshingRuns, setRefreshingRuns] = useState(false);
+  const [runningDiscovery, setRunningDiscovery] = useState(false);
 
   // Add new role + resume form state
   const [showAddRole, setShowAddRole] = useState(false);
@@ -374,11 +405,26 @@ export default function InternshipsStudioPage() {
         actions={
           <>
             <button
-              onClick={() => discoverInternships()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
+              type="button"
+              disabled={runningDiscovery}
+              onClick={async () => {
+                setRunningDiscovery(true);
+                try {
+                  await discoverInternships();
+                } finally {
+                  setRunningDiscovery(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Crawl Platforms & Build List
+              {runningDiscovery ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {runningDiscovery
+                ? "Scanning ATS & Feeds..."
+                : "Run Auto-Discovery (Zero Manual URL)"}
             </button>
             <button
               onClick={sendAllQueuedMails}
@@ -1464,11 +1510,16 @@ export default function InternshipsStudioPage() {
         </div>
 
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
             if (customCareerUrl.trim()) {
-              discoverInternships(customCareerUrl.trim());
-              setCustomCareerUrl("");
+              setRunningDiscovery(true);
+              try {
+                await discoverInternships(customCareerUrl.trim());
+                setCustomCareerUrl("");
+              } finally {
+                setRunningDiscovery(false);
+              }
             }
           }}
           className="flex flex-col gap-2 border-t border-line pt-2.5 sm:flex-row sm:items-center"
@@ -1477,16 +1528,58 @@ export default function InternshipsStudioPage() {
             type="url"
             value={customCareerUrl}
             onChange={(e) => setCustomCareerUrl(e.target.value)}
-            placeholder="Paste any official startup /careers URL to crawl & auto-match role..."
+            placeholder="Optional: paste a public /careers URL to inspect (SSRF-protected) or click Run Auto-Discovery above..."
             className="flex-1 rounded-md border border-line bg-canvas px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-ink"
           />
           <button
             type="submit"
-            className="shrink-0 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
+            disabled={runningDiscovery}
+            className="shrink-0 rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-60"
           >
             Crawl Career URL
           </button>
         </form>
+
+        {discoveryTelemetry && (
+          <div className="grid grid-cols-2 gap-2 border-t border-line pt-2.5 sm:grid-cols-6">
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Companies</div>
+              <div className="font-mono text-[13px] font-semibold text-ink">
+                {discoveryTelemetry.companiesDiscovered}
+              </div>
+            </div>
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Boards / Pages</div>
+              <div className="font-mono text-[13px] font-semibold text-ink">
+                {discoveryTelemetry.careerPagesChecked}
+              </div>
+            </div>
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Listings Scanned</div>
+              <div className="font-mono text-[13px] font-semibold text-ink">
+                {discoveryTelemetry.listingsFound}
+              </div>
+            </div>
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Matched (≥55%)</div>
+              <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                {discoveryTelemetry.relevantMatches}
+              </div>
+            </div>
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Duplicates Blocked</div>
+              <div className="font-mono text-[13px] font-semibold text-ink">
+                {discoveryTelemetry.duplicatesRemoved}
+              </div>
+            </div>
+            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+              <div className="text-[10px] text-muted">Verified Contacts</div>
+              <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                {discoveryTelemetry.verifiedContacts}
+              </div>
+            </div>
+          </div>
+        )}
       </Panel>
 
       {/* Step 3: Daily Discovered List + Role Mail Workbench */}
@@ -1551,25 +1644,29 @@ export default function InternshipsStudioPage() {
                   </div>
 
                   <div className="mt-2.5 flex items-center justify-between text-[11px]">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <StatusBadge
                         label={
                           job.mailStatus === "sent"
                             ? "Mail Sent"
-                            : job.mailStatus === "queued"
-                              ? "Queued"
-                              : "Drafted"
+                            : !job.recipientEmail
+                              ? "Apply Link"
+                              : job.mailStatus === "queued"
+                                ? "Queued"
+                                : "Drafted"
                         }
                         tone={
                           job.mailStatus === "sent"
                             ? "success"
-                            : job.mailStatus === "queued"
-                              ? "info"
-                              : "neutral"
+                            : !job.recipientEmail
+                              ? "warning"
+                              : job.mailStatus === "queued"
+                                ? "info"
+                                : "neutral"
                         }
                       />
                       <span className="font-mono text-[10px] text-muted">
-                        {job.source}
+                        {job.atsProvider ? `${job.atsProvider.toUpperCase()} ATS` : job.source}
                       </span>
                     </div>
                     <span className="font-mono text-muted">
@@ -1588,12 +1685,29 @@ export default function InternshipsStudioPage() {
             <Panel className="p-4">
               <div className="no-print flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-line pb-3">
                 <div className="min-w-0">
-                  <h2 className="text-[15px] font-semibold text-ink">
-                    {activeJob.role}
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-[15px] font-semibold text-ink">
+                      {activeJob.role}
+                    </h2>
+                    {activeJob.matchBreakdown && (
+                      <StatusBadge
+                        label={activeJob.matchBreakdown.tier}
+                        tone={
+                          activeJob.matchScore >= 85
+                            ? "success"
+                            : activeJob.matchScore >= 70
+                              ? "info"
+                              : "warning"
+                        }
+                      />
+                    )}
+                  </div>
                   <p className="text-[12px] text-muted">
-                    {activeJob.company} · {activeJob.recipientEmail} ·{" "}
-                    <span className="font-mono">{activeJob.source}</span>
+                    {activeJob.company} ·{" "}
+                    {activeJob.recipientEmail || "No public email (Apply Direct)"} ·{" "}
+                    <span className="font-mono">
+                      {activeJob.atsProvider ? `${activeJob.atsProvider.toUpperCase()} ATS` : activeJob.source}
+                    </span>
                   </p>
                 </div>
 
@@ -1664,15 +1778,44 @@ export default function InternshipsStudioPage() {
                     </select>
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] font-medium uppercase tracking-wider text-muted">
-                      Recipient HR / Careers Email
-                    </label>
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium uppercase tracking-wider text-muted">
+                        Recipient HR / Careers Email &amp; Verification
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        {(() => {
+                          const meta = getContactBadgeMeta(
+                            activeJob.verificationStatus,
+                            Boolean(activeJob.recipientEmail)
+                          );
+                          return <StatusBadge label={meta.label} tone={meta.tone} />;
+                        })()}
+                        {activeJob.recipientEmail && (
+                          <button
+                            type="button"
+                            onClick={() => suppressEmail(activeJob.recipientEmail, "user_opt_out")}
+                            className="rounded border border-line bg-surface px-2 py-0.5 text-[10px] font-medium text-muted hover:text-rose-500"
+                            title="Add address to suppression list so it is never emailed"
+                          >
+                            Suppress / Opt-Out
+                          </button>
+                        )}
+                      </div>
+                    </div>
                     <input
                       readOnly
-                      value={activeJob.recipientEmail}
+                      value={
+                        activeJob.recipientEmail ||
+                        `No public email published — use Official Apply URL (${activeJob.applyUrl || activeJob.sourceUrl})`
+                      }
                       className="mt-1 w-full rounded-md border border-line bg-canvas px-3 py-1.5 font-mono text-[12px] text-muted"
                     />
+                    {activeJob.contactSourceUrl && (
+                      <div className="truncate font-mono text-[10px] text-muted">
+                        Contact Evidence: {activeJob.contactSourceUrl}
+                      </div>
+                    )}
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium uppercase tracking-wider text-muted">
@@ -1708,18 +1851,32 @@ export default function InternshipsStudioPage() {
                     />
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <span className="font-mono text-[11px] text-muted">
-                      Source: {activeJob.sourceUrl}
-                    </span>
+                    <a
+                      href={activeJob.applyUrl || activeJob.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-[11px] text-muted hover:text-ink"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      {activeJob.recipientEmail ? activeJob.sourceUrl : "Open Official Apply Page"}
+                    </a>
                     <button
                       onClick={() => sendTailoredMail(activeJob.id)}
-                      disabled={activeJob.mailStatus === "sent"}
+                      disabled={
+                        activeJob.mailStatus === "sent" ||
+                        !activeJob.recipientEmail ||
+                        activeJob.verificationStatus === "invalid_or_bounced" ||
+                        activeJob.verificationStatus === "risky_contact" ||
+                        activeJob.verificationStatus === "no_public_contact"
+                      }
                       className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
                     >
                       <Send className="h-3.5 w-3.5" />
                       {activeJob.mailStatus === "sent"
                         ? "Already Dispatched"
-                        : "Send Mail + Role Resume"}
+                        : !activeJob.recipientEmail
+                          ? "No Verified Public Email"
+                          : "Send Mail + Role Resume"}
                     </button>
                   </div>
                 </div>
@@ -1728,6 +1885,28 @@ export default function InternshipsStudioPage() {
               {/* TAB 2: Role Resume Alignment */}
               {activeTab === "resume" && (
                 <div className="mt-4 space-y-4">
+                  {activeJob.matchBreakdown && (
+                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                      {[
+                        ["Skills (35%)", activeJob.matchBreakdown.skillsScore],
+                        ["Role (25%)", activeJob.matchBreakdown.roleScore],
+                        ["Exp (15%)", activeJob.matchBreakdown.experienceScore],
+                        ["Edu (10%)", activeJob.matchBreakdown.educationScore],
+                        ["Loc (5%)", activeJob.matchBreakdown.locationScore],
+                        ["Proj (10%)", activeJob.matchBreakdown.projectsScore],
+                      ].map(([label, score]) => (
+                        <div
+                          key={String(label)}
+                          className="rounded border border-line bg-canvas px-2.5 py-1.5 text-center"
+                        >
+                          <div className="text-[10px] text-muted">{label}</div>
+                          <div className="font-mono text-[12px] font-semibold text-ink">
+                            {score}%
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="rounded-md border border-line bg-canvas p-3.5 flex items-center justify-between">
                     <div>
                       <div className="text-[11px] uppercase tracking-wider text-muted">
@@ -1901,6 +2080,37 @@ export default function InternshipsStudioPage() {
           </div>
         )}
       </Panel>
+
+      {suppressions.length > 0 && (
+        <Panel className="no-print p-4 space-y-2.5">
+          <div className="flex items-center justify-between border-b border-line pb-2">
+            <h2 className="text-[13px] font-semibold text-ink">
+              Suppression &amp; Do-Not-Contact Guard ({suppressions.length})
+            </h2>
+            <span className="text-[11px] text-muted">
+              Suppressed contacts and domains are strictly blocked from outreach
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {suppressions.map((s) => (
+              <span
+                key={s.id}
+                className="inline-flex items-center gap-1.5 rounded border border-line bg-canvas px-2.5 py-1 font-mono text-[11px] text-ink"
+              >
+                {s.email} ({s.reason})
+                <button
+                  type="button"
+                  onClick={() => removeSuppressedEmail(s.email)}
+                  className="text-muted hover:text-ink"
+                  title="Remove from suppression list"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }
