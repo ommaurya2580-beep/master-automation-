@@ -130,10 +130,11 @@ function isAllowedOAuthRedirectUri(rawUri: string): boolean {
     const isVercel = host.endsWith(".vercel.app");
     const isPages = host.endsWith(".pages.dev");
     const isRender = host.endsWith(".onrender.com");
+    const isSslip = host.endsWith(".sslip.io");
     const matchesConfigured = getAllowedOriginsList().some((o) => parsed.origin === o);
     if (!parsed.pathname.endsWith("/api/v1/mail/oauth/callback")) return false;
     if (parsed.protocol === "https:") {
-      return isVercel || isPages || isRender || isLocal || matchesConfigured;
+      return isVercel || isPages || isRender || isSslip || isLocal || matchesConfigured;
     }
     if (parsed.protocol === "http:") return isLocal || matchesConfigured;
     return false;
