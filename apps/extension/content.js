@@ -36,7 +36,26 @@
   window.addEventListener("load", () => {
     if (hasCaptchaChallenge()) {
       console.warn("[Cadence Copilot] Verification checkpoint detected — pausing automation.");
-      void reportToCadence("app-201", "paused-captcha", "Human verification detected in browser");
+      chrome.storage.local.get(["cadenceBaseUrl", "cadencePairToken"], async (cfg) => {
+        if (!cfg.cadenceBaseUrl || !cfg.cadencePairToken) return;
+        let targetAppId = "";
+        try {
+          const qRes = await fetch(`${cfg.cadenceBaseUrl}/api/v1/copilot/extension/queue`, {
+            headers: { "x-pairing-token": cfg.cadencePairToken },
+          });
+          if (qRes.ok) {
+            const qData = await qRes.json();
+            if (Array.isArray(qData.queued) && qData.queued[0]?.id) {
+              targetAppId = qData.queued[0].id;
+            }
+          }
+        } catch {
+          // Ignore queue lookup errors
+        }
+        if (targetAppId) {
+          void reportToCadence(targetAppId, "paused-captcha", "Human verification detected in browser");
+        }
+      });
     }
   });
 })();

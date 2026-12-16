@@ -7,9 +7,19 @@ import {
 
 const { Pool } = pg;
 
+export interface RepoScheduleMeta {
+  id: string;
+  userId: string;
+  scheduleTimes: string[];
+  scheduleTzOffset: number;
+  lastAutoSlot: string;
+  updatedAt?: string;
+}
+
 export interface IRepoRepository {
   listForUser(userId: string): Promise<ManagedRepoRecord[]>;
   listAllEnabledRepos(): Promise<ManagedRepoRecord[]>;
+  listEnabledSchedules(): Promise<RepoScheduleMeta[]>;
   findById(userId: string, repoId: string): Promise<ManagedRepoRecord | undefined>;
   addRepo(repo: ManagedRepoRecord): Promise<ManagedRepoRecord>;
   deleteRepo(userId: string, repoId: string): Promise<boolean>;
@@ -47,7 +57,8 @@ export interface IRepoRepository {
 }
 
 export function createGitHubRepository(dataFile: string): IRepoRepository {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl =
+    process.env.GITHUB_DATABASE_URL || process.env.DATABASE_URL;
   if (!databaseUrl) {
     const jsonStore = new RepoStore(dataFile);
     return {
@@ -56,6 +67,16 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       },
       async listAllEnabledRepos() {
         return jsonStore.listAllEnabledRepos();
+      },
+      async listEnabledSchedules() {
+        return jsonStore.listAllEnabledRepos().map((r) => ({
+          id: r.id,
+          userId: r.userId,
+          scheduleTimes: r.scheduleTimes || ["09:00"],
+          scheduleTzOffset: r.scheduleTzOffset ?? -330,
+          lastAutoSlot: r.lastAutoSlot || "",
+          updatedAt: r.updatedAt,
+        }));
       },
       async findById(userId, repoId) {
         return jsonStore.findById(userId, repoId);
@@ -107,7 +128,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
       : caCert
         ? { rejectUnauthorized: true, ca: caCert }
         : { rejectUnauthorized: false },
-    max: process.env.VERCEL ? 1 : 3,
+    max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 1 : 3)),
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 8_000,
   });
@@ -125,6 +146,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
 
   let initPromise: Promise<void> | null = null;
   async function ensureSchema() {
+    if (process.env.SKIP_RUNTIME_SCHEMA === "true") return;
     if (!initPromise) {
       initPromise = pool
         .query(`
@@ -185,6 +207,7 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_automation_runs_user_created ON automation_runs (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_managed_repos_enabled ON managed_repos (enabled, updated_at DESC);
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_times JSONB NOT NULL DEFAULT '["09:00"]'::jsonb;
       ALTER TABLE managed_repos ADD COLUMN IF NOT EXISTS schedule_tz_offset INTEGER NOT NULL DEFAULT -330;
     `)
@@ -253,6 +276,30 @@ export function createGitHubRepository(dataFile: string): IRepoRepository {
         `SELECT * FROM managed_repos WHERE enabled = TRUE ORDER BY updated_at DESC`
       );
       return res.rows.map(mapRow);
+    },
+    async listEnabledSchedules() {
+      await ensureSchema();
+      const res = await pool.query(
+        `SELECT id, user_id, schedule_times, schedule_tz_offset, last_auto_slot, updated_at
+         FROM managed_repos
+         WHERE enabled = TRUE
+         ORDER BY updated_at DESC`
+      );
+      return res.rows.map((row) => ({
+        id: String(row.id),
+        userId: String(row.user_id),
+        scheduleTimes:
+          Array.isArray(row.schedule_times) && row.schedule_times.length > 0
+            ? row.schedule_times.map(String)
+            : ["09:00"],
+        scheduleTzOffset:
+          typeof row.schedule_tz_offset === "number" ? row.schedule_tz_offset : -330,
+        lastAutoSlot:
+          typeof row.last_auto_slot === "string" ? row.last_auto_slot : "",
+        updatedAt: row.updated_at
+          ? new Date(row.updated_at as string | Date).toISOString()
+          : undefined,
+      }));
     },
     async findById(userId, repoId) {
       await ensureSchema();

@@ -28,7 +28,12 @@ function sanitizeScheduleTimes(times?: unknown): string[] {
   return valid.length > 0 ? valid : ["09:00"];
 }
 
-function getDueSlotForRepo(repo: ManagedRepoRecord): string | null {
+function getDueSlotForRepo(repo: {
+  scheduleTimes: string[];
+  scheduleTzOffset: number;
+  lastAutoSlot?: string;
+  updatedAt?: string;
+}): string | null {
   const times = sanitizeScheduleTimes(repo.scheduleTimes);
   const tzOffsetMin =
     typeof repo.scheduleTzOffset === "number" ? repo.scheduleTzOffset : -330;
@@ -232,7 +237,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   }));
 
   // GitHub OAuth Connect URL for Multi-User SaaS
-  app.get<{ Querystring: { redirectUri?: string } }>(
+  app.get<{ Querystring: { redirectUri?: string; frontendOrigin?: string } }>(
     "/oauth/url",
     async (req, reply) => {
       const clientId = process.env.GITHUB_CLIENT_ID || "";
@@ -242,11 +247,26 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         });
       }
       const userId = getUserId(req.headers);
+      const corsList = (process.env.CORS_ORIGIN || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const rawOrigin = (req.query.frontendOrigin || "").trim();
+      const safeFrontendOrigin =
+        rawOrigin &&
+        (corsList.includes(rawOrigin) ||
+          rawOrigin.startsWith("http://localhost:") ||
+          rawOrigin.startsWith("http://127.0.0.1:") ||
+          rawOrigin.endsWith(".pages.dev") ||
+          rawOrigin.endsWith(".vercel.app"))
+          ? rawOrigin
+          : corsList[0] || "";
       const state = signOAuthState(
         {
           userId,
           nonce: crypto.randomBytes(8).toString("hex"),
           redirectUri: req.query.redirectUri || "",
+          frontendOrigin: safeFrontendOrigin,
           exp: Date.now() + 15 * 60_000,
         },
         GITHUB_CONFIG.internalSecret
@@ -274,7 +294,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         return reply.code(400).send({ error: "Missing OAuth code/state/client" });
       }
 
-      const parsedState = verifyOAuthState<{ userId?: string }>(
+      const parsedState = verifyOAuthState<{ userId?: string; frontendOrigin?: string }>(
         state,
         GITHUB_CONFIG.internalSecret
       );
@@ -324,10 +344,13 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         }),
       });
 
+      const targetOriginJs = parsedState.frontendOrigin
+        ? JSON.stringify(parsedState.frontendOrigin)
+        : "window.location.origin";
       return reply
         .type("text/html")
         .send(
-          `<html><body style="font-family:sans-serif;padding:24px;"><h3>GitHub Connected (${escapeHtml(ghUser.login || "OK")})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'github'},'*');window.close();}</script></body></html>`
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>GitHub Connected (${escapeHtml(ghUser.login || "OK")})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'github'},${targetOriginJs});window.close();}</script></body></html>`
         );
     }
   );
@@ -626,7 +649,10 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       try {
         const slmRes = await fetch(new URL("analyze-code", slmBase).toString(), {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            "x-internal-secret": GITHUB_CONFIG.internalSecret,
+          },
           body: JSON.stringify({
             category: repo.category,
             filePath,
@@ -894,11 +920,12 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     if (req.headers["x-internal-secret"] !== GITHUB_CONFIG.internalSecret) {
       return reply.code(401).send({ error: "Untrusted cron tick call" });
     }
-    const enabledRepos = await repoStore.listAllEnabledRepos();
-    const dueEntries = enabledRepos
-      .map((repo) => ({ repo, dueSlot: getDueSlotForRepo(repo) }))
+    // Lightweight column scan avoids transferring large sample_source/latest_patch JSONB on idle ticks
+    const enabledSchedules = await repoStore.listEnabledSchedules();
+    const dueEntries = enabledSchedules
+      .map((meta) => ({ meta, dueSlot: getDueSlotForRepo(meta) }))
       .filter(
-        (item): item is { repo: ManagedRepoRecord; dueSlot: string } =>
+        (item): item is { meta: (typeof enabledSchedules)[number]; dueSlot: string } =>
           Boolean(item.dueSlot)
       );
 
@@ -906,7 +933,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     if (dueEntries.length === 0) {
       return {
         ok: true,
-        checkedRepos: enabledRepos.length,
+        checkedRepos: enabledSchedules.length,
         dueCount: 0,
         commitsTriggered: 0,
       };
@@ -915,9 +942,11 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     const patCache = new Map<string, string | null>();
     let totalCommitsTriggered = 0;
 
-    for (const { repo, dueSlot } of dueEntries) {
-      const claimed = await repoStore.claimAutoSlot(repo.userId, repo.id, dueSlot);
+    for (const { meta, dueSlot } of dueEntries) {
+      const claimed = await repoStore.claimAutoSlot(meta.userId, meta.id, dueSlot);
       if (!claimed) continue;
+      const repo = await repoStore.findById(meta.userId, meta.id);
+      if (!repo) continue;
       if (!patCache.has(repo.userId)) {
         patCache.set(repo.userId, await fetchUserGitHubPat(repo.userId));
       }
@@ -936,7 +965,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     schedulerState.totalScheduledRuns += 1;
     return {
       ok: true,
-      checkedRepos: enabledRepos.length,
+      checkedRepos: enabledSchedules.length,
       dueCount: dueEntries.length,
       commitsTriggered: totalCommitsTriggered,
     };
@@ -944,6 +973,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
 
   app.post<{
     Body: {
+      async?: boolean;
       repoId?: string;
       model?: string;
       autoCommit?: boolean;
@@ -951,9 +981,28 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     };
   }>(
     "/repos/scan",
-    async (req) => {
+    async (req, reply) => {
       const userId = getUserId(req.headers);
       const { repoId, model, autoCommit, scheduledOnly } = req.body || {};
+      const workerIngest = process.env.WORKER_INGEST_URL;
+      if (req.body?.async && workerIngest) {
+        const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-internal-secret": GITHUB_CONFIG.internalSecret,
+          },
+          body: JSON.stringify({
+            queue: "github-maintenance",
+            name: "manual-repo-scan",
+            data: { userId, repoId, model, autoCommit, scheduledOnly },
+          }),
+        });
+        if (enq.ok) {
+          const queued = await enq.json();
+          return reply.code(202).send({ queued: true, ...queued });
+        }
+      }
       const pat = await fetchUserGitHubPat(userId);
       const repos = await repoStore.listForUser(userId);
       const targets = repoId

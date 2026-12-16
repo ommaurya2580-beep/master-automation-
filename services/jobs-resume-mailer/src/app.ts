@@ -24,6 +24,13 @@ import {
   validatePdfBuffer,
 } from "./pdf-parser.js";
 import { createJobsMailRepository, type RoleWithBuffer } from "./pg-store.js";
+import {
+  buildScopedResumeKey,
+  createPresignedObjectUrl,
+  getObjectStorageConfig,
+  loadResumeBlob,
+  removeResumeBlob,
+} from "./storage.js";
 import type {
   MailRunRecord,
   OpportunityRecord,
@@ -107,6 +114,13 @@ function escapeHtml(text: string): string {
   );
 }
 
+function getAllowedOriginsList(): string[] {
+  return `${process.env.CORS_ORIGIN || ""},${process.env.PUBLIC_API_ORIGIN || ""}`
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function isAllowedOAuthRedirectUri(rawUri: string): boolean {
   if (!rawUri) return false;
   try {
@@ -114,11 +128,14 @@ function isAllowedOAuthRedirectUri(rawUri: string): boolean {
     const host = parsed.hostname.toLowerCase();
     const isLocal = host === "localhost" || host === "127.0.0.1";
     const isVercel = host.endsWith(".vercel.app");
-    const corsOrigin = process.env.CORS_ORIGIN || "";
-    const matchesCors = corsOrigin ? parsed.origin === corsOrigin : false;
+    const isPages = host.endsWith(".pages.dev");
+    const isRender = host.endsWith(".onrender.com");
+    const matchesConfigured = getAllowedOriginsList().some((o) => parsed.origin === o);
     if (!parsed.pathname.endsWith("/api/v1/mail/oauth/callback")) return false;
-    if (parsed.protocol === "https:") return isVercel || isLocal || matchesCors;
-    if (parsed.protocol === "http:") return isLocal || matchesCors;
+    if (parsed.protocol === "https:") {
+      return isVercel || isPages || isRender || isLocal || matchesConfigured;
+    }
+    if (parsed.protocol === "http:") return isLocal || matchesConfigured;
     return false;
   } catch {
     return false;
@@ -167,7 +184,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   }));
 
   // Google Gmail OAuth2 URL for Multi-User SaaS
-  app.get<{ Querystring: { redirectUri?: string } }>(
+  app.get<{ Querystring: { redirectUri?: string; frontendOrigin?: string } }>(
     "/oauth/url",
     async (req, reply) => {
       const clientId = process.env.GOOGLE_CLIENT_ID || "";
@@ -184,11 +201,23 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
           error: "Invalid redirectUri for Gmail OAuth callback.",
         });
       }
+      const allowedList = getAllowedOriginsList();
+      const rawOrigin = (req.query.frontendOrigin || "").trim();
+      const safeFrontendOrigin =
+        rawOrigin &&
+        (allowedList.includes(rawOrigin) ||
+          rawOrigin.startsWith("http://localhost:") ||
+          rawOrigin.startsWith("http://127.0.0.1:") ||
+          rawOrigin.endsWith(".pages.dev") ||
+          rawOrigin.endsWith(".vercel.app"))
+          ? rawOrigin
+          : allowedList.find((o) => !o.includes("/api")) || "";
       const state = signOAuthState(
         {
           userId,
           nonce: crypto.randomBytes(8).toString("hex"),
           redirectUri,
+          frontendOrigin: safeFrontendOrigin,
           exp: Date.now() + 15 * 60_000,
         },
         JOBS_CONFIG.internalSecret
@@ -232,6 +261,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       const parsedState = verifyOAuthState<{
         userId?: string;
         redirectUri?: string;
+        frontendOrigin?: string;
       }>(state, JOBS_CONFIG.internalSecret);
       if (!parsedState?.userId) {
         return reply.code(400).send({ error: "Invalid or expired OAuth state" });
@@ -338,10 +368,13 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         details: { hasRefreshToken: Boolean(refreshToken), expiresAt },
       });
 
+      const targetOriginJs = parsedState.frontendOrigin
+        ? JSON.stringify(parsedState.frontendOrigin)
+        : "window.location.origin";
       return reply
         .type("text/html")
         .send(
-          `<html><body style="font-family:sans-serif;padding:24px;"><h3>Gmail Connected (${escapeHtml(email)})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'gmail'},window.location.origin);window.close();}</script></body></html>`
+          `<html><body style="font-family:sans-serif;padding:24px;"><h3>Gmail Connected (${escapeHtml(email)})</h3><p>You can close this window and return to Cadence.</p><script>if(window.opener){window.opener.postMessage({type:'cadence-oauth',provider:'gmail'},${targetOriginJs});window.close();}</script></body></html>`
         );
     }
   );
@@ -552,6 +585,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   app.patch<{
     Body: {
       enabled?: boolean;
+      approvalMode?: "manual" | "auto" | "pause";
       scheduleMode?: "global" | "per-role";
       globalScheduleTimes?: string[];
       scheduleTzOffset?: number;
@@ -563,9 +597,13 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       typeof req.body?.dailyCap === "number"
         ? Math.max(1, Math.min(100, Math.floor(req.body.dailyCap)))
         : undefined;
+    const mode = req.body?.approvalMode;
     const saved = await repo.updateMailSettings(userId, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
+        : {}),
+      ...(mode === "manual" || mode === "auto" || mode === "pause"
+        ? { approvalMode: mode }
         : {}),
       ...(req.body?.scheduleMode === "global" || req.body?.scheduleMode === "per-role"
         ? { scheduleMode: req.body.scheduleMode }
@@ -597,6 +635,132 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return {
       resumes: resumes.map(({ userId: _u, storageKey: _k, ...rest }) => rest),
     };
+  });
+
+  app.post<{
+    Body: {
+      resumeId?: string;
+      fileName?: string;
+      sizeBytes?: number;
+    };
+  }>("/resumes/presign", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const sizeBytes = Number(req.body?.sizeBytes || 0);
+    if (sizeBytes > 5 * 1024 * 1024) {
+      return reply.code(400).send({ error: "PDF size must be <= 5 MB" });
+    }
+    const safeFileName =
+      (req.body?.fileName || "Resume.pdf")
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]/g, "_") || "Resume.pdf";
+    const targetId =
+      req.body?.resumeId || `res-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const existing = (await repo.listResumes(userId)).find((r) => r.id === targetId);
+    const nextVersion = existing ? existing.version + 1 : 1;
+    const storageKey = buildScopedResumeKey(userId, targetId, nextVersion);
+    const presigned = createPresignedObjectUrl({
+      method: "PUT",
+      key: storageKey,
+      expiresSeconds: 180,
+    });
+    if (!presigned) {
+      return {
+        driver: "inline-base64" as const,
+        resumeId: targetId,
+        version: nextVersion,
+        fileName: safeFileName,
+      };
+    }
+    return {
+      driver: presigned.driver,
+      uploadUrl: presigned.url,
+      storageKey,
+      resumeId: targetId,
+      version: nextVersion,
+      fileName: safeFileName,
+      expiresInSeconds: 180,
+    };
+  });
+
+  app.post<{
+    Body: {
+      resumeId?: string;
+      fileName?: string;
+      storageKey?: string;
+      version?: number;
+    };
+  }>("/resumes/complete-upload", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const storageCfg = getObjectStorageConfig();
+    const storageKey = (req.body?.storageKey || "").trim();
+    const safeUserPrefix = `resumes/${userId.replace(/[^a-zA-Z0-9_-]/g, "_")}/`;
+    if (!storageCfg || !storageKey.startsWith(safeUserPrefix)) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid or unauthorized R2/S3 storageKey for this account." });
+    }
+    const buffer = await loadResumeBlob({
+      storageDriver: storageCfg.driver,
+      storageKey,
+    });
+    if (!buffer || buffer.length === 0) {
+      return reply.code(404).send({ error: "Uploaded PDF object not found in bucket." });
+    }
+    const safeFileName =
+      (req.body?.fileName || "Resume.pdf")
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]/g, "_") || "Resume.pdf";
+    const validation = validatePdfBuffer(buffer, safeFileName);
+    if (!validation.ok) {
+      await removeResumeBlob({ storageDriver: storageCfg.driver, storageKey });
+      return reply.code(400).send({ error: validation.error });
+    }
+    const hybrid = await extractStructuredProfileHybrid({
+      buffer,
+      fileName: safeFileName,
+      slmRouterUrl: JOBS_CONFIG.slmRouterUrl,
+    });
+    const saved = await repo.saveNormalizedResume({
+      userId,
+      resumeId: req.body?.resumeId,
+      fileName: safeFileName,
+      sha256Hash: validation.sha256,
+      buffer,
+      parsedProfile: hybrid.parsedProfile,
+      preStored: {
+        storageDriver: storageCfg.driver,
+        storageKey,
+        version: Number(req.body?.version || 1),
+      },
+    });
+    await repo.insertAuditLog({
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      userId,
+      action: "resume.uploaded.r2",
+      entityType: "resume",
+      entityId: saved.resume.id,
+      details: {
+        fileName: saved.resume.fileName,
+        version: saved.resume.version,
+        storageDriver: storageCfg.driver,
+        confidenceScore: saved.parsedProfile.confidenceScore,
+      },
+    });
+    const { userId: _ru, storageKey: _sk, ...cleanResume } = saved.resume;
+    const { userId: _pu, ...cleanProfile } = saved.parsedProfile;
+    return reply.code(201).send({
+      resume: {
+        ...cleanResume,
+        parsedProfile: cleanProfile,
+        mappedRoleIds: [],
+      },
+      parsedProfile: cleanProfile,
+      meta: {
+        storageDriver: storageCfg.driver,
+        pdfType: hybrid.pdfType,
+        engineUsed: hybrid.engineUsed,
+      },
+    });
   });
 
   app.post<{
@@ -723,6 +887,40 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const { userId: _pu, ...cleanProfile } = updated;
     return { parsedProfile: cleanProfile };
   });
+
+  app.get<{ Params: { id: string } }>(
+    "/resumes/:id/download-url",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const found = (await repo.listResumes(userId)).find(
+        (r) => r.id === req.params.id
+      );
+      if (!found) {
+        return reply.code(404).send({ error: "Resume not found" });
+      }
+      if (
+        (found.storageDriver === "r2" || found.storageDriver === "s3") &&
+        found.storageKey
+      ) {
+        const signed = createPresignedObjectUrl({
+          method: "GET",
+          key: found.storageKey,
+          expiresSeconds: 60,
+        });
+        if (signed) {
+          return {
+            driver: signed.driver,
+            downloadUrl: signed.url,
+            expiresInSeconds: 60,
+          };
+        }
+      }
+      return {
+        driver: found.storageDriver,
+        downloadUrl: `/api/v1/jobs/resumes/${encodeURIComponent(req.params.id)}/download`,
+      };
+    }
+  );
 
   app.get<{ Params: { id: string } }>(
     "/resumes/:id/download",
@@ -1047,8 +1245,31 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { opportunities: list.map(stripOpp) };
   });
 
-  app.post<{ Body: { careerUrl?: string; atsTargets?: { provider: "greenhouse" | "lever" | "ashby"; slug: string; companyName: string; companyDomain: string; careersUrl: string }[] } }>("/discover", async (req, reply) => {
+  app.post<{ Body: { async?: boolean; careerUrl?: string; atsTargets?: { provider: "greenhouse" | "lever" | "ashby"; slug: string; companyName: string; companyDomain: string; careersUrl: string }[] } }>("/discover", async (req, reply) => {
     const userId = getUserId(req.headers);
+    const workerIngest = process.env.WORKER_INGEST_URL;
+    if (req.body?.async && workerIngest) {
+      const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": JOBS_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          queue: "job-discovery",
+          name: "manual-discover",
+          data: {
+            userId,
+            careerUrl: req.body.careerUrl,
+            atsTargets: req.body.atsTargets,
+          },
+        }),
+      });
+      if (enq.ok) {
+        const queued = await enq.json();
+        return reply.code(202).send({ queued: true, ...queued });
+      }
+    }
     const roles = await repo.listRoles(userId);
     if (roles.length === 0) {
       return reply.code(400).send({
@@ -1455,6 +1676,65 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     }
   };
 
+  app.post<{ Params: { id: string } }>(
+    "/opportunities/:id/approve",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const updated = await repo.updateOpportunity(userId, req.params.id, {
+        mailStatus: "queued",
+      });
+      if (!updated) return reply.code(404).send({ error: "Opportunity not found" });
+      await repo.insertAuditLog({
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        action: "opportunity.approved",
+        entityType: "opportunity",
+        entityId: req.params.id,
+        details: { company: updated.company, role: updated.role },
+      });
+      return { opportunity: stripOpp(updated), approvalStatus: "approved" };
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/opportunities/:id/reject",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const updated = await repo.updateOpportunity(userId, req.params.id, {
+        mailStatus: "skipped",
+      });
+      if (!updated) return reply.code(404).send({ error: "Opportunity not found" });
+      await repo.insertAuditLog({
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        action: "opportunity.rejected",
+        entityType: "opportunity",
+        entityId: req.params.id,
+        details: { company: updated.company },
+      });
+      return { opportunity: stripOpp(updated), approvalStatus: "rejected" };
+    }
+  );
+
+  app.post<{ Body: { ids?: string[] } }>(
+    "/opportunities/approve-batch",
+    async (req) => {
+      const userId = getUserId(req.headers);
+      const list = await repo.listOpportunities(userId);
+      const filterSet = Array.isArray(req.body?.ids)
+        ? new Set(req.body.ids)
+        : null;
+      let approvedCount = 0;
+      for (const opp of list) {
+        if (opp.mailStatus === "sent" || !opp.recipientEmail) continue;
+        if (filterSet && !filterSet.has(opp.id)) continue;
+        await repo.updateOpportunity(userId, opp.id, { mailStatus: "queued" });
+        approvedCount += 1;
+      }
+      return { approvedCount };
+    }
+  );
+
   app.post<{ Params: { id: string } }>("/send/:id", async (req, reply) => {
     const userId = getUserId(req.headers);
     try {
@@ -1470,9 +1750,36 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     }
   });
 
-  app.post<{ Body: { dailyCap?: number } }>("/send-batch", async (req) => {
+  app.post<{ Body: { async?: boolean; dailyCap?: number } }>("/send-batch", async (req, reply) => {
     const userId = getUserId(req.headers);
     const settings = await repo.getMailSettings(userId);
+    if (settings.approvalMode === "pause") {
+      return {
+        paused: true,
+        dispatchedCount: 0,
+        deliveries: [],
+        opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
+      };
+    }
+    const workerIngest = process.env.WORKER_INGEST_URL;
+    if (req.body?.async && workerIngest) {
+      const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": JOBS_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          queue: "email-outreach",
+          name: "manual-batch",
+          data: { userId, dailyCap: req.body.dailyCap || settings.dailyCap },
+        }),
+      });
+      if (enq.ok) {
+        const queued = await enq.json();
+        return reply.code(202).send({ queued: true, ...queued });
+      }
+    }
     const cap = Number(req.body?.dailyCap || settings.dailyCap || 15);
     const sentToday = await repo.countSentToday(userId, settings.scheduleTzOffset);
     const remaining = Math.max(0, cap - sentToday);

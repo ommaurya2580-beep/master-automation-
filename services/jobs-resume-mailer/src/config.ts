@@ -1,7 +1,7 @@
 import path from "node:path";
 
 export const JOBS_CONFIG = {
-  port: Number(process.env.JOBS_MAIL_PORT || 8003),
+  port: Number(process.env.PORT || process.env.JOBS_MAIL_PORT || 8003),
   host: process.env.HOST || "0.0.0.0",
   authVaultUrl: process.env.AUTH_VAULT_URL || "http://127.0.0.1:8001",
   slmRouterUrl: process.env.SLM_ROUTER_URL || "http://127.0.0.1:8005",

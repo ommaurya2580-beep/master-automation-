@@ -1,0 +1,84 @@
+services:
+  - type: web
+    name: cadence-github-api
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: services/github-maintainer
+    buildCommand: npm install --include=dev && npm run compile
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=350"
+      - key: PG_POOL_MAX
+        value: "3"
+      - key: SKIP_RUNTIME_SCHEMA
+        value: "true"
+
+  - type: web
+    name: cadence-jobs-api
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: services/jobs-resume-mailer
+    buildCommand: npm install --include=dev && npm run compile
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=350"
+      - key: PG_POOL_MAX
+        value: "3"
+      - key: SKIP_RUNTIME_SCHEMA
+        value: "true"
+      - key: STORAGE_DRIVER
+        value: r2
+
+  - type: web
+    name: cadence-copilot-api
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: services/apply-copilot-runner
+    buildCommand: npm install --include=dev && npm run compile
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=350"
+      - key: PG_POOL_MAX
+        value: "2"
+      - key: SKIP_RUNTIME_SCHEMA
+        value: "true"
+
+  - type: web
+    name: cadence-ai-router
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: services/ai-slm-router
+    buildCommand: npm install --include=dev && npm run compile
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=350"
+      - key: REQUIRE_INTERNAL_SECRET
+        value: "true"

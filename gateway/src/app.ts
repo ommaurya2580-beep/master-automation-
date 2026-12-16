@@ -194,6 +194,48 @@ async function probeService(
   }
 }
 
+type CircuitState = { failures: number; openUntil: number };
+const serviceCircuits = new Map<string, CircuitState>();
+
+function isCircuitOpen(serviceLabel: string): boolean {
+  const st = serviceCircuits.get(serviceLabel);
+  if (!st) return false;
+  if (st.openUntil > Date.now()) return true;
+  if (st.openUntil > 0 && st.openUntil <= Date.now()) {
+    serviceCircuits.set(serviceLabel, { failures: 0, openUntil: 0 });
+  }
+  return false;
+}
+
+function recordCircuitSuccess(serviceLabel: string) {
+  if (serviceCircuits.has(serviceLabel)) {
+    serviceCircuits.set(serviceLabel, { failures: 0, openUntil: 0 });
+  }
+}
+
+function recordCircuitFailure(serviceLabel: string) {
+  const cur = serviceCircuits.get(serviceLabel) || { failures: 0, openUntil: 0 };
+  const failures = cur.failures + 1;
+  serviceCircuits.set(serviceLabel, {
+    failures,
+    openUntil: failures >= 5 ? Date.now() + 20_000 : 0,
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function proxyRequest(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -201,10 +243,24 @@ async function proxyRequest(
   targetPath: string,
   serviceLabel: string
 ) {
+  if (isCircuitOpen(serviceLabel)) {
+    return reply.code(503).send({
+      error: `${serviceLabel} circuit breaker open — retrying shortly`,
+      service: serviceLabel,
+    });
+  }
+
   const url = joinServiceUrl(targetBase, targetPath);
   const hasBody =
     req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined;
-  const headers: Record<string, string> = {};
+  const reqId =
+    (typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"]) ||
+    crypto.randomUUID();
+  reply.header("x-request-id", reqId);
+
+  const headers: Record<string, string> = {
+    "x-request-id": reqId,
+  };
   if (hasBody) {
     headers["content-type"] = "application/json";
   }
@@ -224,13 +280,50 @@ async function proxyRequest(
     headers["x-pairing-token"] = pairingHeader;
   }
 
+  const canRetryIdempotent = req.method === "GET" || req.method === "HEAD";
+  const maxAttempts = canRetryIdempotent ? 2 : 1;
+  const timeoutMs = Number(process.env.GATEWAY_PROXY_TIMEOUT_MS || 25_000);
+
+  let lastRes: Response | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: req.method,
+          headers,
+          body: hasBody ? JSON.stringify(req.body) : undefined,
+          redirect: "manual",
+        },
+        timeoutMs
+      );
+      if (canRetryIdempotent && (res.status === 502 || res.status === 503) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      lastRes = res;
+      if (res.status >= 500) {
+        recordCircuitFailure(serviceLabel);
+      } else {
+        recordCircuitSuccess(serviceLabel);
+      }
+      break;
+    } catch {
+      recordCircuitFailure(serviceLabel);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return reply.code(503).send({
+        error: `${serviceLabel} is currently offline`,
+        service: serviceLabel,
+        requestId: reqId,
+      });
+    }
+  }
+
+  const res = lastRes!;
   try {
-    const res = await fetch(url, {
-      method: req.method,
-      headers,
-      body: hasBody ? JSON.stringify(req.body) : undefined,
-      redirect: "manual",
-    });
     const contentType = res.headers.get("content-type") || "";
     const location = res.headers.get("location");
     if (location) {
@@ -262,8 +355,9 @@ async function proxyRequest(
     return reply.code(res.status).send(text);
   } catch {
     return reply.code(503).send({
-      error: `${serviceLabel} is currently offline`,
+      error: `${serviceLabel} response stream error`,
       service: serviceLabel,
+      requestId: reqId,
     });
   }
 }

@@ -748,9 +748,75 @@ export function updateCopilotAppApi(
   );
 }
 
+export function presignResumeUploadApi(
+  token: string,
+  payload: { resumeId?: string; fileName: string; sizeBytes: number }
+) {
+  return gatewayRequest<{
+    driver: "r2" | "s3" | "inline-base64";
+    uploadUrl?: string;
+    storageKey?: string;
+    resumeId: string;
+    version: number;
+    fileName: string;
+  }>("/api/v1/jobs/resumes/presign", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function completeResumeUploadApi(
+  token: string,
+  payload: { resumeId: string; fileName: string; storageKey: string; version: number }
+) {
+  return gatewayRequest<{
+    resume: ResumeVaultItem;
+    parsedProfile: ParsedResumeProfile;
+    meta?: {
+      storageDriver?: string;
+      pdfType?: "text" | "scanned";
+      engineUsed?: string;
+    };
+  }>("/api/v1/jobs/resumes/complete-upload", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function approveOpportunityApi(token: string, id: string) {
+  return gatewayRequest<{ opportunity: InternshipOpportunity; approvalStatus: string }>(
+    `/api/v1/jobs/opportunities/${encodeURIComponent(id)}/approve`,
+    { method: "POST", token }
+  );
+}
+
+export function rejectOpportunityApi(token: string, id: string) {
+  return gatewayRequest<{ opportunity: InternshipOpportunity; approvalStatus: string }>(
+    `/api/v1/jobs/opportunities/${encodeURIComponent(id)}/reject`,
+    { method: "POST", token }
+  );
+}
+
+export function approveBatchOpportunitiesApi(token: string, ids?: string[]) {
+  return gatewayRequest<{ approvedCount: number }>(
+    "/api/v1/jobs/opportunities/approve-batch",
+    {
+      method: "POST",
+      token,
+      body: JSON.stringify({ ids }),
+    }
+  );
+}
+
 export function fetchGitHubOAuthUrlApi(token: string, redirectUri: string) {
+  const frontendOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
   return gatewayRequest<{ url: string }>(
-    `/api/v1/github/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}`,
+    `/api/v1/github/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}${
+      frontendOrigin ? `&frontendOrigin=${encodeURIComponent(frontendOrigin)}` : ""
+    }`,
     { token }
   );
 }
@@ -768,8 +834,12 @@ export function fetchRemoteGitHubReposApi(token: string) {
 }
 
 export function fetchGmailOAuthUrlApi(token: string, redirectUri: string) {
+  const frontendOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
   return gatewayRequest<{ url: string }>(
-    `/api/v1/mail/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}`,
+    `/api/v1/mail/oauth/url?redirectUri=${encodeURIComponent(redirectUri)}${
+      frontendOrigin ? `&frontendOrigin=${encodeURIComponent(frontendOrigin)}` : ""
+    }`,
     { token }
   );
 }

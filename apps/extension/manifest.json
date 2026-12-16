@@ -8,6 +8,9 @@
     "https://www.linkedin.com/*",
     "https://unstop.com/*",
     "https://*.vercel.app/*",
+    "https://*.pages.dev/*",
+    "https://*.onrender.com/*",
+    "https://*/api/v1/copilot/*",
     "http://localhost:8000/*"
   ],
   "action": {

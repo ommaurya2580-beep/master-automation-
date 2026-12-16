@@ -20,7 +20,7 @@ export interface ResumeRecord {
   userId: string;
   fileName: string;
   sha256Hash: string;
-  storageDriver: "pg" | "local" | "s3";
+  storageDriver: "pg" | "local" | "s3" | "r2";
   storageKey: string;
   sizeBytes: number;
   mimeType: string;
@@ -84,7 +84,7 @@ export interface OpportunityRecord {
   postedAgo: string;
   techStack: string[];
   recipientEmail: string;
-  mailStatus: "queued" | "sent" | "drafted" | "replied";
+  mailStatus: "queued" | "sent" | "drafted" | "replied" | "skipped";
   jdSummary: string;
   opportunityType?: "internship" | "fulltime";
   contactName?: string;
@@ -110,6 +110,7 @@ export interface OpportunityRecord {
   contactSourceUrl?: string;
   sourceConfidence?: number;
   eligibilityNotes?: string;
+  approvalStatus?: "pending" | "approved" | "rejected";
   tailoredResume: {
     headline: string;
     targetSummary: string;
@@ -190,6 +191,7 @@ export interface DiscoveryRunRecord {
 export interface MailAutomationSettingsRecord {
   userId: string;
   enabled: boolean;
+  approvalMode?: "manual" | "auto" | "pause";
   scheduleMode: "global" | "per-role";
   globalScheduleTimes: string[];
   scheduleTzOffset: number;
@@ -208,7 +210,7 @@ export interface MailRunRecord {
   recipientEmail: string;
   attachedResume: string;
   triggerSource: "manual-send" | "manual-batch" | "scheduled-cron" | "test-self";
-  status: "sent" | "skipped" | "error";
+  status: "sent" | "skipped" | "error" | "delivery_unknown";
   deliveryMode: string;
   messageId: string;
   gmailThreadId?: string;
@@ -591,7 +593,7 @@ export class JobsMailStore {
     resumeId?: string;
     fileName: string;
     sha256Hash: string;
-    storageDriver: "pg" | "local" | "s3";
+    storageDriver: "pg" | "local" | "s3" | "r2";
     storageKey: string;
     sizeBytes: number;
     parsedProfile: StructuredResumeProfile;

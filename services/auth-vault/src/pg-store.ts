@@ -56,7 +56,7 @@ const DEFAULT_PROVIDERS = [
 ];
 
 export function createVaultRepository(dataFile: string): IVaultRepo {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = process.env.AUTH_DATABASE_URL || process.env.DATABASE_URL;
   if (!databaseUrl) {
     const jsonStore = new VaultStore(dataFile);
     return {
@@ -147,7 +147,7 @@ export function createVaultRepository(dataFile: string): IVaultRepo {
       : caCert
         ? { rejectUnauthorized: true, ca: caCert }
         : { rejectUnauthorized: false },
-    max: process.env.VERCEL ? 1 : 3,
+    max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 1 : 3)),
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 8_000,
   });
@@ -155,6 +155,7 @@ export function createVaultRepository(dataFile: string): IVaultRepo {
 
   let initPromise: Promise<void> | null = null;
   async function ensureSchema() {
+    if (process.env.SKIP_RUNTIME_SCHEMA === "true") return;
     if (!initPromise) {
       initPromise = pool
         .query(`

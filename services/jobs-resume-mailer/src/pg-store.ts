@@ -27,6 +27,7 @@ import type { StructuredResumeProfile } from "./pdf-parser.js";
 import {
   loadResumeBlob,
   removeResumeBlob,
+  type ResumeStorageDriver,
   storeResumeBlob,
 } from "./storage.js";
 
@@ -81,6 +82,7 @@ export interface IJobsMailRepo {
     sha256Hash: string;
     buffer: Buffer;
     parsedProfile: StructuredResumeProfile;
+    preStored?: { storageDriver: ResumeStorageDriver; storageKey: string; version?: number };
   }): Promise<{ resume: ResumeRecord; parsedProfile: ParsedProfileRecord }>;
   verifyParsedProfile(
     userId: string,
@@ -183,7 +185,7 @@ startxref
 }
 
 export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = process.env.JOBS_DATABASE_URL || process.env.DATABASE_URL;
   if (!databaseUrl) {
     const jsonStore = new JobsMailStore(dataDir);
     return {
@@ -239,15 +241,22 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           existing?.id ||
           params.resumeId ||
           `res-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-        const version = existing ? existing.version + 1 : 1;
-        const stored = await storeResumeBlob({
-          hasPostgres: false,
-          resumesDir: jsonStore.resumesDir,
-          userId: params.userId,
-          resumeId,
-          version,
-          buffer: params.buffer,
-        });
+        const version =
+          params.preStored?.version || (existing ? existing.version + 1 : 1);
+        const stored = params.preStored
+          ? {
+              storageDriver: params.preStored.storageDriver,
+              storageKey: params.preStored.storageKey,
+              pgBuffer: null,
+            }
+          : await storeResumeBlob({
+              hasPostgres: false,
+              resumesDir: jsonStore.resumesDir,
+              userId: params.userId,
+              resumeId,
+              version,
+              buffer: params.buffer,
+            });
         return jsonStore.saveNormalizedResume({
           userId: params.userId,
           resumeId,
@@ -420,7 +429,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       : caCert
         ? { rejectUnauthorized: true, ca: caCert }
         : { rejectUnauthorized: false },
-    max: process.env.VERCEL ? 1 : 3,
+    max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 1 : 3)),
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 8_000,
   });
@@ -435,6 +444,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
 
   let initPromise: Promise<void> | null = null;
   async function ensureSchema() {
+    if (process.env.SKIP_RUNTIME_SCHEMA === "true") return;
     if (!initPromise) {
       initPromise = pool
         .query(`
@@ -688,6 +698,47 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_discovery_runs_user_created ON discovery_runs (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_oauth_tokens_account ON oauth_tokens (user_id, gmail_account_id);
+      ALTER TABLE mail_automation_settings ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'manual';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE mail_runs ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT '';
+      CREATE TABLE IF NOT EXISTS mail_batches (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role_id TEXT NOT NULL,
+        batch_label TEXT NOT NULL DEFAULT '',
+        approval_mode TEXT NOT NULL DEFAULT 'manual',
+        total_items INTEGER NOT NULL DEFAULT 0,
+        approved_items INTEGER NOT NULL DEFAULT 0,
+        sent_items INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS email_drafts (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        opportunity_id TEXT NOT NULL,
+        role_id TEXT NOT NULL DEFAULT '',
+        batch_id TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        fact_verified BOOLEAN NOT NULL DEFAULT FALSE,
+        approval_status TEXT NOT NULL DEFAULT 'pending',
+        ai_model TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS mail_queue (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        opportunity_id TEXT NOT NULL,
+        role_id TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT UNIQUE NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        scheduled_for TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `)
         .then(() => undefined)
         .catch((err) => {
@@ -1082,15 +1133,22 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           existingVersion = Number(ex.rows[0].version || 1);
         }
       }
-      const nextVersion = existingVersion > 0 ? existingVersion + 1 : 1;
-      const stored = await storeResumeBlob({
-        hasPostgres: true,
-        resumesDir,
-        userId: params.userId,
-        resumeId: targetId,
-        version: nextVersion,
-        buffer: params.buffer,
-      });
+      const nextVersion =
+        params.preStored?.version || (existingVersion > 0 ? existingVersion + 1 : 1);
+      const stored = params.preStored
+        ? {
+            storageDriver: params.preStored.storageDriver,
+            storageKey: params.preStored.storageKey,
+            pgBuffer: null,
+          }
+        : await storeResumeBlob({
+            hasPostgres: true,
+            resumesDir,
+            userId: params.userId,
+            resumeId: targetId,
+            version: nextVersion,
+            buffer: params.buffer,
+          });
 
       const resUpsert = await pool.query(
         `INSERT INTO resumes (
@@ -1464,6 +1522,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         return {
           userId,
           enabled: false,
+          approvalMode: "manual",
           scheduleMode: "global",
           globalScheduleTimes: ["09:30"],
           scheduleTzOffset: -330,
@@ -1475,6 +1534,10 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       return {
         userId: String(r.user_id),
         enabled: Boolean(r.enabled),
+        approvalMode:
+          r.approval_mode === "auto" || r.approval_mode === "pause"
+            ? r.approval_mode
+            : "manual",
         scheduleMode: r.schedule_mode === "per-role" ? "per-role" : "global",
         globalScheduleTimes: Array.isArray(r.global_schedule_times)
           ? (r.global_schedule_times as string[])
@@ -1499,11 +1562,12 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       };
       await pool.query(
         `INSERT INTO mail_automation_settings (
-          user_id, enabled, schedule_mode, global_schedule_times,
+          user_id, enabled, approval_mode, schedule_mode, global_schedule_times,
           schedule_tz_offset, daily_cap, last_auto_slot, updated_at
-        ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,NOW())
+        ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,NOW())
         ON CONFLICT (user_id) DO UPDATE SET
           enabled = EXCLUDED.enabled,
+          approval_mode = EXCLUDED.approval_mode,
           schedule_mode = EXCLUDED.schedule_mode,
           global_schedule_times = EXCLUDED.global_schedule_times,
           schedule_tz_offset = EXCLUDED.schedule_tz_offset,
@@ -1513,6 +1577,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         [
           userId,
           merged.enabled,
+          merged.approvalMode || "manual",
           merged.scheduleMode,
           JSON.stringify(merged.globalScheduleTimes),
           merged.scheduleTzOffset,

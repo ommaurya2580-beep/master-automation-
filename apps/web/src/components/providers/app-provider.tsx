@@ -696,30 +696,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       });
 
-      // Probe gateway health in background so slow microservices never stall user data
-      void fetchGatewayHealth().then((healthRes) => {
-        if (healthRes.ok && healthRes.data) {
-          setServices([healthRes.data.gateway, ...healthRes.data.services]);
-        }
-      });
-
+      // Stage 1: Core identity, repos, roles, opps, and mail status immediately
       await Promise.allSettled([
         authTask,
         vaultTask,
         ghTask,
-        runsTask,
         resumesTask,
         rolesTask,
         oppsTask,
-        discoveryRunsTask,
-        contactsTask,
-        suppressTask,
         gmailStatusTask,
         mailSettingsTask,
-        mailRunsTask,
-        copTask,
       ]);
       setIsHydrating(false);
+
+      // Stage 2: Secondary telemetry & queues deferred slightly to avoid connection burst on login
+      setTimeout(() => {
+        void Promise.allSettled([
+          runsTask,
+          discoveryRunsTask,
+          contactsTask,
+          suppressTask,
+          mailRunsTask,
+          copTask,
+        ]);
+      }, 250);
     },
     []
   );

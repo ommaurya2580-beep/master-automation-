@@ -18,7 +18,7 @@ if (
 }
 
 export const AUTH_CONFIG = {
-  port: Number(process.env.AUTH_VAULT_PORT || 8001),
+  port: Number(process.env.PORT || process.env.AUTH_VAULT_PORT || 8001),
   host: process.env.HOST || "0.0.0.0",
   jwtSecret: new TextEncoder().encode(process.env.JWT_SECRET || DEV_JWT_SECRET),
   refreshSecret: new TextEncoder().encode(

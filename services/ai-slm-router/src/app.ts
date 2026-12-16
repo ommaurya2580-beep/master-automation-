@@ -6,35 +6,35 @@ import { parseResumeWithSlm } from "./resume-parser.js";
 export function buildSlmRouterApp(): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
 
-  app.get("/health", async () => {
-    let ollamaOnline = false;
-    const skipOllamaProbe =
-      Boolean(process.env.VERCEL || process.env.VERCEL_ENV) &&
-      !process.env.OLLAMA_URL;
-    if (!skipOllamaProbe) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 500);
-        const res = await fetch(`${SLM_CONFIG.ollamaUrl}/api/tags`, {
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        ollamaOnline = res.ok;
-      } catch {
-        ollamaOnline = false;
-      }
+  app.addHook("preHandler", async (req, reply) => {
+    const urlPath = req.url.split("?")[0];
+    if (urlPath === "/" || urlPath === "/health" || urlPath === "/models") {
+      return;
     }
-
-    return {
-      service: "ai-slm-router",
-      status: "healthy",
-      port: SLM_CONFIG.port,
-      ollamaOnline,
-      cloudFallbackConfigured: Boolean(SLM_CONFIG.geminiApiKey),
-      astFallbackReady: true,
-      defaultModel: SLM_CONFIG.defaultModel,
-    };
+    if (
+      SLM_CONFIG.requireInternalSecret &&
+      req.headers["x-internal-secret"] !== SLM_CONFIG.internalSecret
+    ) {
+      return reply.code(401).send({ error: "Untrusted internal SLM request" });
+    }
   });
+
+  app.get("/", async () => ({
+    service: "ai-slm-router",
+    status: "healthy",
+    port: SLM_CONFIG.port,
+  }));
+
+  app.get("/health", async () => ({
+    service: "ai-slm-router",
+    status: "healthy",
+    port: SLM_CONFIG.port,
+    cloudFallbackConfigured: Boolean(
+      SLM_CONFIG.getGroqApiKeys().length > 0 || SLM_CONFIG.getGeminiApiKeys().length > 0
+    ),
+    astFallbackReady: true,
+    defaultModel: SLM_CONFIG.defaultModel,
+  }));
 
   app.get("/models", async () => {
     let localModels: string[] = [];

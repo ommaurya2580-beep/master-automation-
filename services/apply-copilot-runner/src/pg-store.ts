@@ -17,7 +17,10 @@ export interface ICopilotRepo {
 }
 
 export function createCopilotRepository(dataFile: string): ICopilotRepo {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl =
+    process.env.COPILOT_DATABASE_URL ||
+    process.env.AUTH_DATABASE_URL ||
+    process.env.DATABASE_URL;
   if (!databaseUrl) {
     const jsonStore = new CopilotStore(dataFile);
     const localTokens = new Map<string, string>();
@@ -62,7 +65,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
       : caCert
         ? { rejectUnauthorized: true, ca: caCert }
         : { rejectUnauthorized: false },
-    max: process.env.VERCEL ? 1 : 3,
+    max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 1 : 3)),
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 8_000,
   });
@@ -77,6 +80,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
 
   let initPromise: Promise<void> | null = null;
   async function ensureSchema() {
+    if (process.env.SKIP_RUNTIME_SCHEMA === "true") return;
     if (!initPromise) {
       initPromise = pool
         .query(`
@@ -90,7 +94,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
       );
       CREATE TABLE IF NOT EXISTS copilot_applications (
         id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         platform TEXT NOT NULL,
         role TEXT NOT NULL,
         company TEXT NOT NULL,
@@ -105,7 +109,7 @@ export function createCopilotRepository(dataFile: string): ICopilotRepo {
       );
       CREATE TABLE IF NOT EXISTS copilot_pairing_tokens (
         token TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `)

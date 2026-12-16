@@ -4,12 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:services": "npm --prefix gateway run compile && npm --prefix services/auth-vault run compile && npm --prefix services/ai-slm-router run compile && npm --prefix services/github-maintainer run compile && npm --prefix services/jobs-resume-mailer run compile && npm --prefix services/apply-copilot-runner run compile",
+    "build:services": "npm --prefix gateway run compile && npm --prefix services/auth-vault run compile && npm --prefix services/ai-slm-router run compile && npm --prefix services/github-maintainer run compile && npm --prefix services/jobs-resume-mailer run compile && npm --prefix services/apply-copilot-runner run compile && npm --prefix services/worker-runner run compile",
     "start": "node scripts/start-all.mjs",
     "pretest": "npm run build:services",
     "test": "node --test scripts/test-phase2.mjs scripts/test-phase3.mjs scripts/test-phase4.mjs scripts/test-phase5.mjs scripts/test-phase6-multitenant.mjs",
     "build:web": "npm --prefix apps/web run build",
+    "build:web:static": "node -e \"const {execSync}=require('child_process');execSync('npm --prefix apps/web run build',{stdio:'inherit',env:{...process.env,STATIC_EXPORT:'1'}})\"",
     "lint:web": "npm --prefix apps/web run lint",
-    "db:init": "node scripts/db-init.mjs"
+    "db:init": "node scripts/db-init.mjs",
+    "db:migrate:split": "node scripts/migrate-split-dbs.mjs"
   }
 }

@@ -465,7 +465,11 @@ export async function extractStructuredProfileHybrid(params: {
     const timer = setTimeout(() => controller.abort(), 15000);
     const res = await fetch(new URL("parse-resume", slmBase).toString(), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret":
+          process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
+      },
       signal: controller.signal,
       body: JSON.stringify({
         pdfType,

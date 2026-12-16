@@ -17,7 +17,10 @@ export async function generateEmailWithSlm(params: {
       : `${JOBS_CONFIG.slmRouterUrl}/`;
     const res = await fetch(new URL("generate-email", slmBase).toString(), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": JOBS_CONFIG.internalSecret,
+      },
       body: JSON.stringify(params),
     });
     if (res.ok) {

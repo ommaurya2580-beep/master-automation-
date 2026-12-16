@@ -10,7 +10,7 @@ if (
 }
 
 export const GATEWAY_CONFIG = {
-  port: Number(process.env.GATEWAY_PORT || 8000),
+  port: Number(process.env.PORT || process.env.GATEWAY_PORT || 8000),
   host: process.env.HOST || "0.0.0.0",
   corsOrigin: process.env.CORS_ORIGIN || "http://localhost:3000",
   jwtSecret: new TextEncoder().encode(process.env.JWT_SECRET || DEV_JWT_SECRET),

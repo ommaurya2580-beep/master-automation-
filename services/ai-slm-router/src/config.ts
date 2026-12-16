@@ -11,8 +11,14 @@ function parseKeyList(single?: string, multi?: string): string[] {
 }
 
 export const SLM_CONFIG = {
-  port: Number(process.env.SLM_ROUTER_PORT || 8005),
+  port: Number(process.env.PORT || process.env.SLM_ROUTER_PORT || 8005),
   host: process.env.HOST || "0.0.0.0",
+  internalSecret:
+    process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
+  requireInternalSecret:
+    process.env.REQUIRE_INTERNAL_SECRET === "true" ||
+    process.env.VERCEL_ENV === "production" ||
+    process.env.RENDER === "true",
   ollamaUrl: process.env.OLLAMA_URL || "http://127.0.0.1:11434",
   defaultModel: process.env.SLM_DEFAULT_MODEL || "qwen2.5-coder:7b",
   groqApiKey: process.env.GROQ_API_KEY || "",
