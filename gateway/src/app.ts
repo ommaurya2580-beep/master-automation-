@@ -166,7 +166,7 @@ async function probeService(
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
-      process.env.VERCEL ? 4000 : 1200
+      url.startsWith("https://") || process.env.VERCEL ? 12000 : 1500
     );
     const res = await fetch(url, { signal: controller.signal });
     clearTimeout(timer);
