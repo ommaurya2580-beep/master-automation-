@@ -1,8 +1,10 @@
 FROM node:22-alpine
+
 WORKDIR /app
-COPY package*.json ./
-RUN npm install --omit=dev
-COPY . .
-RUN npm run compile
+COPY package*.json tsconfig.json ./
+RUN npm ci
+COPY src ./src
+RUN npm run compile && npm prune --omit=dev
+
 EXPOSE 8006
-CMD ["npm", "start"]
+CMD ["node", "dist/server.js"]

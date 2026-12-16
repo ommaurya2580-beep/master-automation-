@@ -378,11 +378,27 @@ export function buildGatewayApp(): FastifyInstance {
     }
   );
 
+  const configuredOrigins = GATEWAY_CONFIG.corsOrigin
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+
   app.register(cors, {
     origin:
       process.env.VERCEL || process.env.VERCEL_ENV
         ? true
-        : [GATEWAY_CONFIG.corsOrigin, "http://127.0.0.1:3000"],
+        : (origin, cb) => {
+            if (!origin) return cb(null, true);
+            if (
+              configuredOrigins.includes(origin) ||
+              origin === "http://localhost:3000" ||
+              origin === "http://127.0.0.1:3000" ||
+              origin.startsWith("chrome-extension://")
+            ) {
+              return cb(null, true);
+            }
+            return cb(null, false);
+          },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "X-Pairing-Token"],
   });
