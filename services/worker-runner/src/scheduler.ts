@@ -161,37 +161,45 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
       if (!slotKey) continue;
       // Stagger simultaneous user ticks smoothly (0-120s jitter) to prevent API spikes
       const delayMs = Math.floor(Math.random() * 120_000);
-      await qm.enqueue({
-        queue: "github-maintenance",
-        name: "scheduled-repo-scan",
-        jobId: `gh_${repo.userId}_${repo.id}_${slotKey.replace(/\s+/g, "_")}`,
-        delayMs,
-        data: {
-          userId: repo.userId,
-          repoId: repo.id,
-          slotKey,
-          autoCommit: true,
-        },
-      });
-      repo.lastAutoSlot = slotKey;
-      githubEnqueued += 1;
+      try {
+        await qm.enqueue({
+          queue: "github-maintenance",
+          name: "scheduled-repo-scan",
+          jobId: `gh_${repo.userId}_${repo.id}_${slotKey.replace(/[:\s]+/g, "_")}`,
+          delayMs,
+          data: {
+            userId: repo.userId,
+            repoId: repo.id,
+            slotKey,
+            autoCommit: true,
+          },
+        });
+        repo.lastAutoSlot = slotKey;
+        githubEnqueued += 1;
+      } catch {
+        // Skip failed enqueue without crashing central scheduler loop
+      }
     }
 
     for (const u of cachedMailUsers) {
       const slotKey = getDueSlot(u);
       if (!slotKey) continue;
-      await qm.enqueue({
-        queue: "email-outreach",
-        name: "scheduled-auto-batch",
-        jobId: `mail_${u.userId}_${slotKey.replace(/\s+/g, "_")}`,
-        data: {
-          userId: u.userId,
-          slotKey,
-          dailyCap: u.dailyCap,
-        },
-      });
-      u.lastAutoSlot = slotKey;
-      mailEnqueued += 1;
+      try {
+        await qm.enqueue({
+          queue: "email-outreach",
+          name: "scheduled-auto-batch",
+          jobId: `mail_${u.userId}_${slotKey.replace(/[:\s]+/g, "_")}`,
+          data: {
+            userId: u.userId,
+            slotKey,
+            dailyCap: u.dailyCap,
+          },
+        });
+        u.lastAutoSlot = slotKey;
+        mailEnqueued += 1;
+      } catch {
+        // Skip failed enqueue without crashing central scheduler loop
+      }
     }
 
     return { githubEnqueued, mailEnqueued };
@@ -199,12 +207,14 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
 
   return {
     start() {
-      void refreshSchedules().then(() => tickOnce());
+      void refreshSchedules()
+        .then(() => tickOnce())
+        .catch(() => undefined);
       syncTimer = setInterval(() => {
-        void refreshSchedules();
+        void refreshSchedules().catch(() => undefined);
       }, WORKER_CONFIG.scheduleSyncIntervalMs);
       tickTimer = setInterval(() => {
-        void tickOnce();
+        void tickOnce().catch(() => undefined);
       }, 60_000);
     },
     refreshSchedules,

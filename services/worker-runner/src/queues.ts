@@ -115,7 +115,10 @@ export function createQueueManager(redisUrl = WORKER_CONFIG.redisUrl): QueueMana
     dlqBuffer,
     async enqueue({ queue, name, data, jobId, priority, delayMs }) {
       const q = queues.get(queue);
-      const id = jobId || `${queue}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      const rawId =
+        jobId || `${queue}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      // BullMQ strictly forbids ':' in custom job IDs
+      const id = rawId.replace(/[:\s]+/g, "_");
       if (q) {
         const job = await q.add(name, data, {
           jobId: id,
