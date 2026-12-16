@@ -31,6 +31,7 @@ export interface ObjectStorageConfig {
   accessKey: string;
   secretKey: string;
   endpointHost: string;
+  endpointBasePath: string;
   pathStyle: boolean;
 }
 
@@ -38,9 +39,15 @@ export function getObjectStorageConfig(): ObjectStorageConfig | null {
   const driverEnv = (process.env.STORAGE_DRIVER || "").toLowerCase();
   const bucket = process.env.R2_BUCKET || process.env.S3_BUCKET || "";
   const accessKey =
-    process.env.R2_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || "";
+    process.env.R2_ACCESS_KEY_ID ||
+    process.env.S3_ACCESS_KEY_ID ||
+    process.env.AWS_ACCESS_KEY_ID ||
+    "";
   const secretKey =
-    process.env.R2_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY || "";
+    process.env.R2_SECRET_ACCESS_KEY ||
+    process.env.S3_SECRET_ACCESS_KEY ||
+    process.env.AWS_SECRET_ACCESS_KEY ||
+    "";
   const rawEndpoint = process.env.R2_ENDPOINT || process.env.S3_ENDPOINT || "";
 
   if (!bucket || !accessKey || !secretKey) return null;
@@ -49,19 +56,25 @@ export function getObjectStorageConfig(): ObjectStorageConfig | null {
 
   const isR2 =
     driverEnv === "r2" ||
-    Boolean(process.env.R2_BUCKET) ||
+    (Boolean(process.env.R2_BUCKET) && !rawEndpoint.includes("supabase")) ||
     rawEndpoint.includes("r2.cloudflarestorage.com");
-  const region = process.env.AWS_REGION || (isR2 ? "auto" : "ap-south-1");
+  const region =
+    process.env.S3_REGION ||
+    process.env.AWS_REGION ||
+    (isR2 ? "auto" : "ap-south-1");
 
   if (rawEndpoint) {
-    const cleanHost = rawEndpoint.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    const normalizedUrl = new URL(
+      /^https?:\/\//i.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`
+    );
     return {
       driver: isR2 ? "r2" : "s3",
       bucket,
       region,
       accessKey,
       secretKey,
-      endpointHost: cleanHost,
+      endpointHost: normalizedUrl.host,
+      endpointBasePath: normalizedUrl.pathname.replace(/\/+$/, ""),
       pathStyle: true,
     };
   }
@@ -73,6 +86,7 @@ export function getObjectStorageConfig(): ObjectStorageConfig | null {
     accessKey,
     secretKey,
     endpointHost: `${bucket}.s3.${region}.amazonaws.com`,
+    endpointBasePath: "",
     pathStyle: false,
   };
 }
@@ -101,7 +115,8 @@ async function s3SignedRequest(params: {
   }
 
   const cleanKey = params.key.replace(/^\/+/, "");
-  const objectPath = cfg.pathStyle ? `/${cfg.bucket}/${cleanKey}` : `/${cleanKey}`;
+  const rawPath = cfg.pathStyle ? `/${cfg.bucket}/${cleanKey}` : `/${cleanKey}`;
+  const objectPath = `${cfg.endpointBasePath}${rawPath}`;
   const encodedPath = encodeRfc3986Path(objectPath);
   const endpoint = `https://${cfg.endpointHost}${encodedPath}`;
 
@@ -168,7 +183,8 @@ export function createPresignedObjectUrl(params: {
 
   const expires = Math.min(3600, Math.max(30, params.expiresSeconds || 120));
   const cleanKey = params.key.replace(/^\/+/, "");
-  const objectPath = cfg.pathStyle ? `/${cfg.bucket}/${cleanKey}` : `/${cleanKey}`;
+  const rawPath = cfg.pathStyle ? `/${cfg.bucket}/${cleanKey}` : `/${cleanKey}`;
+  const objectPath = `${cfg.endpointBasePath}${rawPath}`;
   const encodedPath = encodeRfc3986Path(objectPath);
 
   const now = new Date();
