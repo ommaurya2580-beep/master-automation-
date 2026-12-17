@@ -978,12 +978,13 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       model?: string;
       autoCommit?: boolean;
       scheduledOnly?: boolean;
+      slotKey?: string;
     };
   }>(
     "/repos/scan",
     async (req, reply) => {
       const userId = getUserId(req.headers);
-      const { repoId, model, autoCommit, scheduledOnly } = req.body || {};
+      const { repoId, model, autoCommit, scheduledOnly, slotKey } = req.body || {};
       const workerIngest = process.env.WORKER_INGEST_URL;
       if (req.body?.async && workerIngest) {
         const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
@@ -995,7 +996,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           body: JSON.stringify({
             queue: "github-maintenance",
             name: "manual-repo-scan",
-            data: { userId, repoId, model, autoCommit, scheduledOnly },
+            data: { userId, repoId, model, autoCommit, scheduledOnly, slotKey },
           }),
         });
         if (enq.ok) {
@@ -1008,18 +1009,23 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       const targets = repoId
         ? repos.filter((r) => r.id === repoId)
         : repos.filter(
-            (r) => r.enabled && (!scheduledOnly || Boolean(getDueSlotForRepo(r)))
+            (r) =>
+              r.enabled &&
+              (!scheduledOnly || Boolean(slotKey?.trim()) || Boolean(getDueSlotForRepo(r)))
           );
 
       const results = [];
       let totalCommitsTriggered = 0;
       for (const repo of targets) {
-        const dueSlotForRepo = getDueSlotForRepo(repo);
-        if (autoCommit && dueSlotForRepo) {
+        const effectiveSlot =
+          (typeof slotKey === "string" && slotKey.trim()) ||
+          getDueSlotForRepo(repo);
+        if (autoCommit) {
+          if (!effectiveSlot) continue;
           const claimed = await repoStore.claimAutoSlot(
             userId,
             repo.id,
-            dueSlotForRepo
+            effectiveSlot
           );
           if (!claimed) continue;
         }
@@ -1034,7 +1040,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             : autoCommit
               ? "browser-scheduler"
               : "manual-scan",
-          dueSlot: dueSlotForRepo,
+          dueSlot: effectiveSlot,
         });
         totalCommitsTriggered += out.pushedCount;
         if (out.updated) results.push(stripInternal(out.updated));

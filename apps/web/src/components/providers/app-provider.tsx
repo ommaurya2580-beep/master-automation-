@@ -1376,6 +1376,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Live scheduler while dashboard is open: runs at exact HH:MM AND catches up missed slots
   const autoRunSlotsRef = useRef<Set<string>>(new Set());
+  const isAutoRunningRef = useRef<boolean>(false);
+  const reposRef = useRef<ManagedRepo[]>(repos);
+  useEffect(() => {
+    reposRef.current = repos;
+  }, [repos]);
+
   useEffect(() => {
     if (envMode !== "gateway" || !session?.accessToken || repos.length === 0) {
       return;
@@ -1421,46 +1427,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     const runDueRepos = async () => {
-      const dueEntries = repos
+      if (isAutoRunningRef.current || !session?.accessToken) return;
+      const snapshot = reposRef.current;
+      if (snapshot.length === 0) return;
+
+      const dueEntries = snapshot
         .map((repo) => ({ repo, slotKey: findDueSlot(repo) }))
         .filter((item): item is { repo: ManagedRepo; slotKey: string } => Boolean(item.slotKey));
 
-      if (dueEntries.length === 0 || !session?.accessToken) return;
+      if (dueEntries.length === 0) return;
 
-      for (const { repo, slotKey } of dueEntries) {
-        const memKey = `${session.id}:${repo.id}:${slotKey}`;
-        autoRunSlotsRef.current.add(memKey);
-        try {
-          window.localStorage.setItem(`cadence_slot_${memKey}`, "1");
-        } catch {
-          // Ignore storage quota error
-        }
-        const res = await scanGitHubRepos(
-          session.accessToken,
-          repo.id,
-          slmPrimaryModel,
-          true
-        );
-        if (res.ok && res.data?.repos) {
-          setRepos(res.data.repos);
-          appendActivity({
-            module: "github",
-            message: `Scheduled run (${slotKey.split(" ")[1]}) completed for ${repo.fullName}`,
-            detail: res.data.usedGitHubApi
-              ? "Checked repository & triggered commit/PR"
-              : "Scanned repository rules & generated patch",
-            status: "success",
-          });
-          pushToast({
-            title: `Scheduled Run Complete: ${repo.fullName}`,
-            detail: `Checked repo and triggered ${res.data.commitsTriggered || 0} commit/PR(s)`,
-            tone: "success",
-          });
-          const runsRes = await fetchGitHubRuns(session.accessToken);
-          if (runsRes.ok && Array.isArray(runsRes.data?.runs)) {
-            setAutomationRuns(runsRes.data.runs);
+      isAutoRunningRef.current = true;
+      try {
+        for (const { repo, slotKey } of dueEntries) {
+          const memKey = `${session.id}:${repo.id}:${slotKey}`;
+          autoRunSlotsRef.current.add(memKey);
+          try {
+            window.localStorage.setItem(`cadence_slot_${memKey}`, "1");
+          } catch {
+            // Ignore storage quota error
+          }
+          const res = await scanGitHubRepos(
+            session.accessToken,
+            repo.id,
+            slmPrimaryModel,
+            true,
+            true,
+            slotKey
+          );
+          if (res.ok && res.data?.repos) {
+            setRepos(res.data.repos);
+            if ((res.data.scannedCount || 0) > 0) {
+              appendActivity({
+                module: "github",
+                message: `Scheduled run (${slotKey.split(" ")[1]}) completed for ${repo.fullName}`,
+                detail: res.data.usedGitHubApi
+                  ? "Checked repository & triggered commit/PR"
+                  : "Scanned repository rules & generated patch",
+                status: "success",
+              });
+              pushToast({
+                title: `Scheduled Run Complete: ${repo.fullName}`,
+                detail: `Checked repo and triggered ${res.data.commitsTriggered || 0} commit/PR(s)`,
+                tone: "success",
+              });
+            }
           }
         }
+        const runsRes = await fetchGitHubRuns(session.accessToken);
+        if (runsRes.ok && Array.isArray(runsRes.data?.runs)) {
+          setAutomationRuns(runsRes.data.runs);
+        }
+      } finally {
+        isAutoRunningRef.current = false;
       }
     };
 
@@ -1469,7 +1488,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       void runDueRepos();
     }, 15_000);
     return () => window.clearInterval(timer);
-  }, [appendActivity, envMode, pushToast, repos, session, slmPrimaryModel]);
+  }, [appendActivity, envMode, pushToast, repos.length, session, slmPrimaryModel]);
 
   const toggleRepoEnabled = useCallback(
     async (repoId: string) => {

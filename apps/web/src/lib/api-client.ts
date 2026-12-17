@@ -284,7 +284,9 @@ export function scanGitHubRepos(
   token: string,
   repoId?: string,
   model?: string,
-  autoCommit?: boolean
+  autoCommit?: boolean,
+  scheduledOnly?: boolean,
+  slotKey?: string
 ) {
   return gatewayRequest<{
     scannedCount: number;
@@ -294,7 +296,7 @@ export function scanGitHubRepos(
   }>("/api/v1/github/repos/scan", {
     method: "POST",
     token,
-    body: JSON.stringify({ repoId, model, autoCommit }),
+    body: JSON.stringify({ repoId, model, autoCommit, scheduledOnly, slotKey }),
   });
 }
 

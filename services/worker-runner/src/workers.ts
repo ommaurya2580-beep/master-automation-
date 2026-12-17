@@ -48,11 +48,12 @@ export async function processQueueJob(
     case "github-maintenance": {
       const repoId = typeof data.repoId === "string" ? data.repoId : undefined;
       const autoCommit = Boolean(data.autoCommit ?? true);
+      const slotKey = typeof data.slotKey === "string" ? data.slotKey : undefined;
       const res = await callInternalService(
         WORKER_CONFIG.githubServiceUrl,
         "/repos/scan",
         userId,
-        { repoId, autoCommit, scheduledOnly: Boolean(data.slotKey) }
+        { repoId, autoCommit, scheduledOnly: Boolean(slotKey), slotKey }
       );
       if (!res.ok) {
         throw new Error(String(res.data.error || `GitHub worker HTTP ${res.status}`));
