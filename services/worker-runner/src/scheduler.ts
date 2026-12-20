@@ -99,6 +99,7 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
 
   let syncTimer: NodeJS.Timeout | null = null;
   let tickTimer: NodeJS.Timeout | null = null;
+  const firedRepoSlots = new Set<string>();
 
   async function refreshSchedules() {
     if (ghPool) {
@@ -159,6 +160,8 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
     for (const repo of cachedRepos) {
       const slotKey = getDueSlot(repo);
       if (!slotKey) continue;
+      const memSlotKey = `${repo.userId}::${repo.id}::${slotKey}`;
+      if (firedRepoSlots.has(memSlotKey)) continue;
       // Stagger simultaneous user ticks smoothly (0-120s jitter) to prevent API spikes
       const delayMs = Math.floor(Math.random() * 120_000);
       try {
@@ -174,7 +177,10 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
             autoCommit: true,
           },
         });
+        if (firedRepoSlots.size > 5000) firedRepoSlots.clear();
+        firedRepoSlots.add(memSlotKey);
         repo.lastAutoSlot = slotKey;
+        repo.updatedAt = new Date().toISOString();
         githubEnqueued += 1;
       } catch {
         // Skip failed enqueue without crashing central scheduler loop

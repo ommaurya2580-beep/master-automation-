@@ -24,8 +24,22 @@ function sanitizeScheduleTimes(times?: unknown): string[] {
         .map((t) => String(t).trim())
         .filter((t) => /^\d{2}:\d{2}$/.test(t))
     )
-  ).slice(0, 8);
+  ).slice(0, 12);
   return valid.length > 0 ? valid : ["09:00"];
+}
+
+function notifyWorkerSchedulerRefresh(): void {
+  const workerIngest = process.env.WORKER_INGEST_URL;
+  if (!workerIngest) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  void fetch(new URL("/scheduler/refresh", workerIngest).toString(), {
+    method: "POST",
+    headers: { "x-internal-secret": GITHUB_CONFIG.internalSecret },
+    signal: controller.signal,
+  })
+    .catch(() => undefined)
+    .finally(() => clearTimeout(timer));
 }
 
 function getDueSlotForRepo(repo: {
@@ -453,6 +467,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       },
     };
     await repoStore.addRepo(repo);
+    notifyWorkerSchedulerRefresh();
     return reply.code(201).send({ repo: stripInternal(repo) });
   });
 
@@ -506,6 +521,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         : {}),
     });
     if (!updated) return reply.code(404).send({ error: "Repo not found" });
+    notifyWorkerSchedulerRefresh();
     return { repo: stripInternal(updated) };
   });
 
@@ -519,6 +535,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   app.post("/repos/enable-all", async (req) => {
     const userId = getUserId(req.headers);
     const repos = await repoStore.enableAllForUser(userId);
+    notifyWorkerSchedulerRefresh();
     return { repos: repos.map(stripInternal) };
   });
 
@@ -566,6 +583,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         ? { scheduleTzOffset: req.body.scheduleTzOffset }
         : {}),
     });
+    notifyWorkerSchedulerRefresh();
     return { repos: repos.map(stripInternal) };
   });
 
