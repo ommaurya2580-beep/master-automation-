@@ -93,6 +93,7 @@ export function createQueueManager(redisUrl = WORKER_CONFIG.redisUrl): QueueMana
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       lazyConnect: true,
+      tls: redisUrl.startsWith("rediss://") ? { rejectUnauthorized: false } : undefined,
     });
     redis.on("error", () => {
       // Errors surfaced gracefully via readiness metrics without crashing process

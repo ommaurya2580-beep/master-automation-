@@ -210,6 +210,8 @@ export function startConsolidatedWorkers(qm: QueueManager): Worker[] {
         concurrency: spec.concurrency,
         limiter: spec.limiter,
         lockDuration: 120_000,
+        drainDelay: Math.max(5, Number(process.env.WORKER_DRAIN_DELAY_SEC || 60)),
+        stalledInterval: Math.max(30_000, Number(process.env.WORKER_STALLED_INTERVAL_MS || 300_000)),
       }
     );
 
