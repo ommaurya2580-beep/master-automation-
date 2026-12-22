@@ -18,18 +18,34 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return false;
 });
 
-function buildSearchUrl(schedule) {
+function buildSearchTargets(schedule) {
+  const targets = [];
+  const platform = schedule.platform || "LINKEDIN";
   const keywords = (schedule.roleKeywords || []).join(" OR ");
   const location = (schedule.locations && schedule.locations[0]) || "India";
-  const params = new URLSearchParams({
-    keywords,
-    location,
-  });
-  if (schedule.easyApplyOnly) params.set("f_AL", "true");
-  if (schedule.datePosted === "PAST_24H") params.set("f_TPR", "r86400");
-  else if (schedule.datePosted === "PAST_WEEK") params.set("f_TPR", "r604800");
-  if (schedule.jobType === "INTERNSHIP") params.set("f_E", "1");
-  return `https://www.linkedin.com/jobs/search/?${params.toString()}`;
+
+  if (platform === "LINKEDIN" || platform === "BOTH") {
+    const params = new URLSearchParams({ keywords, location });
+    if (schedule.easyApplyOnly) params.set("f_AL", "true");
+    if (schedule.datePosted === "PAST_24H") params.set("f_TPR", "r86400");
+    else if (schedule.datePosted === "PAST_WEEK") params.set("f_TPR", "r604800");
+    if (schedule.jobType === "INTERNSHIP") params.set("f_E", "1");
+    targets.push({
+      platform: "LINKEDIN",
+      url: `https://www.linkedin.com/jobs/search/?${params.toString()}`,
+    });
+  }
+
+  if (platform === "UNSTOP" || platform === "BOTH") {
+    const q = encodeURIComponent((schedule.roleKeywords && schedule.roleKeywords[0]) || "developer intern");
+    const section = schedule.jobType === "FULL_TIME" ? "jobs" : "internships";
+    targets.push({
+      platform: "UNSTOP",
+      url: `https://unstop.com/${section}?search=${q}`,
+    });
+  }
+
+  return targets;
 }
 
 function sleep(ms) {
@@ -152,33 +168,36 @@ async function runDueCycle(force) {
 
     if (due.dueSchedules && due.dueSchedules.length > 0) {
       for (const schedule of due.dueSchedules) {
-        const searchUrl = buildSearchUrl(schedule);
-        const tab = await chrome.tabs.create({ url: searchUrl, active: false });
-        await sleep(5500);
-        const extracted = await chrome.tabs
-          .sendMessage(tab.id, { type: "EXTRACT_JOBS" })
-          .catch(() => null);
-        if (extracted?.captchaDetected) {
-          await chrome.storage.local.set({
-            paused: true,
-            lastStatus: "Paused: LinkedIn security check/CAPTCHA detected. Complete manually.",
-          });
-          return "Paused due to LinkedIn security check.";
+        const targets = buildSearchTargets(schedule);
+        for (const target of targets) {
+          const tab = await chrome.tabs.create({ url: target.url, active: false });
+          await sleep(5500);
+          const extracted = await chrome.tabs
+            .sendMessage(tab.id, { type: "EXTRACT_JOBS", platform: target.platform })
+            .catch(() => null);
+          if (extracted?.captchaDetected) {
+            await chrome.storage.local.set({
+              paused: true,
+              lastStatus: `Paused: ${target.platform} security check/CAPTCHA detected. Complete manually.`,
+            });
+            return `Paused due to ${target.platform} security check.`;
+          }
+          if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
+            await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-pairing-token": cfg.pairingToken,
+              },
+              body: JSON.stringify({
+                scheduleId: schedule.id,
+                platform: target.platform,
+                jobs: extracted.jobs,
+              }),
+            });
+          }
+          await chrome.tabs.remove(tab.id).catch(() => {});
         }
-        if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
-          await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-pairing-token": cfg.pairingToken,
-            },
-            body: JSON.stringify({
-              scheduleId: schedule.id,
-              jobs: extracted.jobs,
-            }),
-          });
-        }
-        await chrome.tabs.remove(tab.id).catch(() => {});
       }
     }
 

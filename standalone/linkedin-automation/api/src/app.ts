@@ -327,6 +327,8 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       id: body.id,
       userId,
       name: body.name.trim(),
+      platform:
+        body.platform === "UNSTOP" || body.platform === "BOTH" ? body.platform : "LINKEDIN",
       roleKeywords: body.roleKeywords.map((s) => String(s).trim()).filter(Boolean),
       locations: Array.isArray(body.locations)
         ? body.locations.map((s) => String(s).trim()).filter(Boolean)
@@ -367,8 +369,10 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
   app.post<{
     Body: {
       scheduleId?: string;
+      platform?: "LINKEDIN" | "UNSTOP";
       jobs: Array<{
         linkedinJobId: string;
+        platform?: "LINKEDIN" | "UNSTOP";
         title: string;
         company: string;
         location?: string;
@@ -395,6 +399,15 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
 
     for (const item of rawJobs) {
       if (!item.linkedinJobId || !item.title || !item.company || !item.jobUrl) continue;
+      const itemPlatform =
+        item.platform === "UNSTOP" || req.body?.platform === "UNSTOP"
+          ? "UNSTOP"
+          : "LINKEDIN";
+      const rawId = String(item.linkedinJobId).trim();
+      const dedupJobId =
+        itemPlatform === "UNSTOP" && !rawId.startsWith("unstop_")
+          ? `unstop_${rawId}`
+          : rawId;
       const scored = scoreJobAndSelectResume({
         title: item.title,
         description: item.description || "",
@@ -407,7 +420,8 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       const status = scored.matchScore >= minScore ? "MATCHED" : "DISCOVERED";
       const res = await store.ingestJob({
         userId,
-        linkedinJobId: String(item.linkedinJobId).trim(),
+        platform: itemPlatform,
+        linkedinJobId: dedupJobId,
         scheduleId: schedule?.id || null,
         title: item.title.trim(),
         company: item.company.trim(),
@@ -561,6 +575,7 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
 
     const application = await store.recordApplication({
       userId,
+      platform: job.platform,
       jobId: job.id,
       linkedinJobId: job.linkedinJobId,
       company: job.company,

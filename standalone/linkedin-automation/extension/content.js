@@ -94,13 +94,57 @@ function fillEasyApplyFields(filledMap) {
   return filledCount;
 }
 
+function extractUnstopOpportunities() {
+  if (hasSecurityChallenge()) {
+    return { captchaDetected: true, jobs: [] };
+  }
+  const links = document.querySelectorAll("a[href*='/internships/'], a[href*='/jobs/']");
+  const seen = new Set();
+  const jobs = [];
+  for (const link of links) {
+    const href = link.getAttribute("href") || "";
+    const match = href.match(/\/(?:internships|jobs)\/[^/?#]+-(\d+)/);
+    const id = match?.[1];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const card = link.closest("app-opportunity-card, .single_profile, .opp_card, div") || link;
+    const title = (
+      card.querySelector("h2, h3, .opp_title, .title")?.textContent ||
+      link.textContent ||
+      ""
+    ).trim();
+    const company = (
+      card.querySelector("p, .org_name, .company_name, span")?.textContent ||
+      "Unstop Organization"
+    ).trim();
+    const fullUrl = href.startsWith("http") ? href : `https://unstop.com${href}`;
+    if (title && title.length > 2) {
+      jobs.push({
+        linkedinJobId: `unstop_${id}`,
+        platform: "UNSTOP",
+        title: title.slice(0, 120),
+        company: company.slice(0, 100),
+        location: "India",
+        applyType: "EASY_APPLY",
+        jobUrl: fullUrl,
+      });
+    }
+  }
+  return { captchaDetected: false, jobs: jobs.slice(0, 25) };
+}
+
 function openEasyApplyModal() {
   if (hasSecurityChallenge()) return { captchaDetected: true, opened: false };
-  const btn =
-    document.querySelector(".jobs-apply-button--top-card button") ||
-    Array.from(document.querySelectorAll("button")).find((b) =>
-      /easy apply/i.test(b.textContent || "")
-    );
+  const isUnstop = window.location.hostname.includes("unstop.com");
+  const btn = isUnstop
+    ? Array.from(document.querySelectorAll("button, a")).find((b) =>
+        /register|apply now|quick apply/i.test(b.textContent || "")
+      )
+    : document.querySelector(".jobs-apply-button--top-card button") ||
+      Array.from(document.querySelectorAll("button")).find((b) =>
+        /easy apply/i.test(b.textContent || "")
+      );
   if (!btn) return { captchaDetected: false, opened: false };
   btn.click();
   return { captchaDetected: false, opened: true };
@@ -121,7 +165,9 @@ function clickSubmitOrNext() {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "EXTRACT_JOBS") {
-    sendResponse(extractJobsFromSearchPage());
+    const isUnstop =
+      msg.platform === "UNSTOP" || window.location.hostname.includes("unstop.com");
+    sendResponse(isUnstop ? extractUnstopOpportunities() : extractJobsFromSearchPage());
     return true;
   }
   if (msg?.type === "OPEN_EASY_APPLY") {

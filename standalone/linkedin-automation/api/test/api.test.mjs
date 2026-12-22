@@ -97,13 +97,14 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
       },
     });
 
-    // 5. Schedule
+    // 5. Schedule (BOTH LinkedIn + Unstop)
     const sch = await app.inject({
       method: "POST",
       url: "/api/schedules",
       headers: { authorization: `Bearer ${jwt}` },
       payload: {
         name: "Backend & AI Internships",
+        platform: "BOTH",
         roleKeywords: ["Backend Developer Intern", "AI Intern"],
         locations: ["Noida", "Remote"],
         dailyApplyLimit: 10,
@@ -111,6 +112,7 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
       },
     });
     assert.equal(sch.statusCode, 201);
+    assert.equal(sch.json().schedule.platform, "BOTH");
     const scheduleId = sch.json().schedule.id;
 
     // 6. Job Ingest + Deduplication + Role-Resume Selection
@@ -147,17 +149,30 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
             jobUrl: "https://www.linkedin.com/jobs/view/400333444/",
             description: "Python and PyTorch machine learning internship.",
           },
+          {
+            linkedinJobId: "998877",
+            platform: "UNSTOP",
+            title: "Backend Developer Intern",
+            company: "Unstop Startup",
+            location: "India",
+            applyType: "EASY_APPLY",
+            jobUrl: "https://unstop.com/internships/backend-developer-intern-998877",
+            description: "Node.js TypeScript internship on Unstop.",
+          },
         ],
       },
     });
     assert.equal(ingest.statusCode, 200);
-    assert.equal(ingest.json().insertedCount, 2);
+    assert.equal(ingest.json().insertedCount, 3);
     assert.equal(ingest.json().duplicateCount, 1);
 
     const backendJob = ingest.json().jobs.find((j) => j.linkedinJobId === "400111222");
     const aiJob = ingest.json().jobs.find((j) => j.linkedinJobId === "400333444");
+    const unstopJob = ingest.json().jobs.find((j) => j.linkedinJobId === "unstop_998877");
     assert.equal(backendJob.matchedResumeName, "Backend_Resume.pdf");
     assert.equal(aiJob.matchedResumeName, "AIML_Resume.pdf");
+    assert.equal(unstopJob.platform, "UNSTOP");
+    assert.equal(unstopJob.matchedResumeName, "Backend_Resume.pdf");
 
     // 7. Fill-plan (zero hallucination on unknown fields)
     const fill = await app.inject({

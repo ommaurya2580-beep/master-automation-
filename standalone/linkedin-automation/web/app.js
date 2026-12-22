@@ -71,6 +71,7 @@ document.getElementById("saveScheduleBtn").onclick = async () => {
     method: "POST",
     body: JSON.stringify({
       name: document.getElementById("schName").value.trim(),
+      platform: document.getElementById("schPlatform").value,
       roleKeywords: document.getElementById("schRoles").value.split(",").map((s) => s.trim()).filter(Boolean),
       locations: document.getElementById("schLocs").value.split(",").map((s) => s.trim()).filter(Boolean),
       scheduleTimesIst: document.getElementById("schTimes").value.split(",").map((s) => s.trim()).filter(Boolean),
@@ -162,7 +163,7 @@ async function hydrate() {
 
     document.getElementById("schedulesList").innerHTML = schedules
       .map((s) => `<div style="padding:8px;border:1px solid #1f2937;border-radius:6px;margin-bottom:8px;">
-        <strong>${s.name}</strong> <span class="badge">${s.mode}</span>
+        <strong>${s.name}</strong> <span class="badge">${s.platform || "LINKEDIN"}</span> <span class="badge">${s.mode}</span>
         <div class="muted">Roles: ${s.roleKeywords.join(", ")} | Times (IST): ${s.scheduleTimesIst.join(", ")} | Limit: ${s.dailyApplyLimit}/day</div>
       </div>`)
       .join("");
@@ -177,15 +178,15 @@ async function hydrate() {
 
     document.getElementById("jobsCount").textContent = String(jobs.length);
     document.getElementById("jobsTableWrap").innerHTML = jobs.length
-      ? `<table><tr><th>Title</th><th>Company</th><th>Type</th><th>Score</th><th>Resume</th><th>Status</th></tr>
-        ${jobs.map((j) => `<tr><td><a href="${j.jobUrl}" target="_blank" style="color:#60a5fa">${j.title}</a></td><td>${j.company}</td><td>${j.applyType}</td><td>${j.matchScore}%</td><td>${j.matchedResumeName || "-"}</td><td>${j.status}</td></tr>`).join("")}
+      ? `<table><tr><th>Platform</th><th>Title</th><th>Company</th><th>Type</th><th>Score</th><th>Resume</th><th>Status</th></tr>
+        ${jobs.map((j) => `<tr><td><span class="badge">${j.platform || "LINKEDIN"}</span></td><td><a href="${j.jobUrl}" target="_blank" style="color:#60a5fa">${j.title}</a></td><td>${j.company}</td><td>${j.applyType}</td><td>${j.matchScore}%</td><td>${j.matchedResumeName || "-"}</td><td>${j.status}</td></tr>`).join("")}
       </table>`
       : `<div class="muted">No jobs discovered yet.</div>`;
 
     document.getElementById("appsCount").textContent = String(applications.length);
     document.getElementById("appsTableWrap").innerHTML = applications.length
-      ? `<table><tr><th>Title</th><th>Company</th><th>Resume</th><th>Status</th><th>Time</th></tr>
-        ${applications.map((a) => `<tr><td>${a.title}</td><td>${a.company}</td><td>${a.resumeName || "-"}</td><td>${a.status}</td><td>${a.appliedAt}</td></tr>`).join("")}
+      ? `<table><tr><th>Platform</th><th>Title</th><th>Company</th><th>Resume</th><th>Status</th><th>Time</th></tr>
+        ${applications.map((a) => `<tr><td><span class="badge">${a.platform || "LINKEDIN"}</span></td><td>${a.title}</td><td>${a.company}</td><td>${a.resumeName || "-"}</td><td>${a.status}</td><td>${a.appliedAt}</td></tr>`).join("")}
       </table>`
       : `<div class="muted">No applications recorded yet.</div>`;
   } catch {

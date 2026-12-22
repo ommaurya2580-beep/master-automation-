@@ -354,17 +354,17 @@ export class StandaloneLinkedInStore {
     if (this.pool) {
       await this.pool.query(
         `INSERT INTO li_schedules (
-          id, user_id, name, role_keywords, locations, job_type, easy_apply_only, date_posted,
+          id, user_id, name, platform, role_keywords, locations, job_type, easy_apply_only, date_posted,
           schedule_times_ist, daily_apply_limit, min_match_score, mode, enabled, last_run_slot, created_at
-        ) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15)
+        ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16)
         ON CONFLICT (id) DO UPDATE SET
-          name=EXCLUDED.name, role_keywords=EXCLUDED.role_keywords, locations=EXCLUDED.locations,
+          name=EXCLUDED.name, platform=EXCLUDED.platform, role_keywords=EXCLUDED.role_keywords, locations=EXCLUDED.locations,
           job_type=EXCLUDED.job_type, easy_apply_only=EXCLUDED.easy_apply_only,
           date_posted=EXCLUDED.date_posted, schedule_times_ist=EXCLUDED.schedule_times_ist,
           daily_apply_limit=EXCLUDED.daily_apply_limit, min_match_score=EXCLUDED.min_match_score,
           mode=EXCLUDED.mode, enabled=EXCLUDED.enabled, last_run_slot=EXCLUDED.last_run_slot`,
         [
-          rec.id, rec.userId, rec.name, JSON.stringify(rec.roleKeywords),
+          rec.id, rec.userId, rec.name, rec.platform, JSON.stringify(rec.roleKeywords),
           JSON.stringify(rec.locations), rec.jobType, rec.easyApplyOnly, rec.datePosted,
           JSON.stringify(rec.scheduleTimesIst), rec.dailyApplyLimit, rec.minMatchScore,
           rec.mode, rec.enabled, rec.lastRunSlot, rec.createdAt,
@@ -423,12 +423,12 @@ export class StandaloneLinkedInStore {
       };
       await this.pool.query(
         `INSERT INTO li_jobs (
-          id, user_id, linkedin_job_id, schedule_id, title, company, location, work_mode,
+          id, user_id, platform, linkedin_job_id, schedule_id, title, company, location, work_mode,
           apply_type, job_url, description, match_score, matched_resume_id, matched_resume_name,
           status, missing_questions, discovered_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)`,
         [
-          rec.id, rec.userId, rec.linkedinJobId, rec.scheduleId, rec.title, rec.company,
+          rec.id, rec.userId, rec.platform, rec.linkedinJobId, rec.scheduleId, rec.title, rec.company,
           rec.location, rec.workMode, rec.applyType, rec.jobUrl, rec.description,
           rec.matchScore, rec.matchedResumeId, rec.matchedResumeName, rec.status,
           JSON.stringify(rec.missingQuestions), rec.discoveredAt,
@@ -516,11 +516,11 @@ export class StandaloneLinkedInStore {
     if (this.pool) {
       await this.pool.query(
         `INSERT INTO li_applications (
-          id, user_id, job_id, linkedin_job_id, company, title, resume_id, resume_name,
+          id, user_id, platform, job_id, linkedin_job_id, company, title, resume_id, resume_name,
           status, filled_answers, notes, applied_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)`,
         [
-          rec.id, rec.userId, rec.jobId, rec.linkedinJobId, rec.company, rec.title,
+          rec.id, rec.userId, rec.platform, rec.jobId, rec.linkedinJobId, rec.company, rec.title,
           rec.resumeId, rec.resumeName, rec.status, JSON.stringify(rec.filledAnswers),
           rec.notes, rec.appliedAt,
         ]
@@ -599,6 +599,7 @@ export class StandaloneLinkedInStore {
       id: String(r.id),
       userId: String(r.user_id),
       name: String(r.name),
+      platform: String(r.platform || "LINKEDIN") as ScheduleRecord["platform"],
       roleKeywords: Array.isArray(r.role_keywords) ? (r.role_keywords as string[]) : [],
       locations: Array.isArray(r.locations) ? (r.locations as string[]) : [],
       jobType: String(r.job_type || "INTERNSHIP") as ScheduleRecord["jobType"],
@@ -618,6 +619,7 @@ export class StandaloneLinkedInStore {
     return {
       id: String(r.id),
       userId: String(r.user_id),
+      platform: String(r.platform || "LINKEDIN") as DiscoveredJobRecord["platform"],
       linkedinJobId: String(r.linkedin_job_id),
       scheduleId: r.schedule_id ? String(r.schedule_id) : null,
       title: String(r.title),
@@ -640,6 +642,7 @@ export class StandaloneLinkedInStore {
     return {
       id: String(r.id),
       userId: String(r.user_id),
+      platform: String(r.platform || "LINKEDIN") as ApplicationRecord["platform"],
       jobId: String(r.job_id),
       linkedinJobId: String(r.linkedin_job_id),
       company: String(r.company),

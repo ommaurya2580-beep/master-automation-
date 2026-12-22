@@ -1,3 +1,5 @@
+export type PlatformTarget = "LINKEDIN" | "UNSTOP" | "BOTH";
+export type JobPlatform = "LINKEDIN" | "UNSTOP";
 export type ApplyMode = "ASSISTED" | "AUTO" | "PAUSED";
 export type JobType = "INTERNSHIP" | "FULL_TIME" | "BOTH";
 export type DatePostedFilter = "PAST_24H" | "PAST_WEEK" | "PAST_MONTH";
@@ -68,6 +70,7 @@ export interface ScheduleRecord {
   id: string;
   userId: string;
   name: string;
+  platform: PlatformTarget;
   roleKeywords: string[];
   locations: string[];
   jobType: JobType;
@@ -85,6 +88,7 @@ export interface ScheduleRecord {
 export interface DiscoveredJobRecord {
   id: string;
   userId: string;
+  platform: JobPlatform;
   linkedinJobId: string;
   scheduleId: string | null;
   title: string;
@@ -105,6 +109,7 @@ export interface DiscoveredJobRecord {
 export interface ApplicationRecord {
   id: string;
   userId: string;
+  platform: JobPlatform;
   jobId: string;
   linkedinJobId: string;
   company: string;

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>LinkedIn Auto Copilot (Standalone)</title>
+    <title>LinkedIn + Unstop Auto Copilot (Standalone)</title>
     <style>
       :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#f3f4f6; --muted:#9ca3af; --accent:#2563eb; --ok:#10b981; --warn:#f59e0b; }
       * { box-sizing: border-box; }
@@ -32,7 +32,7 @@
   <body>
     <header>
       <div>
-        <h1>LinkedIn Auto Copilot <span class="badge">100% Isolated</span></h1>
+        <h1>LinkedIn + Unstop Auto Copilot <span class="badge">100% Isolated</span></h1>
         <div class="muted">Separate server, separate DB, Chrome Extension session bridge</div>
       </div>
       <div style="display:flex; gap:8px; align-items:center;">
@@ -76,9 +76,17 @@
         </div>
 
         <section id="tab-schedules" class="card">
-          <h2>Add LinkedIn Search &amp; Apply Schedule</h2>
+          <h2>Add LinkedIn / Unstop Search &amp; Apply Schedule</h2>
           <div class="grid2">
             <div><label>Schedule Name</label><input id="schName" placeholder="Backend &amp; AI Internships" /></div>
+            <div>
+              <label>Platform</label>
+              <select id="schPlatform">
+                <option value="BOTH">Both (LinkedIn + Unstop)</option>
+                <option value="LINKEDIN">LinkedIn Only</option>
+                <option value="UNSTOP">Unstop Only</option>
+              </select>
+            </div>
             <div><label>Role Keywords (comma-separated)</label><input id="schRoles" placeholder="Backend Developer Intern, AI Engineer Intern" /></div>
             <div><label>Locations (comma-separated)</label><input id="schLocs" placeholder="Noida, Delhi NCR, Remote" /></div>
             <div><label>Schedule Times IST (comma-separated HH:MM)</label><input id="schTimes" value="10:00, 18:00" /></div>

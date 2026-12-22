@@ -110,3 +110,7 @@ CREATE TABLE IF NOT EXISTS li_applications (
 
 CREATE INDEX IF NOT EXISTS idx_li_jobs_user_status ON li_jobs(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_li_apps_user_date ON li_applications(user_id, applied_at DESC);
+
+ALTER TABLE li_schedules ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT 'LINKEDIN';
+ALTER TABLE li_jobs ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT 'LINKEDIN';
+ALTER TABLE li_applications ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT 'LINKEDIN';
