@@ -1,0 +1,33 @@
+services:
+  discovery-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+
+  discovery-engine:
+    build:
+      context: ../../services/discovery-engine
+    restart: unless-stopped
+    ports:
+      - "8010:8010"
+    environment:
+      PORT: 8010
+      DISCOVERY_DATABASE_URL: ${DISCOVERY_DATABASE_URL:-}
+      DISCOVERY_SECRET: ${DISCOVERY_SECRET:-change_me_discovery_secret_32c}
+      DISCOVERY_SERPER_API_KEY: ${DISCOVERY_SERPER_API_KEY:-}
+      DISCOVERY_SCHEDULER_ENABLED: "true"
+      DISCOVERY_SCHEDULE_TIMES_IST: "08:00,14:00,20:00"
+      CADENCE_JOBS_API_URL: ${CADENCE_JOBS_API_URL:-}
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      GENERIC_TIMEZONE: Asia/Kolkata
+      TZ: Asia/Kolkata
+      DISCOVERY_ENGINE_URL: http://discovery-engine:8010
+      DISCOVERY_SECRET: ${DISCOVERY_SECRET:-change_me_discovery_secret_32c}
+    depends_on:
+      - discovery-engine

@@ -1,0 +1,91 @@
+{
+  "name": "Cadence Discovery Engine - Daily Scheduled Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            { "field": "cronExpression", "expression": "0 8,14,20 * * *" }
+          ]
+        }
+      },
+      "id": "cron-ist",
+      "name": "Schedule Trigger (8AM, 2PM, 8PM IST)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.DISCOVERY_ENGINE_URL}}/api/discovery/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-discovery-secret", "value": "={{$env.DISCOVERY_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"triggerSource\":\"n8n-cron\",\"roles\":[\"Backend Developer Intern\",\"Full Stack Developer Intern\",\"AI ML Intern\"],\"locations\":[\"Noida\",\"Delhi NCR\",\"Remote India\"],\"includePublicFeeds\":true}"
+      },
+      "id": "run-discovery",
+      "name": "Trigger Multi-Source Discovery Run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.DISCOVERY_ENGINE_URL}}/api/discovery/match",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-discovery-secret", "value": "={{$env.DISCOVERY_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"userId\":\"default\",\"minScore\":55}"
+      },
+      "id": "run-match",
+      "name": "Score & Classify Matches (40/25/20/10/5)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.DISCOVERY_ENGINE_URL}}/api/discovery/handoff",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-discovery-secret", "value": "={{$env.DISCOVERY_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"userId\":\"default\",\"dryRun\":true,\"limit\":15}"
+      },
+      "id": "safe-handoff",
+      "name": "Queue Verified Handoffs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [920, 240]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (8AM, 2PM, 8PM IST)": {
+      "main": [[{ "node": "Trigger Multi-Source Discovery Run", "type": "main", "index": 0 }]]
+    },
+    "Trigger Multi-Source Discovery Run": {
+      "main": [[{ "node": "Score & Classify Matches (40/25/20/10/5)", "type": "main", "index": 0 }]]
+    },
+    "Score & Classify Matches (40/25/20/10/5)": {
+      "main": [[{ "node": "Queue Verified Handoffs", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "timezone": "Asia/Kolkata" }
+}
