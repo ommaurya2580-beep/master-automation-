@@ -64,7 +64,18 @@ function checkEligibilityHardGate(
   profile: ParsedProfileRecord | null | undefined
 ): { eligible: boolean; reason: string } {
   const jobHay = `${job.title} ${job.jdSummary}`.toLowerCase();
+  const titleLower = job.title.toLowerCase();
   const roleType: OpportunityType = role.opportunityType || "both";
+
+  // 0. Non-Engineering / Support Desk Hard Exclusion (unless user explicitly created a support/sales role)
+  const NON_ENG_RE =
+    /\b(customer service|customer support|service desk|help ?desk|call center|voice process|telecaller|business development|sales representative|account executive|bdr|sdr)\b/i;
+  if (NON_ENG_RE.test(titleLower) && !NON_ENG_RE.test(role.roleName)) {
+    return {
+      eligible: false,
+      reason: `Rejected: non-engineering support/sales title "${job.title}".`,
+    };
+  }
 
   // 1. Opportunity Type & Seniority Hard Gate
   if (roleType === "internship" && job.opportunityType === "fulltime") {

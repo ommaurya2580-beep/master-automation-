@@ -635,6 +635,12 @@ export async function dispatchOpportunityMail(params: {
     };
   }
 
+  if (!JOBS_CONFIG.allowOutboxSimulation) {
+    throw new Error(
+      "Gmail OAuth2/SMTP is not connected in Vault — cannot dispatch real email (outbox simulation disabled in production)."
+    );
+  }
+
   const streamTransporter = nodemailer.createTransport({
     streamTransport: true,
     newline: "unix",

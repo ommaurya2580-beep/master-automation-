@@ -1472,35 +1472,40 @@ export default function InternshipsStudioPage() {
 
         {/* Persisted Daily Send Times (PostgreSQL mail_automation_settings) */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-2.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted">
-              <Clock className="h-3 w-3" />
-              Scheduled Daily Times:
-            </span>
-            {(mailSettings.globalScheduleTimes || ["09:30"]).map((t) => (
-              <span
-                key={t}
-                className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
-              >
-                {formatTime12h(t)}
-                {(mailSettings.globalScheduleTimes || []).length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void updateMailSettings({
-                        globalScheduleTimes: mailSettings.globalScheduleTimes.filter(
-                          (x) => x !== t
-                        ),
-                      })
-                    }
-                    className="text-muted hover:text-ink"
-                  >
-                    <X className="h-2.5 w-2.5" />
-                  </button>
-                )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted">
+                <Clock className="h-3 w-3" />
+                Scheduled Times (Auto-Discover + Send):
               </span>
-            ))}
-          </div>
+              {(mailSettings.globalScheduleTimes || ["09:30"]).map((t) => (
+                <span
+                  key={t}
+                  className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
+                >
+                  {formatTime12h(t)}
+                  {(mailSettings.globalScheduleTimes || []).length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void updateMailSettings({
+                          globalScheduleTimes: mailSettings.globalScheduleTimes.filter(
+                            (x) => x !== t
+                          ),
+                        })
+                      }
+                      className="text-muted hover:text-ink"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </span>
+              ))}
+              {mailSettings.scheduleMode === "per-role" && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                  + Role Times Active
+                </span>
+              )}
+            </div>
           <div className="flex items-center gap-1.5">
             <input
               type="time"
@@ -1876,24 +1881,42 @@ export default function InternshipsStudioPage() {
                       <ExternalLink className="h-3 w-3" />
                       {activeJob.recipientEmail ? activeJob.sourceUrl : "Open Official Apply Page"}
                     </a>
-                    <button
-                      onClick={() => sendTailoredMail(activeJob.id)}
-                      disabled={
-                        activeJob.mailStatus === "sent" ||
-                        !activeJob.recipientEmail ||
-                        activeJob.verificationStatus === "invalid_or_bounced" ||
-                        activeJob.verificationStatus === "risky_contact" ||
-                        activeJob.verificationStatus === "no_public_contact"
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      {activeJob.mailStatus === "sent"
-                        ? "Already Dispatched"
-                        : !activeJob.recipientEmail
-                          ? "No Verified Public Email"
-                          : "Send Mail + Role Resume"}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {activeJob.mailStatus === "sent" && (
+                        <button
+                          type="button"
+                          onClick={() => sendTailoredMail(activeJob.id)}
+                          disabled={
+                            !activeJob.recipientEmail ||
+                            activeJob.verificationStatus === "invalid_or_bounced" ||
+                            activeJob.verificationStatus === "risky_contact" ||
+                            activeJob.verificationStatus === "no_public_contact"
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-2 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Resend via Gmail
+                        </button>
+                      )}
+                      <button
+                        onClick={() => sendTailoredMail(activeJob.id)}
+                        disabled={
+                          activeJob.mailStatus === "sent" ||
+                          !activeJob.recipientEmail ||
+                          activeJob.verificationStatus === "invalid_or_bounced" ||
+                          activeJob.verificationStatus === "risky_contact" ||
+                          activeJob.verificationStatus === "no_public_contact"
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {activeJob.mailStatus === "sent"
+                          ? "Already Dispatched"
+                          : !activeJob.recipientEmail
+                            ? "No Verified Public Email"
+                            : "Send Mail + Role Resume"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

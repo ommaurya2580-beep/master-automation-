@@ -152,6 +152,16 @@ export async function processQueueJob(
         return res.data;
       }
 
+      // Step 1 on scheduled batch: run zero-manual-URL discovery first so fresh matched opportunities & verified contacts exist
+      if (job.name === "scheduled-auto-batch") {
+        await callInternalService(
+          WORKER_CONFIG.jobsMailUrl,
+          "/discover",
+          userId,
+          {}
+        ).catch(() => undefined);
+      }
+
       const res = await callInternalService(
         WORKER_CONFIG.jobsMailUrl,
         "/send-batch",

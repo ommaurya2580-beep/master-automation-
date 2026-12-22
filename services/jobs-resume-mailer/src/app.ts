@@ -48,7 +48,21 @@ function sanitizeScheduleTimes(times: unknown): string[] {
   const valid = times
     .map((t) => String(t).trim())
     .filter((t) => /^\d{2}:\d{2}$/.test(t));
-  return valid.length > 0 ? Array.from(new Set(valid)).slice(0, 6) : ["09:30"];
+  return valid.length > 0 ? Array.from(new Set(valid)).slice(0, 12) : ["09:30"];
+}
+
+function notifyWorkerSchedulerRefresh(): void {
+  const workerIngest = process.env.WORKER_INGEST_URL;
+  if (!workerIngest) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  void fetch(new URL("/scheduler/refresh", workerIngest).toString(), {
+    method: "POST",
+    headers: { "x-internal-secret": JOBS_CONFIG.internalSecret },
+    signal: controller.signal,
+  })
+    .catch(() => undefined)
+    .finally(() => clearTimeout(timer));
 }
 
 function stripRole(r: RoleWithBuffer) {
@@ -598,14 +612,21 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       typeof req.body?.dailyCap === "number"
         ? Math.max(1, Math.min(100, Math.floor(req.body.dailyCap)))
         : undefined;
-    const mode = req.body?.approvalMode;
+    const mode =
+      req.body?.approvalMode === "manual" ||
+      req.body?.approvalMode === "auto" ||
+      req.body?.approvalMode === "pause"
+        ? req.body.approvalMode
+        : typeof req.body?.enabled === "boolean"
+          ? req.body.enabled
+            ? "auto"
+            : "manual"
+          : undefined;
     const saved = await repo.updateMailSettings(userId, {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
         : {}),
-      ...(mode === "manual" || mode === "auto" || mode === "pause"
-        ? { approvalMode: mode }
-        : {}),
+      ...(mode ? { approvalMode: mode } : {}),
       ...(req.body?.scheduleMode === "global" || req.body?.scheduleMode === "per-role"
         ? { scheduleMode: req.body.scheduleMode }
         : {}),
@@ -620,6 +641,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         : {}),
       ...(cap !== undefined ? { dailyCap: cap } : {}),
     });
+    notifyWorkerSchedulerRefresh();
     const { userId: _u, ...rest } = saved;
     return { settings: rest };
   });
@@ -1082,6 +1104,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       if (mapped) finalRole = mapped.role;
     }
 
+    notifyWorkerSchedulerRefresh();
     return reply.code(201).send({ role: stripRole(finalRole) });
   });
 
@@ -1222,6 +1245,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         : {}),
     });
     if (!updated) return reply.code(404).send({ error: "Role not found" });
+    notifyWorkerSchedulerRefresh();
     return { role: stripRole(updated) };
   });
 
@@ -1229,7 +1253,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const userId = getUserId(req.headers);
     const ok = await repo.deleteRole(userId, req.params.id);
     if (!ok) return reply.code(404).send({ error: "Role not found" });
-    await repo.insertAuditLog({
+    notifyWorkerSchedulerRefresh();
+    void repo.insertAuditLog({
       id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       userId,
       action: "role.deleted",

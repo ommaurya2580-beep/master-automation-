@@ -2386,15 +2386,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setMailSettings(res.data.settings);
           setAutoSendDailyMailState(res.data.settings.enabled);
           setDailyMailCapState(res.data.settings.dailyCap);
+          if (patch.globalScheduleTimes) {
+            pushToast({
+              title: "Mail Schedule Saved",
+              detail: `Active times: ${res.data.settings.globalScheduleTimes.join(", ")} (Auto-Discovery + Send)`,
+              tone: "success",
+            });
+          } else if (typeof patch.enabled === "boolean") {
+            pushToast({
+              title: res.data.settings.enabled ? "Auto-Send Scheduled ON" : "Approval Queue Mode",
+              detail: res.data.settings.enabled
+                ? "Worker will auto-discover & send at scheduled times."
+                : "Emails require manual click before dispatch.",
+              tone: res.data.settings.enabled ? "success" : "info",
+            });
+          } else if (patch.scheduleMode) {
+            pushToast({
+              title: "Schedule Mode Updated",
+              detail:
+                res.data.settings.scheduleMode === "per-role"
+                  ? "Using Per-Role Batch Times (+ Global Times)"
+                  : "Using Global Daily Times",
+              tone: "info",
+            });
+          }
+        } else {
+          pushToast({
+            title: "Schedule Save Failed",
+            detail: res.error || "Could not save schedule settings to database.",
+            tone: "warning",
+          });
         }
       }
     },
-    [envMode, session]
+    [envMode, pushToast, session]
   );
 
   const setAutoSendDailyMail = useCallback(
     (val: boolean) => {
-      void updateMailSettings({ enabled: val });
+      void updateMailSettings({
+        enabled: val,
+        approvalMode: val ? "auto" : "manual",
+      } as Parameters<typeof updateMailSettings>[0]);
     },
     [updateMailSettings]
   );
@@ -2429,12 +2462,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             status: "success",
           });
           pushToast({
-            title: "Role Email Dispatched (:8003)",
+            title: `Email Sent via ${res.data.delivery.deliveryMode === "gmail-oauth2" ? "Gmail API" : res.data.delivery.deliveryMode}`,
             detail: `Attached ${res.data.delivery.attachedFile} → ${job.recipientEmail}`,
             tone: "success",
           });
           return;
         }
+        void refreshMailRuns();
+        pushToast({
+          title: "Email Not Sent",
+          detail: res.error || "Gmail dispatch failed — verify Gmail connection & recipient.",
+          tone: "warning",
+        });
+        return;
       }
 
       setInternships((prev) =>
@@ -2465,23 +2505,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           appendActivity({
             module: "mail",
             message: `Daily auto-mail batch sent ${res.data.dispatchedCount} role PDFs (:8003)`,
-            detail: "Nodemailer attached per-role resumes cleanly",
+            detail: "Gmail attached per-role resumes cleanly",
             status: "success",
           });
           pushToast({
-            title: "Daily Mail Batch Sent (:8003)",
-            detail: `${res.data.dispatchedCount} application(s) dispatched with PDFs`,
+            title: "Daily Mail Batch Sent",
+            detail: `${res.data.dispatchedCount} real email(s) sent via Gmail`,
             tone: "success",
           });
         } else {
           pushToast({
-            title: "No Pending Mails or Cap Reached",
-            detail: `Daily cap: ${dailyMailCap}`,
+            title: "No Emails Sent",
+            detail: "Check Gmail connection, verified HR emails, or daily cap.",
             tone: "warning",
           });
         }
         return;
       }
+      void refreshMailRuns();
+      pushToast({
+        title: "Batch Send Failed",
+        detail: res.error || "Could not dispatch email batch.",
+        tone: "warning",
+      });
+      return;
     }
 
     const alreadySent = internships.filter((j) => j.mailStatus === "sent").length;

@@ -7,6 +7,9 @@ export const JOBS_CONFIG = {
   slmRouterUrl: process.env.SLM_ROUTER_URL || "http://127.0.0.1:8005",
   internalSecret:
     process.env.INTERNAL_MESH_SECRET || "cadence_internal_mesh_secret_v1",
+  allowOutboxSimulation:
+    process.env.ALLOW_OUTBOX_SIMULATION === "true" ||
+    (!process.env.RENDER && process.env.NODE_ENV !== "production"),
   dataDir:
     process.env.JOBS_DATA_DIR ||
     (process.env.VERCEL ||

@@ -128,20 +128,41 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
     if (jobsPool) {
       try {
         const res = await jobsPool.query(
-          `SELECT user_id, global_schedule_times, schedule_tz_offset, last_auto_slot, daily_cap, approval_mode
-           FROM mail_automation_settings
-           WHERE enabled = TRUE AND COALESCE(approval_mode, 'manual') = 'auto'`
+          `SELECT m.user_id, m.schedule_mode, m.global_schedule_times, m.schedule_tz_offset, m.last_auto_slot, m.daily_cap, m.approval_mode,
+                  COALESCE(
+                    ARRAY(
+                      SELECT DISTINCT t
+                      FROM role_profiles r, jsonb_array_elements_text(r.schedule_times) AS t
+                      WHERE r.user_id = m.user_id AND r.enabled = TRUE
+                    ),
+                    ARRAY[]::text[]
+                  ) AS role_times
+           FROM mail_automation_settings m
+           WHERE m.enabled = TRUE`
         );
-        cachedMailUsers = res.rows.map((r: Record<string, unknown>) => ({
-          userId: String(r.user_id),
-          scheduleTimes: Array.isArray(r.global_schedule_times)
-            ? r.global_schedule_times.map(String)
-            : ["09:30"],
-          scheduleTzOffset:
-            typeof r.schedule_tz_offset === "number" ? r.schedule_tz_offset : -330,
-          lastAutoSlot: typeof r.last_auto_slot === "string" ? r.last_auto_slot : "",
-          dailyCap: Number(r.daily_cap || 15),
-        }));
+        cachedMailUsers = res.rows
+          .filter((r: Record<string, unknown>) => String(r.approval_mode || "auto") !== "pause")
+          .map((r: Record<string, unknown>) => {
+            const globalTimes = Array.isArray(r.global_schedule_times)
+              ? r.global_schedule_times.map(String)
+              : ["09:30"];
+            const roleTimes = Array.isArray(r.role_times)
+              ? r.role_times.map(String)
+              : [];
+            const mode = String(r.schedule_mode || "global");
+            const combinedTimes =
+              mode === "per-role" && roleTimes.length > 0
+                ? Array.from(new Set([...roleTimes, ...globalTimes]))
+                : globalTimes;
+            return {
+              userId: String(r.user_id),
+              scheduleTimes: combinedTimes.length > 0 ? combinedTimes : ["09:30"],
+              scheduleTzOffset:
+                typeof r.schedule_tz_offset === "number" ? r.schedule_tz_offset : -330,
+              lastAutoSlot: typeof r.last_auto_slot === "string" ? r.last_auto_slot : "",
+              dailyCap: Number(r.daily_cap || 15),
+            };
+          });
       } catch {
         // Retain prior cache
       }
