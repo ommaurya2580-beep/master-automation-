@@ -1370,7 +1370,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
             "Resume is currently mapped to active role(s). Remap or delete the role first.",
         };
       }
-      await removeResumeBlob({
+      void removeResumeBlob({
         storageDriver: deleted.storageDriver,
         storageKey: deleted.storageKey,
       });

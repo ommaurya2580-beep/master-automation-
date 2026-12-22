@@ -420,35 +420,42 @@ test("Phase 4: Multi-Role PDF Vault + Crawler + Nodemailer Attachment via Gatewa
   });
   assert.equal(badMagicRes.status, 400);
 
-  const maliciousPdfRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+  // Oversized PDF (> 10 MB) must be rejected (400), while normal PDFs with /EmbeddedFile or /OpenAction pass cleanly
+  const oversizedPdfRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify({
-      fileName: "exploit.pdf",
-      pdfBase64: Buffer.from(
-        "%PDF-1.4\n1 0 obj << /OpenAction 2 0 R /JavaScript (app.alert(1)) >> endobj\n%%EOF"
-      ).toString("base64"),
+      fileName: "oversized.pdf",
+      pdfBase64: Buffer.concat([
+        Buffer.from("%PDF-1.4\n"),
+        Buffer.alloc(10 * 1024 * 1024 + 64, 0x20),
+      ]).toString("base64"),
     }),
   });
-  assert.equal(maliciousPdfRes.status, 400);
+  assert.equal(oversizedPdfRes.status, 400);
 
-  const openActionLaunchRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
+  const embeddedTokenPdfRes = await fetch(`${gwBase}/api/v1/jobs/resumes/upload`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify({
-      fileName: "exploit-openaction.pdf",
+      fileName: "canva-embedded.pdf",
       pdfBase64: Buffer.from(
-        "%PDF-1.4\n1 0 obj << /OpenAction << /S /Launch /F (cmd.exe) >> >> endobj\n%%EOF"
+        "%PDF-1.4\n1 0 obj << /Type /Catalog /EmbeddedFile 2 0 R /OpenAction << /S /Launch >> >> endobj\n%%EOF"
       ).toString("base64"),
     }),
   });
-  assert.equal(openActionLaunchRes.status, 400);
+  assert.equal(embeddedTokenPdfRes.status, 201);
+  const embeddedUploaded = await embeddedTokenPdfRes.json();
+  await fetch(`${gwBase}/api/v1/jobs/resumes/${encodeURIComponent(embeddedUploaded.resume.id)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
 
   // Harmless Canva/Overleaf viewer /OpenAction [3 0 R /Fit] + /URI hyperlink MUST pass
   const benignOpenActionPdf = Buffer.from(

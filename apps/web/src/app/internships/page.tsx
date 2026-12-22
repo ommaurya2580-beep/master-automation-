@@ -293,10 +293,10 @@ export default function InternshipsStudioPage() {
   };
 
   const handleVaultPdfUpload = async (file: File, existingResumeId?: string) => {
-    if (file.size > 5 * 1024 * 1024) {
+    if (file.size > 10 * 1024 * 1024) {
       pushToast({
         title: "PDF Too Large",
-        detail: `${file.name} exceeds 5 MB security limit.`,
+        detail: `${file.name} exceeds 10 MB max upload limit.`,
         tone: "warning",
       });
       return;
@@ -662,7 +662,7 @@ export default function InternshipsStudioPage() {
               PDF Resume Vault &amp; Extracted Profile Verification ({resumes.length})
             </h2>
             <p className="text-[12px] text-muted">
-              Upload multiple PDF resumes (≤ 5 MB, active scripts blocked). Review extracted skills &amp; projects and confirm before AI outreach uses them.
+              Upload multiple PDF resumes (max 10 MB each). Review extracted skills &amp; projects and confirm before AI outreach uses them.
             </p>
           </div>
           <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90">
@@ -1130,7 +1130,7 @@ export default function InternshipsStudioPage() {
               )}
               {!selectedVaultResumeId && (
                 <label className="flex-1 cursor-pointer truncate rounded border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-muted hover:text-ink">
-                  {newResumeName || "Choose Role Resume (.pdf ≤ 5 MB)..."}
+                  {newResumeName || "Choose Role Resume (.pdf max 10 MB)..."}
                   <input
                     type="file"
                     accept=".pdf"
@@ -1138,6 +1138,14 @@ export default function InternshipsStudioPage() {
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (file) {
+                        if (file.size > 10 * 1024 * 1024) {
+                          pushToast({
+                            title: "PDF Too Large",
+                            detail: `${file.name} exceeds 10 MB max upload limit.`,
+                            tone: "warning",
+                          });
+                          return;
+                        }
                         setNewResumeName(file.name);
                         setNewResumeSizeKb(Math.max(12, Math.round(file.size / 1024)));
                         const b64 = await readFileAsBase64(file);
@@ -1246,6 +1254,14 @@ export default function InternshipsStudioPage() {
                       const file = e.target.files?.[0];
                       e.target.value = "";
                       if (file) {
+                        if (file.size > 10 * 1024 * 1024) {
+                          pushToast({
+                            title: "PDF Too Large",
+                            detail: `${file.name} exceeds 10 MB max upload limit.`,
+                            tone: "warning",
+                          });
+                          return;
+                        }
                         const b64 = await readFileAsBase64(file);
                         updateRoleResumeFile(
                           rp.id,

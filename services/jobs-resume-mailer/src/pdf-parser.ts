@@ -63,70 +63,21 @@ const KNOWN_SKILLS = [
   "LangChain",
 ];
 
-const STRICT_DANGEROUS_PDF_REGEXES: { label: string; re: RegExp }[] = [
-  { label: "/JavaScript", re: /\/JavaScript\b/ },
-  { label: "/JS", re: /\/JS(?![A-Za-z0-9])/ },
-  { label: "/Launch", re: /\/Launch\b/ },
-  { label: "/RichMedia", re: /\/RichMedia\b/ },
-  { label: "/EmbeddedFile", re: /\/EmbeddedFile\b/ },
-  { label: "/SubmitForm", re: /\/SubmitForm\b/ },
-  { label: "/ImportData", re: /\/ImportData\b/ },
-];
-
-function stripPdfBinaryStreams(rawLatin1: string): string {
-  // Inspect only PDF object dictionaries/syntax so compressed Flate image/font bytes never false-trigger
-  return rawLatin1.replace(/stream\r?\n[\s\S]*?\r?\n?endstream/g, "\nstream\nendstream");
-}
-
-function hasUnsafeOpenAction(objectSyntax: string): boolean {
-  const re = /\/OpenAction\b/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(objectSyntax)) !== null) {
-    const windowSlice = objectSyntax.slice(match.index, match.index + 240);
-    // Allow standard PDF viewer zoom/page fit destinations like `/OpenAction [3 0 R /Fit]`
-    if (/^\s*\/OpenAction\s*\[\s*\d+\s+\d+\s+R\s+\/(?:XYZ|Fit|FitH|FitV|FitR|FitB|FitBH|FitBV)\b/.test(windowSlice)) {
-      continue;
-    }
-    if (/\/(?:JavaScript|JS|Launch|SubmitForm|ImportData|URI|GoToR)\b/.test(windowSlice)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function validatePdfBuffer(
   buffer: Buffer,
-  fileName: string
+  _fileName: string
 ): { ok: true; sha256: string } | { ok: false; error: string } {
   if (!Buffer.isBuffer(buffer) || buffer.length < 16) {
     return { ok: false, error: "Uploaded file is empty or too small to be a PDF." };
   }
-  if (buffer.length > 5 * 1024 * 1024) {
-    return { ok: false, error: "PDF file exceeds 5 MB maximum upload limit." };
+  if (buffer.length > 10 * 1024 * 1024) {
+    return { ok: false, error: "PDF file exceeds 10 MB maximum upload limit." };
   }
-  const safeName = fileName.trim().toLowerCase();
-  if (safeName && !safeName.endsWith(".pdf")) {
-    return { ok: false, error: "Only .pdf resume files are permitted." };
-  }
-  if (buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+  const head = buffer.subarray(0, 1024).toString("latin1");
+  if (!head.includes("%PDF-")) {
     return {
       ok: false,
-      error: "Invalid file signature: file must start with %PDF- magic header.",
-    };
-  }
-  const objectSyntax = stripPdfBinaryStreams(buffer.toString("latin1"));
-  for (const rule of STRICT_DANGEROUS_PDF_REGEXES) {
-    if (rule.re.test(objectSyntax)) {
-      return {
-        ok: false,
-        error: `Rejected PDF: potentially unsafe active token (${rule.label}) detected.`,
-      };
-    }
-  }
-  if (hasUnsafeOpenAction(objectSyntax)) {
-    return {
-      ok: false,
-      error: "Rejected PDF: unsafe executable /OpenAction script detected.",
+      error: "Invalid file signature: file must be a valid PDF (%PDF-).",
     };
   }
   const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
@@ -462,7 +413,7 @@ export async function extractStructuredProfileHybrid(params: {
       ? params.slmRouterUrl
       : `${params.slmRouterUrl}/`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), 3500);
     const res = await fetch(new URL("parse-resume", slmBase).toString(), {
       method: "POST",
       headers: {

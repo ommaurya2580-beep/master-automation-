@@ -1689,10 +1689,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             detail: `${fileName} (v${saved.version}) [${parseSummary}] — verify extracted details.`,
             tone: "success",
           });
-          const rolesRes = await fetchRoleProfiles(session.accessToken);
-          if (rolesRes.ok && Array.isArray(rolesRes.data?.roles)) {
-            setRoleProfiles(rolesRes.data.roles);
-          }
           return { ok: true, resume: saved };
         }
         const err = res.error || "Failed to upload resume PDF";
@@ -1754,9 +1750,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteResume = useCallback(
     async (resumeId: string) => {
       if (envMode === "gateway" && session?.accessToken) {
+        const prevSnapshot = resumes;
+        setResumes((prev) => prev.filter((r) => r.id !== resumeId));
         const res = await deleteResumeApi(session.accessToken, resumeId);
         if (res.ok) {
-          setResumes((prev) => prev.filter((r) => r.id !== resumeId));
           pushToast({
             title: "Resume Deleted",
             detail: "Removed unmapped resume from vault.",
@@ -1764,13 +1761,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
           return { ok: true };
         }
+        setResumes(prevSnapshot);
         const err = res.error || "Cannot delete resume";
         pushToast({ title: "Cannot Delete Resume", detail: err, tone: "warning" });
         return { ok: false, error: err };
       }
       return { ok: false, error: "Not connected to Gateway" };
     },
-    [envMode, pushToast, session]
+    [envMode, pushToast, resumes, session]
   );
 
   const downloadResumePdf = useCallback(
@@ -1830,10 +1828,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           scheduleTimes: opts?.scheduleTimes,
         });
         if (res.ok && res.data?.role) {
-          setRoleProfiles((prev) => [...prev, res.data!.role]);
-          const resList = await fetchResumesApi(session.accessToken);
-          if (resList.ok && Array.isArray(resList.data?.resumes)) {
-            setResumes(resList.data.resumes);
+          const createdRole = res.data.role;
+          setRoleProfiles((prev) => [...prev, createdRole]);
+          if (pdfBase64 && createdRole.mappedResumeId) {
+            void fetchResumesApi(session.accessToken).then((resList) => {
+              if (resList.ok && Array.isArray(resList.data?.resumes)) {
+                setResumes(resList.data.resumes);
+              }
+            });
+          } else if (createdRole.mappedResumeId) {
+            setResumes((prev) =>
+              prev.map((r) =>
+                r.id === createdRole.mappedResumeId &&
+                !(r.mappedRoleIds || []).includes(createdRole.id)
+                  ? { ...r, mappedRoleIds: [...(r.mappedRoleIds || []), createdRole.id] }
+                  : r
+              )
+            );
           }
           appendActivity({
             module: "mail",
@@ -2027,25 +2038,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const deleteRoleProfile = useCallback(
     async (roleId: string) => {
+      const prevRoles = roleProfiles;
+      const prevResumes = resumes;
+      setRoleProfiles((prev) => prev.filter((r) => r.id !== roleId));
+      setResumes((prev) =>
+        prev.map((r) => ({
+          ...r,
+          mappedRoleIds: (r.mappedRoleIds || []).filter((id) => id !== roleId),
+        }))
+      );
       if (envMode === "gateway" && session?.accessToken) {
         const res = await deleteRoleProfileApi(session.accessToken, roleId);
         if (res.ok) {
-          setRoleProfiles((prev) => prev.filter((r) => r.id !== roleId));
-          const resList = await fetchResumesApi(session.accessToken);
-          if (resList.ok && Array.isArray(resList.data?.resumes)) {
-            setResumes(resList.data.resumes);
-          }
           pushToast({
             title: "Role Removed",
             detail: "Target role and its mapping were deleted.",
             tone: "info",
           });
+        } else {
+          setRoleProfiles(prevRoles);
+          setResumes(prevResumes);
+          pushToast({
+            title: "Delete Role Failed",
+            detail: res.error || "Could not remove role.",
+            tone: "warning",
+          });
         }
-      } else {
-        setRoleProfiles((prev) => prev.filter((r) => r.id !== roleId));
       }
     },
-    [envMode, pushToast, session]
+    [envMode, pushToast, resumes, roleProfiles, session]
   );
 
   const toggleRoleProfile = useCallback(

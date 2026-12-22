@@ -144,7 +144,7 @@ function isAllowedOAuthRedirectUri(rawUri: string): boolean {
 }
 
 export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
   const repo = createJobsMailRepository(dataDir || JOBS_CONFIG.dataDir);
 
   const getUserId = (headers: Record<string, string | string[] | undefined>) => {
@@ -647,8 +647,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   }>("/resumes/presign", async (req, reply) => {
     const userId = getUserId(req.headers);
     const sizeBytes = Number(req.body?.sizeBytes || 0);
-    if (sizeBytes > 5 * 1024 * 1024) {
-      return reply.code(400).send({ error: "PDF size must be <= 5 MB" });
+    if (sizeBytes > 10 * 1024 * 1024) {
+      return reply.code(400).send({ error: "PDF size must be <= 10 MB" });
     }
     const safeFileName =
       (req.body?.fileName || "Resume.pdf")
@@ -802,7 +802,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       parsedProfile: hybrid.parsedProfile,
     });
 
-    await repo.insertAuditLog({
+    void repo.insertAuditLog({
       id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       userId,
       action: "resume.uploaded",
@@ -945,7 +945,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     if (!res.ok) {
       return reply.code(res.conflict ? 409 : 404).send({ error: res.error });
     }
-    await repo.insertAuditLog({
+    void repo.insertAuditLog({
       id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       userId,
       action: "resume.deleted",
@@ -1044,7 +1044,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       roleName,
       keywords,
       resumeFileName,
-      pdfBase64: existingResume ? undefined : req.body?.pdfBase64,
+      pdfBase64: undefined,
       opportunityType: oppType,
       preferredExperience: req.body?.preferredExperience?.trim() || "Fresher / 0-2 yrs",
       locationPref: req.body?.locationPref?.trim() || "Any / Remote",

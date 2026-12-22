@@ -363,7 +363,7 @@ async function proxyRequest(
 }
 
 export function buildGatewayApp(): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
 
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",

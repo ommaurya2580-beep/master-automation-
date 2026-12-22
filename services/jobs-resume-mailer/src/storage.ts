@@ -170,6 +170,7 @@ async function s3SignedRequest(params: {
       ...(params.contentType ? { "content-type": params.contentType } : {}),
     },
     body: params.body ? new Uint8Array(params.body) : undefined,
+    signal: AbortSignal.timeout(7000),
   });
 }
 
@@ -266,16 +267,31 @@ export async function storeResumeBlob(params: {
 
   if (driver === "s3" || driver === "r2") {
     const storageKey = buildScopedResumeKey(params.userId, params.resumeId, params.version);
-    const res = await s3SignedRequest({
-      method: "PUT",
-      key: storageKey,
-      body: params.buffer,
-      contentType: "application/pdf",
-    });
-    if (!res.ok) {
-      throw new Error(`Object storage (${driver.toUpperCase()}) resume upload failed (${res.status})`);
+    try {
+      const res = await s3SignedRequest({
+        method: "PUT",
+        key: storageKey,
+        body: params.buffer,
+        contentType: "application/pdf",
+      });
+      if (res.ok) {
+        return { storageDriver: driver, storageKey, pgBuffer: null };
+      }
+      console.warn(
+        `[storage] ${driver.toUpperCase()} PUT failed (${res.status}); falling back to ${params.hasPostgres ? "pg" : "local"}`
+      );
+    } catch (err) {
+      console.warn(
+        `[storage] ${driver.toUpperCase()} PUT error (${err instanceof Error ? err.message : "unknown"}); falling back`
+      );
     }
-    return { storageDriver: driver, storageKey, pgBuffer: null };
+    if (params.hasPostgres) {
+      return {
+        storageDriver: "pg",
+        storageKey: `pg://resumes/${safeUser}/${safeId}_v${params.version}`,
+        pgBuffer: params.buffer,
+      };
+    }
   }
 
   if (driver === "local") {
