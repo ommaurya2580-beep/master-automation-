@@ -12,7 +12,7 @@ async function loadState() {
     "paused",
     "lastStatus",
   ]);
-  apiUrlEl.value = data.apiUrl || "http://localhost:8100";
+  apiUrlEl.value = data.apiUrl || "https://linkedin-auto-api-9p2y.onrender.com";
   tokenEl.value = data.pairingToken || "";
   togglePauseBtn.textContent = data.paused ? "Resume Automation" : "Pause Automation";
   if (data.lastStatus) statusBox.textContent = data.lastStatus;
