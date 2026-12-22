@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { analyzeCodeWithRouter, type MaintenanceMode } from "./analyzer.js";
 import { SLM_CONFIG } from "./config.js";
+import { generateTailoredOutreachEmail, type EmailDraftRequest } from "./email-writer.js";
 import { parseResumeWithSlm } from "./resume-parser.js";
 
 export function buildSlmRouterApp(): FastifyInstance {
@@ -102,43 +103,14 @@ export function buildSlmRouterApp(): FastifyInstance {
     return result;
   });
 
-  app.post<{
-    Body: {
-      roleName?: string;
-      company?: string;
-      jdSummary?: string;
-      resumeFileName?: string;
-      candidateName?: string;
-    };
-  }>("/generate-email", async (req, reply) => {
-    const {
-      roleName,
-      company,
-      jdSummary,
-      resumeFileName,
-      candidateName = "Om Maurya",
-    } = req.body || {};
-    if (!roleName || !company) {
+  app.post<{ Body: EmailDraftRequest }>("/generate-email", async (req, reply) => {
+    const body = req.body || {};
+    if (!body.roleName || !body.company) {
       return reply
         .code(400)
         .send({ error: "roleName and company are required" });
     }
-
-    const subject = `Application: ${roleName} — ${candidateName}`;
-    const body = `Hi ${company} Team,
-
-I noticed your opening for the ${roleName} position${jdSummary ? ` (${jdSummary.slice(0, 110)})` : ""} and wanted to apply directly.
-
-I have attached my dedicated role resume (${resumeFileName || "Resume.pdf"}) aligned with this track. I would welcome a quick conversation on how I can contribute immediately.
-
-Best regards,
-${candidateName}`;
-
-    return {
-      subject,
-      body,
-      engineUsed: "slm-template-synthesizer",
-    };
+    return await generateTailoredOutreachEmail(body);
   });
 
   app.post<{

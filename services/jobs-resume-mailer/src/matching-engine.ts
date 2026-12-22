@@ -91,9 +91,16 @@ function checkEligibilityHardGate(
     };
   }
   const rolePrefExp = (role.preferredExperience || "0-2 yrs").toLowerCase();
-  const isFresherRole = /fresher|0-1|0-2|intern/i.test(rolePrefExp);
+  const isFresherRole = /fresher|0-1|0-2|intern/i.test(rolePrefExp) || roleType === "internship";
+  const SENIOR_TITLE_RE = /\b(senior|sr\.?|staff|principal|lead|manager|director|vp|head of|architect)\b/i;
+  if (isFresherRole && SENIOR_TITLE_RE.test(titleLower) && !SENIOR_TITLE_RE.test(role.roleName)) {
+    return {
+      eligible: false,
+      reason: `Rejected: senior/staff title "${job.title}" excluded for ${role.preferredExperience || "fresher/intern"} role.`,
+    };
+  }
   const expYearMatch = jobHay.match(/\b(\d+)\+?\s*(?:to\s*\d+\s*)?years?\s+(?:of\s+)?experience\b/i);
-  if (isFresherRole && expYearMatch && Number(expYearMatch[1]) >= 4) {
+  if (isFresherRole && expYearMatch && Number(expYearMatch[1]) >= 3) {
     return {
       eligible: false,
       reason: `Rejected: requires ${expYearMatch[1]}+ years experience vs candidate profile (${role.preferredExperience}).`,

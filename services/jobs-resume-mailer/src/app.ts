@@ -1376,14 +1376,29 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         );
       }
 
+      const verifiedProfile = raw.matchedRole.parsedProfile;
       const draft = await generateEmailWithSlm({
         roleName: raw.role,
+        targetRoleName: raw.matchedRole.roleName,
         company: raw.company,
+        recruiterName: raw.contactName,
+        opportunityType: raw.opportunityType,
+        location: raw.location,
+        techStack: raw.techStack,
         jdSummary: raw.jdSummary,
         resumeFileName: raw.matchedRole.resumeFileName,
+        candidateName: verifiedProfile?.candidateName || "Om Maurya",
+        verifiedSkills:
+          verifiedProfile?.skills && verifiedProfile.skills.length > 0
+            ? verifiedProfile.skills
+            : raw.matchedRole.keywords,
+        verifiedProjects: verifiedProfile?.projects || [],
+        education: verifiedProfile?.education || [],
+        githubUrl: verifiedProfile?.githubUrl || "",
+        linkedinUrl: verifiedProfile?.linkedinUrl || "",
+        portfolioUrl: verifiedProfile?.portfolioUrl || "",
       });
 
-      const verifiedProfile = raw.matchedRole.parsedProfile;
       const featuredProjects =
         verifiedProfile && verifiedProfile.projects.length > 0
           ? verifiedProfile.projects.slice(0, 2).map((p) => ({

@@ -7,9 +7,21 @@ import type { OpportunityRecord } from "./store.js";
 
 export async function generateEmailWithSlm(params: {
   roleName: string;
+  targetRoleName?: string;
   company: string;
+  recruiterName?: string;
+  opportunityType?: "internship" | "fulltime";
+  location?: string;
+  techStack?: string[];
   jdSummary: string;
   resumeFileName: string;
+  candidateName?: string;
+  verifiedSkills?: string[];
+  verifiedProjects?: { name: string; summary: string; tech?: string[] }[];
+  education?: string[];
+  githubUrl?: string;
+  linkedinUrl?: string;
+  portfolioUrl?: string;
 }): Promise<{ subject: string; body: string }> {
   try {
     const slmBase = JOBS_CONFIG.slmRouterUrl.endsWith("/")
@@ -22,6 +34,7 @@ export async function generateEmailWithSlm(params: {
         "x-internal-secret": JOBS_CONFIG.internalSecret,
       },
       body: JSON.stringify(params),
+      signal: AbortSignal.timeout(4500),
     });
     if (res.ok) {
       const data = (await res.json()) as { subject?: string; body?: string };
@@ -32,9 +45,24 @@ export async function generateEmailWithSlm(params: {
   } catch {
     // Fallback if SLM router unreachable
   }
+  const safeName = params.candidateName || "Om Maurya";
+  const greeting = params.recruiterName?.trim()
+    ? `Hi ${params.recruiterName.trim()},`
+    : `Hi ${params.company} Hiring Team,`;
+  const skillsLine =
+    params.verifiedSkills && params.verifiedSkills.length > 0
+      ? `\n\nCore Skills: ${params.verifiedSkills.slice(0, 6).join(", ")}`
+      : "";
+  const projLines =
+    params.verifiedProjects && params.verifiedProjects.length > 0
+      ? `\n\nKey Projects:\n${params.verifiedProjects
+          .slice(0, 2)
+          .map((p) => `- ${p.name}${p.summary ? `: ${p.summary.slice(0, 120)}` : ""}`)
+          .join("\n")}`
+      : "";
   return {
-    subject: `Application: ${params.roleName}`,
-    body: `Hi ${params.company} Team,\n\nI found your opening for ${params.roleName} (${params.jdSummary.slice(0, 100)}) and attached my dedicated resume (${params.resumeFileName}).\n\nBest regards`,
+    subject: `Application for ${params.roleName} — ${safeName}`,
+    body: `${greeting}\n\nI am writing to apply for the ${params.roleName} position at ${params.company}.${skillsLine}${projLines}\n\nI have attached my dedicated resume (${params.resumeFileName}) for your review.\n\nBest regards,\n${safeName}`,
   };
 }
 
