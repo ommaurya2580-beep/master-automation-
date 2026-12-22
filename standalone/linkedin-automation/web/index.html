@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LinkedIn Auto Copilot (Standalone)</title>
+    <style>
+      :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#f3f4f6; --muted:#9ca3af; --accent:#2563eb; --ok:#10b981; --warn:#f59e0b; }
+      * { box-sizing: border-box; }
+      body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
+      header { display:flex; justify-content:space-between; align-items:center; padding:14px 24px; border-bottom:1px solid var(--border); background:#0f172a; }
+      .wrap { max-width: 1120px; margin: 24px auto; padding: 0 16px; }
+      .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:16px; }
+      .grid2 { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; }
+      h1 { font-size:18px; margin:0; }
+      h2 { font-size:15px; margin:0 0 12px; }
+      label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+      input, select, textarea { width:100%; padding:8px 10px; border-radius:6px; border:1px solid #374151; background:#0f172a; color:var(--text); font-size:13px; margin-bottom:10px; }
+      button { padding:8px 14px; border-radius:6px; border:0; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:13px; }
+      button.sec { background:#374151; }
+      .tabs { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
+      .tab { background:#1f2937; color:var(--muted); }
+      .tab.active { background:var(--accent); color:#fff; }
+      .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; background:#1e293b; color:#93c5fd; }
+      .badge.ok { background:#064e3b; color:#6ee7b7; }
+      table { width:100%; border-collapse:collapse; font-size:13px; }
+      th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+      .hidden { display:none; }
+      .muted { color:var(--muted); font-size:12px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>LinkedIn Auto Copilot <span class="badge">100% Isolated</span></h1>
+        <div class="muted">Separate server, separate DB, Chrome Extension session bridge</div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <input id="apiBaseInput" style="width:220px; margin:0;" value="http://localhost:8100" />
+        <button id="logoutBtn" class="sec hidden">Logout</button>
+      </div>
+    </header>
+
+    <div class="wrap">
+      <div id="authCard" class="card" style="max-width:440px; margin:40px auto;">
+        <h2>Sign In / Create Standalone Account</h2>
+        <label>Email</label>
+        <input id="authEmail" type="email" placeholder="you@example.com" />
+        <label>Password (min 6 chars)</label>
+        <input id="authPass" type="password" placeholder="••••••" />
+        <div style="display:flex; gap:8px;">
+          <button id="loginBtn">Sign In</button>
+          <button id="registerBtn" class="sec">Create Account</button>
+        </div>
+        <div id="authMsg" class="muted" style="margin-top:8px;"></div>
+      </div>
+
+      <div id="appShell" class="hidden">
+        <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+          <div>
+            <strong id="userEmailLabel"></strong>
+            <span id="extStatusBadge" class="badge">DISCONNECTED</span>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button id="genPairingBtn">Generate Extension Pairing Token</button>
+            <code id="pairingCodeBox" style="font-size:12px; color:#6ee7b7;"></code>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab active" data-tab="schedules">Schedules &amp; Roles</button>
+          <button class="tab" data-tab="profile">Profile &amp; Resumes</button>
+          <button class="tab" data-tab="answers">Answer Memory</button>
+          <button class="tab" data-tab="jobs">Discovered Jobs (<span id="jobsCount">0</span>)</button>
+          <button class="tab" data-tab="apps">Applications (<span id="appsCount">0</span>)</button>
+        </div>
+
+        <section id="tab-schedules" class="card">
+          <h2>Add LinkedIn Search &amp; Apply Schedule</h2>
+          <div class="grid2">
+            <div><label>Schedule Name</label><input id="schName" placeholder="Backend &amp; AI Internships" /></div>
+            <div><label>Role Keywords (comma-separated)</label><input id="schRoles" placeholder="Backend Developer Intern, AI Engineer Intern" /></div>
+            <div><label>Locations (comma-separated)</label><input id="schLocs" placeholder="Noida, Delhi NCR, Remote" /></div>
+            <div><label>Schedule Times IST (comma-separated HH:MM)</label><input id="schTimes" value="10:00, 18:00" /></div>
+            <div><label>Daily Apply Limit (max 25)</label><input id="schLimit" type="number" value="15" /></div>
+            <div>
+              <label>Execution Mode</label>
+              <select id="schMode">
+                <option value="ASSISTED">ASSISTED (Pre-fill + 1-click review)</option>
+                <option value="AUTO">AUTO (Guardrailed auto-submit)</option>
+                <option value="PAUSED">PAUSED</option>
+              </select>
+            </div>
+          </div>
+          <button id="saveScheduleBtn">Save Schedule</button>
+          <div id="schedulesList" style="margin-top:16px;"></div>
+        </section>
+
+        <section id="tab-profile" class="card hidden">
+          <h2>Verified Candidate Profile</h2>
+          <div class="grid2">
+            <div><label>Full Name</label><input id="profName" /></div>
+            <div><label>Email</label><input id="profEmail" /></div>
+            <div><label>Phone</label><input id="profPhone" /></div>
+            <div><label>Current City</label><input id="profCity" /></div>
+            <div><label>LinkedIn URL</label><input id="profLinkedin" /></div>
+            <div><label>GitHub URL</label><input id="profGithub" /></div>
+            <div><label>College</label><input id="profCollege" /></div>
+            <div><label>Graduation Year</label><input id="profGradYear" type="number" /></div>
+            <div><label>CGPA</label><input id="profCgpa" /></div>
+            <div><label>Notice Period (days)</label><input id="profNotice" type="number" value="0" /></div>
+          </div>
+          <label>Verified Skills (comma-separated)</label>
+          <input id="profSkills" placeholder="Node.js, TypeScript, Python, PostgreSQL, React" />
+          <button id="saveProfileBtn">Save Profile</button>
+
+          <hr style="border-color:var(--border); margin:20px 0;" />
+          <h2>Role-to-Resume Mapping</h2>
+          <div class="grid2">
+            <div><label>Target Role Label</label><input id="resRole" placeholder="Backend Developer" /></div>
+            <div><label>Resume PDF File Name</label><input id="resFile" placeholder="Backend_Resume.pdf" /></div>
+            <div><label>Keywords (comma-separated)</label><input id="resKeywords" placeholder="Node.js, Express, Fastify, PostgreSQL" /></div>
+          </div>
+          <button id="addResumeBtn">Add Resume Mapping</button>
+          <div id="resumesList" style="margin-top:12px;"></div>
+        </section>
+
+        <section id="tab-answers" class="card hidden">
+          <h2>Answer Memory Vault (Zero Hallucination)</h2>
+          <div class="grid2">
+            <div><label>Question Pattern</label><input id="ansPattern" placeholder="comfortable commuting" /></div>
+            <div><label>Verified Answer</label><input id="ansValue" placeholder="Yes" /></div>
+          </div>
+          <button id="addAnswerBtn">Save Answer</button>
+          <div id="answersList" style="margin-top:12px;"></div>
+        </section>
+
+        <section id="tab-jobs" class="card hidden">
+          <h2>Discovered Jobs Queue (Deduplicated by LinkedIn Job ID)</h2>
+          <div id="jobsTableWrap"></div>
+        </section>
+
+        <section id="tab-apps" class="card hidden">
+          <h2>Applications History</h2>
+          <div id="appsTableWrap"></div>
+        </section>
+      </div>
+    </div>
+    <script src="config.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

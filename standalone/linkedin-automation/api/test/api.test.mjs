@@ -1,0 +1,209 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StandaloneLinkedInStore } from "../dist/store.js";
+import { buildLinkedInApp } from "../dist/app.js";
+
+test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume matching, fill-plan, and apply report", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "li-auto-test-"));
+  const store = new StandaloneLinkedInStore({
+    databaseUrl: "",
+    dataFilePath: path.join(tmpDir, "store.json"),
+  });
+  await store.init();
+  const app = await buildLinkedInApp(store);
+
+  try {
+    // 1. Health
+    const health = await app.inject({ method: "GET", url: "/health" });
+    assert.equal(health.statusCode, 200);
+    assert.equal(health.json().isolated, true);
+
+    // 2. Register
+    const reg = await app.inject({
+      method: "POST",
+      url: "/api/auth/register",
+      payload: { email: "om@example.com", password: "password123", name: "Om Maurya" },
+    });
+    assert.equal(reg.statusCode, 201);
+    const jwt = reg.json().token;
+    assert.ok(jwt);
+
+    // 3. Pairing token
+    const pairCreate = await app.inject({
+      method: "POST",
+      url: "/api/pairing/create",
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    assert.equal(pairCreate.statusCode, 200);
+    const pairingToken = pairCreate.json().pairingToken;
+    assert.ok(pairingToken.startsWith("li_pair_"));
+
+    const pairVerify = await app.inject({
+      method: "POST",
+      url: "/api/pairing/verify",
+      headers: { "x-pairing-token": pairingToken },
+    });
+    assert.equal(pairVerify.statusCode, 200);
+    assert.equal(pairVerify.json().connected, true);
+
+    // 4. Profile, Resumes, Answer Memory
+    await app.inject({
+      method: "PUT",
+      url: "/api/profile",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        fullName: "Om Maurya",
+        email: "om@example.com",
+        phone: "9876543210",
+        currentCity: "Noida",
+        skills: ["Node.js", "TypeScript", "PostgreSQL", "Python", "PyTorch"],
+        noticePeriodDays: 0,
+      },
+    });
+
+    await app.inject({
+      method: "POST",
+      url: "/api/resumes",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        roleLabel: "Backend Developer Intern",
+        fileName: "Backend_Resume.pdf",
+        keywords: ["Node.js", "TypeScript", "PostgreSQL", "Fastify"],
+        isDefault: true,
+      },
+    });
+
+    await app.inject({
+      method: "POST",
+      url: "/api/resumes",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        roleLabel: "AI ML Intern",
+        fileName: "AIML_Resume.pdf",
+        keywords: ["Python", "PyTorch", "Machine Learning"],
+      },
+    });
+
+    await app.inject({
+      method: "POST",
+      url: "/api/answers",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        questionPattern: "commuting to Noida",
+        answerValue: "Yes",
+      },
+    });
+
+    // 5. Schedule
+    const sch = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        name: "Backend & AI Internships",
+        roleKeywords: ["Backend Developer Intern", "AI Intern"],
+        locations: ["Noida", "Remote"],
+        dailyApplyLimit: 10,
+        mode: "ASSISTED",
+      },
+    });
+    assert.equal(sch.statusCode, 201);
+    const scheduleId = sch.json().schedule.id;
+
+    // 6. Job Ingest + Deduplication + Role-Resume Selection
+    const ingest = await app.inject({
+      method: "POST",
+      url: "/api/jobs/ingest",
+      headers: { "x-pairing-token": pairingToken },
+      payload: {
+        scheduleId,
+        jobs: [
+          {
+            linkedinJobId: "400111222",
+            title: "Backend Developer Intern",
+            company: "Acme Tech",
+            location: "Noida",
+            applyType: "EASY_APPLY",
+            jobUrl: "https://www.linkedin.com/jobs/view/400111222/",
+            description: "Looking for Node.js, TypeScript and PostgreSQL intern.",
+          },
+          {
+            linkedinJobId: "400111222",
+            title: "Backend Developer Intern",
+            company: "Acme Tech",
+            location: "Noida",
+            applyType: "EASY_APPLY",
+            jobUrl: "https://www.linkedin.com/jobs/view/400111222/",
+          },
+          {
+            linkedinJobId: "400333444",
+            title: "AI ML Intern",
+            company: "Neural Labs",
+            location: "Remote",
+            applyType: "EXTERNAL",
+            jobUrl: "https://www.linkedin.com/jobs/view/400333444/",
+            description: "Python and PyTorch machine learning internship.",
+          },
+        ],
+      },
+    });
+    assert.equal(ingest.statusCode, 200);
+    assert.equal(ingest.json().insertedCount, 2);
+    assert.equal(ingest.json().duplicateCount, 1);
+
+    const backendJob = ingest.json().jobs.find((j) => j.linkedinJobId === "400111222");
+    const aiJob = ingest.json().jobs.find((j) => j.linkedinJobId === "400333444");
+    assert.equal(backendJob.matchedResumeName, "Backend_Resume.pdf");
+    assert.equal(aiJob.matchedResumeName, "AIML_Resume.pdf");
+
+    // 7. Fill-plan (zero hallucination on unknown fields)
+    const fill = await app.inject({
+      method: "POST",
+      url: "/api/extension/fill-plan",
+      headers: { "x-pairing-token": pairingToken },
+      payload: {
+        jobId: backendJob.id,
+        fields: [
+          { key: "email", label: "Email address", type: "text", required: true },
+          { key: "commute", label: "Are you comfortable commuting to Noida?", type: "radio", required: true },
+          { key: "stipend", label: "Expected monthly stipend in INR?", type: "number", required: true },
+        ],
+      },
+    });
+    assert.equal(fill.statusCode, 200);
+    assert.equal(fill.json().filled.email, "om@example.com");
+    assert.equal(fill.json().filled.commute, "Yes");
+    assert.deepEqual(fill.json().missing, ["Expected monthly stipend in INR?"]);
+    assert.equal(fill.json().readyToSubmit, false);
+
+    // 8. Report Applied & check quota
+    const rep = await app.inject({
+      method: "POST",
+      url: "/api/extension/report",
+      headers: { "x-pairing-token": pairingToken },
+      payload: {
+        jobId: backendJob.id,
+        status: "APPLIED",
+        filledAnswers: { email: "om@example.com", commute: "Yes" },
+      },
+    });
+    assert.equal(rep.statusCode, 200);
+    assert.equal(rep.json().ok, true);
+
+    const due = await app.inject({
+      method: "GET",
+      url: "/api/extension/due-tasks?force=1",
+      headers: { "x-pairing-token": pairingToken },
+    });
+    assert.equal(due.statusCode, 200);
+    assert.equal(due.json().todayApplied, 1);
+    assert.equal(due.json().remainingQuota, 9);
+  } finally {
+    await app.close();
+    await store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
