@@ -47,10 +47,103 @@ interface CopilotProfile {
   linkedinUrl: string;
   githubUrl: string;
   college: string;
+  degree?: string;
+  branch?: string;
   graduationYear: number | null;
   cgpa: string;
   skills: string[];
   noticePeriodDays: number;
+}
+
+function extractStructuredEducationFromProfile(
+  education: string[],
+  rawSummary: string,
+  roleLocations: string[]
+): {
+  college: string;
+  degree: string;
+  branch: string;
+  graduationYear: number | null;
+  cgpa: string;
+  currentCity: string;
+} {
+  const joined = [...education, rawSummary].join(" · ");
+
+  const instLine =
+    education.find((l) => /university|institute|college|academy|iit|nit|iiit/i.test(l)) ||
+    education[0] ||
+    "";
+  const college = instLine
+    .replace(/\b(20\d{2}\s*[-–]\s*20\d{2}|20\d{2}|cgpa.*|gpa.*)\b/gi, "")
+    .replace(/[|·]+$/, "")
+    .trim();
+
+  let degree = "";
+  if (/\b(b\.?\s*tech|b\.?\s*e\.?|bachelor\s+of\s+(technology|engineering))\b/i.test(joined)) {
+    degree = "B.Tech/BE";
+  } else if (/\b(m\.?\s*tech|m\.?\s*e\.?|master\s+of\s+(technology|engineering))\b/i.test(joined)) {
+    degree = "M.Tech";
+  } else if (/\bm\.?\s*c\.?a\b/i.test(joined)) {
+    degree = "MCA";
+  } else if (/\bb\.?\s*c\.?a\b/i.test(joined)) {
+    degree = "BCA";
+  } else if (/\bb\.?\s*sc\b/i.test(joined)) {
+    degree = "B.Sc";
+  }
+
+  let branch = "";
+  if (/artificial\s+intelligence.*machine\s+learning|\bai\s*&?\s*ml\b|\baiml\b/i.test(joined)) {
+    branch = "Artificial Intelligence & Machine Learning";
+  } else if (/computer\s+science|\bcse\b|\bc\.?\s*s\.?\s*e\b/i.test(joined)) {
+    branch = "Computer Science and Engineering";
+  } else if (/information\s+technology|\bit\b/i.test(joined)) {
+    branch = "Information Technology";
+  } else if (/data\s+science/i.test(joined)) {
+    branch = "Data Science";
+  } else if (/electronics.*communication|\bece\b/i.test(joined)) {
+    branch = "Electronics and Communication Engineering";
+  }
+
+  const years = Array.from(joined.matchAll(/\b(202[4-9]|203[0-2])\b/g)).map((m) =>
+    Number(m[1])
+  );
+  const graduationYear = years.length > 0 ? Math.max(...years) : null;
+
+  const cgpaMatch = joined.match(/\b(?:cgpa|gpa)\s*[:\-]?\s*([5-9](?:\.\d{1,2})?|10(?:\.0+)?)/i);
+  const pctMatch = !cgpaMatch ? joined.match(/\b(\d{2}(?:\.\d+)?)\s*%/) : null;
+  const cgpa = cgpaMatch ? cgpaMatch[1] : pctMatch ? `${pctMatch[1]}%` : "";
+
+  const knownCities = [
+    "Greater Noida",
+    "Noida",
+    "Ghaziabad",
+    "New Delhi",
+    "Delhi",
+    "Gurugram",
+    "Gurgaon",
+    "Faridabad",
+    "Bengaluru",
+    "Bangalore",
+    "Pune",
+    "Hyderabad",
+    "Mumbai",
+    "Chennai",
+    "Lucknow",
+    "Kanpur",
+    "Jaipur",
+    "Kolkata",
+  ];
+  const citySource = `${joined} ${roleLocations.join(" ")}`.toLowerCase();
+  const matchedCity = knownCities.find((c) => citySource.includes(c.toLowerCase())) || "";
+
+  return {
+    college,
+    degree,
+    branch,
+    graduationYear,
+    cgpa,
+    currentCity: matchedCity,
+  };
 }
 
 interface CopilotResume {
@@ -167,9 +260,15 @@ export default function ApplyCopilotPage() {
   const [schLimit, setSchLimit] = useState(15);
   const [schMode, setSchMode] = useState<"AUTO" | "ASSISTED" | "PAUSED">("AUTO");
 
-  // Answer Memory form
+  // Answer Memory form & extracted education overrides
   const [ansPattern, setAnsPattern] = useState("");
   const [ansValue, setAnsValue] = useState("");
+  const [eduDegree, setEduDegree] = useState("");
+  const [eduBranch, setEduBranch] = useState("");
+  const [eduGradYear, setEduGradYear] = useState("");
+  const [eduCollege, setEduCollege] = useState("");
+  const [eduCgpa, setEduCgpa] = useState("");
+  const [eduCity, setEduCity] = useState("");
   const [noticeMsg, setNoticeMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [extBridgeStatus, setExtBridgeStatus] = useState<string>("");
@@ -259,12 +358,23 @@ export default function ApplyCopilotPage() {
       )
     );
 
+    const parsedEdu = extractStructuredEducationFromProfile(
+      primaryParsed?.education || [],
+      primaryParsed?.rawSummary || "",
+      locations
+    );
+
     return {
       profile: {
         fullName: primaryParsed?.candidateName || session?.name || "",
         email: primaryParsed?.email || session?.email || "",
         phone: primaryParsed?.phone || "",
-        college: primaryParsed?.education?.[0] || "",
+        college: parsedEdu.college || primaryParsed?.education?.[0] || "",
+        degree: parsedEdu.degree,
+        branch: parsedEdu.branch,
+        graduationYear: parsedEdu.graduationYear,
+        cgpa: parsedEdu.cgpa,
+        currentCity: parsedEdu.currentCity,
         githubUrl: primaryParsed?.githubUrl || "",
         linkedinUrl: primaryParsed?.linkedinUrl || "",
         portfolioUrl: primaryParsed?.portfolioUrl || "",
@@ -291,6 +401,16 @@ export default function ApplyCopilotPage() {
         ]);
         setUser(me);
         setProfile(profRes.profile || null);
+        if (profRes.profile) {
+          setEduDegree((prev) => prev || profRes.profile?.degree || "");
+          setEduBranch((prev) => prev || profRes.profile?.branch || "");
+          setEduGradYear((prev) =>
+            prev || (profRes.profile?.graduationYear ? String(profRes.profile.graduationYear) : "")
+          );
+          setEduCollege((prev) => prev || profRes.profile?.college || "");
+          setEduCgpa((prev) => prev || profRes.profile?.cgpa || "");
+          setEduCity((prev) => prev || profRes.profile?.currentCity || "");
+        }
         setSyncedResumes(resRes.resumes || []);
         setAnswers(ansRes.answers || []);
         setSchedules(schRes.schedules || []);
@@ -586,6 +706,31 @@ export default function ApplyCopilotPage() {
       await hydrate(true);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save answer");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveExtractedBasics(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      await apiFetch("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          degree: eduDegree.trim(),
+          branch: eduBranch.trim(),
+          graduationYear: Number(eduGradYear) || null,
+          college: eduCollege.trim(),
+          cgpa: eduCgpa.trim(),
+          currentCity: eduCity.trim(),
+        }),
+      });
+      setNoticeMsg("Extracted basic & academic details saved for automatic form filling.");
+      await hydrate(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save extracted details");
     } finally {
       setBusy(false);
     }
@@ -1178,6 +1323,9 @@ export default function ApplyCopilotPage() {
                     <div><span className="text-muted">College:</span> <strong className="text-ink">{profile.college || "-"}</strong></div>
                     <div><span className="text-muted">GitHub:</span> <strong className="text-ink">{profile.githubUrl || "-"}</strong></div>
                     <div><span className="text-muted">LinkedIn:</span> <strong className="text-ink">{profile.linkedinUrl || "-"}</strong></div>
+                    <div><span className="text-muted">Degree:</span> <strong className="text-ink">{profile.degree || "-"}</strong></div>
+                    <div><span className="text-muted">Specialization:</span> <strong className="text-ink">{profile.branch || "-"}</strong></div>
+                    <div><span className="text-muted">Graduating Year:</span> <strong className="text-ink">{profile.graduationYear || "-"}</strong></div>
                     <div className="md:col-span-3">
                       <span className="text-muted">Verified Skills:</span>{" "}
                       <span className="font-mono text-[11px] text-ink">
@@ -1186,6 +1334,49 @@ export default function ApplyCopilotPage() {
                     </div>
                   </div>
                 ) : null}
+
+                <form
+                  onSubmit={(e) => void handleSaveExtractedBasics(e)}
+                  className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-line bg-subtle/40 p-4 md:grid-cols-3"
+                >
+                  <div className="md:col-span-3">
+                    <div className="text-[12px] font-semibold text-ink">
+                      Auto-Extracted Academic &amp; Form Basics (Used for Unstop Dropdowns &amp; Chips)
+                    </div>
+                    <p className="text-[11px] text-muted">
+                      Pulled from your Resume PDF — adjust once if needed (e.g. Course Specialization &amp; Graduating Year).
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Degree</label>
+                    <input value={eduDegree} onChange={(e) => setEduDegree(e.target.value)} placeholder="B.Tech/BE" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Course Specialization</label>
+                    <input value={eduBranch} onChange={(e) => setEduBranch(e.target.value)} placeholder="Computer Science and Engineering" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Graduating Year</label>
+                    <input value={eduGradYear} onChange={(e) => setEduGradYear(e.target.value)} placeholder="2027" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Institute / College</label>
+                    <input value={eduCollege} onChange={(e) => setEduCollege(e.target.value)} placeholder="Institute name" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">CGPA / Percentage</label>
+                    <input value={eduCgpa} onChange={(e) => setEduCgpa(e.target.value)} placeholder="8.5" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Current City</label>
+                    <input value={eduCity} onChange={(e) => setEduCity(e.target.value)} placeholder="Noida" className="w-full rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] text-ink" />
+                  </div>
+                  <div className="md:col-span-3">
+                    <button disabled={busy} type="submit" className="rounded-md bg-ink px-3.5 py-1.5 text-[11px] font-medium text-canvas hover:opacity-90 disabled:opacity-50">
+                      Save Academic Basics
+                    </button>
+                  </div>
+                </form>
 
                 <div className="mt-4 space-y-2">
                   <div className="text-[11px] font-medium uppercase tracking-wide text-muted">

@@ -291,7 +291,14 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
       url: "/api/sync-vault",
       headers: { authorization: `Bearer ${jwt}` },
       payload: {
-        profile: { fullName: "Om Maurya", skills: ["Node.js", "TypeScript", "React"] },
+        profile: {
+          fullName: "Om Maurya",
+          degree: "B.Tech/BE",
+          branch: "Computer Science and Engineering",
+          graduationYear: 2027,
+          college: "AKTU University",
+          skills: ["Node.js", "TypeScript", "React"],
+        },
         resumes: [
           { roleLabel: "Backend Developer Intern", fileName: "OM_MAURYA_RESUME_.pdf", keywords: ["Node.js", "TypeScript"] },
         ],
@@ -300,6 +307,28 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
     });
     assert.equal(syncRes.statusCode, 200);
     assert.equal(syncRes.json().resumesCount, 1);
+
+    // 11. Unstop custom fields map cleanly from extracted resume profile
+    const unstopFill = await app.inject({
+      method: "POST",
+      url: "/api/extension/fill-plan",
+      headers: { "x-pairing-token": pairingToken },
+      payload: {
+        jobId: backendJob.id,
+        fields: [
+          { key: "spec", label: "Course Specialization", type: "select", required: true },
+          { key: "grad", label: "Graduating Year", type: "radio", required: true },
+          { key: "dur", label: "Course Duration", type: "radio", required: true },
+          { key: "inst", label: "Institute Name", type: "text", required: true },
+        ],
+      },
+    });
+    assert.equal(unstopFill.statusCode, 200);
+    assert.equal(unstopFill.json().readyToSubmit, true);
+    assert.equal(unstopFill.json().filled.spec, "Computer Science and Engineering");
+    assert.equal(unstopFill.json().filled.grad, "2027");
+    assert.equal(unstopFill.json().filled.dur, "4 Years");
+    assert.equal(unstopFill.json().filled.inst, "AKTU University");
   } finally {
     await app.close();
     await store.close();

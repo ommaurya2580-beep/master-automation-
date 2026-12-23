@@ -242,7 +242,7 @@ export function mapFormFieldsFromVerifiedData(params: {
         matched = p.email;
       } else if (/phone|mobile|contact/i.test(field.label) && p.phone) {
         matched = p.phone;
-      } else if (/city|location/i.test(field.label) && p.currentCity) {
+      } else if (/city|current\s*location|location/i.test(field.label) && p.currentCity) {
         matched = p.currentCity;
       } else if (/linkedin/i.test(field.label) && p.linkedinUrl) {
         matched = p.linkedinUrl;
@@ -250,16 +250,22 @@ export function mapFormFieldsFromVerifiedData(params: {
         matched = p.githubUrl;
       } else if (/portfolio|website/i.test(field.label) && p.portfolioUrl) {
         matched = p.portfolioUrl;
-      } else if (/college|university|school/i.test(field.label) && p.college) {
+      } else if (/college|university|school|institute/i.test(field.label) && p.college) {
         matched = p.college;
-      } else if (/degree/i.test(field.label) && p.degree) {
-        matched = p.degree;
-      } else if (/branch|major|discipline/i.test(field.label) && p.branch) {
+      } else if (/course\s*duration|duration/i.test(field.label) && p.degree) {
+        if (/b\.?tech|b\.?e\b|bachelor.*(tech|eng)/i.test(p.degree)) matched = "4 Years";
+        else if (/b\.?c\.?a|b\.?sc|b\.?com|b\.?a\b/i.test(p.degree)) matched = "3 Years";
+        else if (/m\.?tech|m\.?c\.?a|m\.?sc|mba/i.test(p.degree)) matched = "2 Years";
+      } else if (/specialization|branch|major|discipline|stream/i.test(field.label) && p.branch) {
         matched = p.branch;
-      } else if (/graduation|passing\s*year/i.test(field.label) && p.graduationYear) {
+      } else if (/degree|qualification|\bcourse\b/i.test(field.label) && p.degree) {
+        matched = p.degree;
+      } else if (/graduat|passing\s*year|passout\s*year|batch/i.test(field.label) && p.graduationYear) {
         matched = String(p.graduationYear);
-      } else if (/cgpa|gpa|percentage/i.test(field.label) && p.cgpa) {
+      } else if (/cgpa|gpa|percentage|marks/i.test(field.label) && p.cgpa) {
         matched = p.cgpa;
+      } else if (/skills?/i.test(field.label) && p.skills.length > 0) {
+        matched = p.skills.slice(0, 6).join(", ");
       } else if (/notice\s*period/i.test(field.label)) {
         matched = String(p.noticePeriodDays);
       } else if (/years?.*experience|experience.*years?/i.test(field.label)) {

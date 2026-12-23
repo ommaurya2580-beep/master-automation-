@@ -9,7 +9,7 @@ window.addEventListener("message", (event) => {
         {
           source: "cadence-copilot-ext",
           type: "EXTENSION_PONG",
-          version: "1.5.0",
+          version: "1.6.0",
           paired: Boolean(cfg?.pairingToken),
           paused: Boolean(cfg?.paused),
           lastStatus: cfg?.lastStatus || "",
