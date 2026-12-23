@@ -18,6 +18,8 @@ import {
   WorkMode,
 } from "./types";
 
+const DEFAULT_PROD_GATEWAY_URL = "https://cadence-gateway.onrender.com";
+
 function getGatewayUrl(): string {
   if (process.env.NEXT_PUBLIC_GATEWAY_URL) {
     return process.env.NEXT_PUBLIC_GATEWAY_URL.replace(/\/+$/, "");
@@ -27,7 +29,7 @@ function getGatewayUrl(): string {
     window.location.hostname !== "localhost" &&
     window.location.hostname !== "127.0.0.1"
   ) {
-    return "";
+    return DEFAULT_PROD_GATEWAY_URL;
   }
   return "http://localhost:8000";
 }
