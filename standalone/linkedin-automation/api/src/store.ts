@@ -533,13 +533,13 @@ export class StandaloneLinkedInStore {
         `INSERT INTO li_jobs (
           id, user_id, platform, linkedin_job_id, schedule_id, title, company, location, work_mode,
           apply_type, job_url, description, match_score, matched_resume_id, matched_resume_name,
-          status, missing_questions, discovered_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)`,
+          status, missing_questions, closes_at, discovered_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19)`,
         [
           rec.id, rec.userId, rec.platform, rec.linkedinJobId, rec.scheduleId, rec.title, rec.company,
           rec.location, rec.workMode, rec.applyType, rec.jobUrl, rec.description,
           rec.matchScore, rec.matchedResumeId, rec.matchedResumeName, rec.status,
-          JSON.stringify(rec.missingQuestions), rec.discoveredAt,
+          JSON.stringify(rec.missingQuestions), rec.closesAt || "", rec.discoveredAt,
         ]
       );
       return { job: rec, inserted: true };
@@ -803,6 +803,7 @@ export class StandaloneLinkedInStore {
       matchedResumeName: r.matched_resume_name ? String(r.matched_resume_name) : null,
       status: String(r.status || "DISCOVERED") as DiscoveredJobRecord["status"],
       missingQuestions: Array.isArray(r.missing_questions) ? (r.missing_questions as string[]) : [],
+      closesAt: r.closes_at ? String(r.closes_at) : "",
       discoveredAt: new Date(String(r.discovered_at)).toISOString(),
     };
   }

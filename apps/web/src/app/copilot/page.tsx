@@ -93,6 +93,7 @@ interface CopilotJob {
   matchedResumeName: string | null;
   status: string;
   missingQuestions: string[];
+  closesAt?: string;
 }
 
 interface CopilotApplication {
@@ -172,9 +173,10 @@ export default function ApplyCopilotPage() {
   const [noticeMsg, setNoticeMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [extBridgeStatus, setExtBridgeStatus] = useState<string>("");
-  const [extBridgeConnected, setExtBridgeConnected] = useState(false);
+  const [renderNowMs, setRenderNowMs] = useState<number>(() => Date.now());
 
   const hasSyncedInitialRef = useRef(false);
+  const extBridgeConnectedRef = useRef(false);
 
   const apiFetch = useCallback(
     async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -295,6 +297,7 @@ export default function ApplyCopilotPage() {
         setJobs(jobRes.jobs || []);
         setTodayApplied(jobRes.todayApplied || 0);
         setApplications(appRes.applications || []);
+        setRenderNowMs(Date.now());
       } catch (err) {
         if (!silent) {
           setErrorMsg(err instanceof Error ? err.message : "Failed to load Copilot workspace");
@@ -352,7 +355,7 @@ export default function ApplyCopilotPage() {
         lastStatus?: string;
       };
       if (!d || d.source !== "cadence-copilot-ext") return;
-      setExtBridgeConnected(true);
+      extBridgeConnectedRef.current = true;
       if (d.type === "EXTENSION_PONG" && d.lastStatus) {
         setExtBridgeStatus(d.lastStatus);
       } else if (d.type === "RUN_RESULT" && d.message) {
@@ -515,18 +518,20 @@ export default function ApplyCopilotPage() {
     );
     setNoticeMsg(
       jobId
-        ? "Auto-Applying selected job via Chrome Extension (1 background tab)..."
+        ? "Auto-Applying selected job silently in minimized helper window (zero tabs in main Chrome)..."
         : batchCount > 1
-        ? `Running sequential Auto-Apply batch (up to ${batchCount} jobs, 1 tab at a time)...`
-        : "Auto-Applying next queued job via Chrome Extension (1 tab)..."
+        ? `Running sequential Auto-Apply batch (up to ${batchCount} open jobs, zero tabs in main Chrome)...`
+        : "Auto-Applying next open job silently in minimized helper window..."
     );
-    if (!extBridgeConnected) {
-      setErrorMsg(
-        "Chrome Extension bridge not detected on this page — open chrome://extensions and click Reload (↻) on LinkedIn + Unstop Auto Copilot (v1.4.0)."
-      );
-      setRunningApply(false);
-      return;
-    }
+    window.postMessage({ source: "cadence-copilot-web", type: "PING_EXTENSION" }, "*");
+    setTimeout(() => {
+      if (!extBridgeConnectedRef.current) {
+        setErrorMsg(
+          "Chrome Extension bridge not detected — open chrome://extensions and click Reload (↻) on LinkedIn + Unstop Auto Copilot (v1.5.0), then refresh this page."
+        );
+        setRunningApply(false);
+      }
+    }, 800);
     setTimeout(() => setRunningApply(false), Math.min(25_000, batchCount * 6000));
   }
 
@@ -649,17 +654,25 @@ export default function ApplyCopilotPage() {
   const autoApplyQueue = useMemo(() => {
     return jobs.filter((j) => {
       if (platformFilter !== "ALL" && j.platform !== platformFilter) return false;
+      if (j.closesAt) {
+        const ms = Date.parse(j.closesAt);
+        if (Number.isFinite(ms) && ms <= renderNowMs) return false;
+      }
       return j.status === "MATCHED" || j.status === "DISCOVERED" || j.status === "FORM_FILLED_READY";
     });
-  }, [jobs, platformFilter]);
+  }, [jobs, platformFilter, renderNowMs]);
 
   // Bucket 2: Separate list for jobs needing custom answers / external portal / login
   const needsExtraDetailsList = useMemo(() => {
     return jobs.filter((j) => {
       if (platformFilter !== "ALL" && j.platform !== platformFilter) return false;
+      if (j.closesAt) {
+        const ms = Date.parse(j.closesAt);
+        if (Number.isFinite(ms) && ms <= renderNowMs) return false;
+      }
       return j.status === "NEEDS_USER_INPUT" || j.status === "PAUSED_CAPTCHA";
     });
-  }, [jobs, platformFilter]);
+  }, [jobs, platformFilter, renderNowMs]);
 
   return (
     <div className="space-y-6">
@@ -933,8 +946,15 @@ export default function ApplyCopilotPage() {
                               {j.title}
                               <ExternalLink className="h-3 w-3 shrink-0" />
                             </a>
-                            {j.location ? (
-                              <div className="text-[10px] text-muted">{j.location}</div>
+                            {(j.location || j.closesAt) ? (
+                              <div className="text-[10px] text-muted">
+                                {j.location}
+                                {j.closesAt
+                                  ? `${j.location ? " · " : ""}Open until ${new Date(
+                                      j.closesAt
+                                    ).toLocaleDateString()}`
+                                  : ""}
+                              </div>
                             ) : null}
                           </td>
                           <td className="py-2.5 pr-3 text-muted">{j.company}</td>

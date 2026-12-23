@@ -103,6 +103,7 @@ export interface DiscoveredJobRecord {
   matchedResumeName: string | null;
   status: JobStatus;
   missingQuestions: string[];
+  closesAt?: string;
   discoveredAt: string;
 }
 

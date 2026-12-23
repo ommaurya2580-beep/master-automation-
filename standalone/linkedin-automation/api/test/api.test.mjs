@@ -272,6 +272,14 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
             jobUrl: "https://unstop.com/internships/backend-developer-intern-998878",
             description: "Node.js TypeScript internship",
           },
+          {
+            linkedinJobId: "998899",
+            platform: "UNSTOP",
+            title: "Web Development Intern",
+            company: "Expired Co",
+            jobUrl: "https://unstop.com/internships/web-998899",
+            closesAt: "2020-01-01T00:00:00Z",
+          },
         ],
       },
     });

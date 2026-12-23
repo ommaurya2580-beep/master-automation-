@@ -218,6 +218,24 @@ function extractUnstopOpportunities() {
   return { captchaDetected: false, jobs: jobs.slice(0, 25) };
 }
 
+function isElementVisible(el) {
+  if (!el) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden") return false;
+  const rect = el.getBoundingClientRect?.();
+  return Boolean(rect && rect.width > 0 && rect.height > 0);
+}
+
+function isAlreadyAppliedPage() {
+  const bodyText = (document.body?.innerText || "").toLowerCase();
+  return (
+    bodyText.includes("you have already applied") ||
+    bodyText.includes("already registered") ||
+    bodyText.includes("successfully registered") ||
+    bodyText.includes("application submitted")
+  );
+}
+
 function openEasyApplyModal() {
   if (hasSecurityChallenge()) {
     return { captchaDetected: true, loginRequired: false, alreadyApplied: false, closed: false, opened: false };
@@ -226,14 +244,10 @@ function openEasyApplyModal() {
     return { captchaDetected: false, loginRequired: true, alreadyApplied: false, closed: false, opened: false };
   }
 
-  const bodyText = (document.body?.innerText || "").toLowerCase();
-  if (
-    bodyText.includes("you have already applied") ||
-    bodyText.includes("already registered") ||
-    bodyText.includes("application submitted")
-  ) {
+  if (isAlreadyAppliedPage()) {
     return { captchaDetected: false, loginRequired: false, alreadyApplied: true, closed: false, opened: false };
   }
+  const bodyText = (document.body?.innerText || "").toLowerCase();
   if (
     bodyText.includes("registration closed") ||
     bodyText.includes("applications closed") ||
@@ -243,19 +257,27 @@ function openEasyApplyModal() {
   }
 
   const isUnstop = window.location.hostname.includes("unstop.com");
+  const candidates = Array.from(document.querySelectorAll("button, a, [role='button']")).filter(
+    (b) => isElementVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true"
+  );
+
   const btn = isUnstop
-    ? Array.from(document.querySelectorAll("button, a")).find((b) =>
-        /^(register|apply now|quick apply|apply)$/i.test((b.textContent || "").trim())
+    ? candidates.find((b) =>
+        /^(register|apply now|quick apply|apply)(\s|$)/i.test(
+          (b.textContent || "").replace(/\s+/g, " ").trim()
+        )
       ) ||
-      Array.from(document.querySelectorAll("button, a")).find((b) =>
-        /register|apply now|quick apply/i.test((b.textContent || "").trim())
+      candidates.find((b) =>
+        /register|apply now|quick apply/i.test((b.textContent || "").replace(/\s+/g, " ").trim())
       )
-    : document.querySelector(".jobs-apply-button--top-card button") ||
-      Array.from(document.querySelectorAll("button")).find((b) =>
-        /easy apply/i.test((b.textContent || "").trim())
-      );
+    : candidates.find((b) => Boolean(b.closest(".jobs-apply-button--top-card"))) ||
+      candidates.find((b) => /easy apply/i.test((b.textContent || "").replace(/\s+/g, " ").trim()));
 
   if (!btn) {
+    // Check if form container is already open directly on /register page
+    if (findActiveFormContainer()) {
+      return { captchaDetected: false, loginRequired: false, alreadyApplied: false, closed: false, opened: true };
+    }
     return { captchaDetected: false, loginRequired: false, alreadyApplied: false, closed: false, opened: false };
   }
   btn.click();
@@ -263,34 +285,35 @@ function openEasyApplyModal() {
 }
 
 function clickSubmitOrNext() {
-  const container = findActiveFormContainer() || document.body;
-  if (!container) return { submitted: false, advanced: false };
+  const container = findActiveFormContainer();
+  const isEnabled = (b) =>
+    isElementVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true";
 
-  const buttons = Array.from(container.querySelectorAll("button"));
-  const isEnabled = (b) => !b.disabled && b.getAttribute("aria-disabled") !== "true";
+  // Check both active form container AND fixed footer bars on Unstop (/register bottom Next/Submit bar)
+  const searchRoots = container && container !== document.body ? [container, document.body] : [document.body];
 
-  const submitBtn = buttons.find(
-    (b) =>
-      isEnabled(b) &&
-      /submit application|complete registration|confirm registration|confirm & submit|submit$/i.test(
+  for (const root of searchRoots) {
+    const buttons = Array.from(root.querySelectorAll("button, [role='button']")).filter(isEnabled);
+
+    const submitBtn = buttons.find((b) =>
+      /^(submit application|complete registration|confirm registration|confirm & submit|submit|confirm|register now)$/i.test(
         (b.textContent || "").replace(/\s+/g, " ").trim()
       )
-  );
-  if (submitBtn) {
-    submitBtn.click();
-    return { submitted: true, advanced: false };
-  }
+    );
+    if (submitBtn) {
+      submitBtn.click();
+      return { submitted: true, advanced: false };
+    }
 
-  const nextBtn = buttons.find(
-    (b) =>
-      isEnabled(b) &&
+    const nextBtn = buttons.find((b) =>
       /^(next|continue|review|save & next|save and next|proceed)$/i.test(
         (b.textContent || "").replace(/\s+/g, " ").trim()
       )
-  );
-  if (nextBtn) {
-    nextBtn.click();
-    return { submitted: false, advanced: true };
+    );
+    if (nextBtn) {
+      nextBtn.click();
+      return { submitted: false, advanced: true };
+    }
   }
 
   return { submitted: false, advanced: false };
@@ -311,6 +334,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     sendResponse({
       captchaDetected: hasSecurityChallenge(),
       loginRequired: isLoginRequired(),
+      alreadyApplied: isAlreadyAppliedPage(),
       fields: readEasyApplyFields(),
     });
     return true;

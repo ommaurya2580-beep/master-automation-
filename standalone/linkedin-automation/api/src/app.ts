@@ -87,6 +87,8 @@ export async function ingestJobsForUser(params: {
     applyType?: "EASY_APPLY" | "EXTERNAL";
     jobUrl: string;
     description?: string;
+    closesAt?: string;
+    missingQuestions?: string[];
   }>;
 }) {
   const { store, userId, schedule, rawJobs } = params;
@@ -99,6 +101,12 @@ export async function ingestJobsForUser(params: {
 
   for (const item of rawJobs) {
     if (!item.linkedinJobId || !item.title || !item.company || !item.jobUrl) continue;
+    if (item.closesAt) {
+      const endMs = Date.parse(item.closesAt);
+      if (Number.isFinite(endMs) && endMs <= Date.now()) {
+        continue;
+      }
+    }
     const itemPlatform =
       item.platform === "UNSTOP" || params.defaultPlatform === "UNSTOP"
         ? "UNSTOP"
@@ -126,6 +134,12 @@ export async function ingestJobsForUser(params: {
       : scored.matchScore >= minScore
       ? "MATCHED"
       : "DISCOVERED";
+    const defaultMissing =
+      Array.isArray(item.missingQuestions) && item.missingQuestions.length > 0
+        ? item.missingQuestions
+        : isExternal
+        ? ["External application link — complete on company site"]
+        : [];
     const res = await store.ingestJob({
       userId,
       platform: itemPlatform,
@@ -142,7 +156,8 @@ export async function ingestJobsForUser(params: {
       matchedResumeId: scored.matchedResume?.id || null,
       matchedResumeName: scored.matchedResume?.fileName || null,
       status,
-      missingQuestions: isExternal ? ["External application link — complete on company site"] : [],
+      missingQuestions: defaultMissing,
+      closesAt: item.closesAt || "",
     });
     if (res.inserted) insertedCount++;
     else duplicateCount++;
@@ -472,7 +487,10 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
           createdAt: "",
         } : null),
       });
-      if (!rescored.isRelevant) {
+      if (
+        !rescored.isRelevant ||
+        (job.closesAt && Number.isFinite(Date.parse(job.closesAt)) && Date.parse(job.closesAt) <= Date.now())
+      ) {
         badIds.push(job.id);
       } else if (
         job.status === "DISCOVERED" ||
@@ -925,12 +943,17 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
           if (explicit) applyQueue = [explicit];
         } else if (applyNow || enabledSchedules.length > 0) {
           applyQueue = jobs
-            .filter(
-              (j) =>
+            .filter((j) => {
+              if (j.closesAt) {
+                const ms = Date.parse(j.closesAt);
+                if (Number.isFinite(ms) && ms <= Date.now()) return false;
+              }
+              return (
                 j.applyType === "EASY_APPLY" &&
                 (j.status === "MATCHED" ||
                   (autoModeEnabled && j.status === "FORM_FILLED_READY"))
-            )
+              );
+            })
             .slice(0, 1);
         }
       }

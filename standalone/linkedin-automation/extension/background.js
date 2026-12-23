@@ -68,7 +68,32 @@ function randomDelay(minMs, maxMs) {
   return minMs + Math.floor(Math.random() * (maxMs - minMs));
 }
 
-function waitForTabComplete(tabId, timeoutMs = 12000) {
+// Opens URL inside a separate minimized popup window so ZERO tabs appear in user's main Chrome window
+async function openHiddenWorkerWindow(url) {
+  try {
+    const win = await chrome.windows.create({
+      url,
+      type: "popup",
+      state: "minimized",
+      focused: false,
+    });
+    const tabId = win?.tabs?.[0]?.id;
+    return { windowId: win?.id || null, tabId: tabId || null };
+  } catch {
+    const tab = await chrome.tabs.create({ url, active: false });
+    return { windowId: null, tabId: tab?.id || null };
+  }
+}
+
+async function closeWorkerWindow(worker) {
+  if (worker?.windowId) {
+    await chrome.windows.remove(worker.windowId).catch(() => {});
+  } else if (worker?.tabId) {
+    await chrome.tabs.remove(worker.tabId).catch(() => {});
+  }
+}
+
+function waitForTabComplete(tabId, timeoutMs = 14000) {
   return new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -88,7 +113,7 @@ function waitForTabComplete(tabId, timeoutMs = 12000) {
 }
 
 async function extractWithRetries(tabId, platform) {
-  await waitForTabComplete(tabId, 12000);
+  await waitForTabComplete(tabId, 14000);
   await sleep(2200);
   for (let attempt = 0; attempt < 4; attempt++) {
     const extracted = await chrome.tabs
@@ -98,7 +123,7 @@ async function extractWithRetries(tabId, platform) {
     if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
       return extracted;
     }
-    await sleep(2200);
+    await sleep(2000);
   }
   return { captchaDetected: false, jobs: [] };
 }
@@ -114,28 +139,41 @@ async function reportJob(apiUrl, pairingToken, payload) {
   }).catch(() => {});
 }
 
+async function openApplyWithRetries(tabId) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await chrome.tabs
+      .sendMessage(tabId, { type: "OPEN_EASY_APPLY" })
+      .catch(() => null);
+    if (
+      res &&
+      (res.opened || res.alreadyApplied || res.closed || res.loginRequired || res.captchaDetected)
+    ) {
+      return res;
+    }
+    await sleep(1400);
+  }
+  return null;
+}
+
 async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
-  const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
-  const closeTabSafely = async () => {
-    await chrome.tabs.remove(tab.id).catch(() => {});
-  };
+  const worker = await openHiddenWorkerWindow(job.jobUrl);
+  if (!worker.tabId) {
+    return { paused: false, outcome: "NEEDS_USER_INPUT" };
+  }
 
   try {
-    await waitForTabComplete(tab.id, 14000);
-    await sleep(randomDelay(2500, 3800));
+    await waitForTabComplete(worker.tabId, 15000);
+    await sleep(randomDelay(2000, 3000));
 
-    const openRes = await chrome.tabs
-      .sendMessage(tab.id, { type: "OPEN_EASY_APPLY" })
-      .catch(() => null);
+    const openRes = await openApplyWithRetries(worker.tabId);
 
     if (!openRes) {
       await reportJob(apiUrl, pairingToken, {
         jobId: job.id,
         status: "NEEDS_USER_INPUT",
-        missingQuestions: ["Page did not expose extension form — open link to review"],
-        notes: "Content script did not respond",
+        missingQuestions: ["Page did not expose Quick Apply button — open form once"],
+        notes: "Apply button not detected after Angular load",
       });
-      await closeTabSafely();
       return { paused: false, outcome: "NEEDS_USER_INPUT" };
     }
 
@@ -149,7 +187,6 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         paused: true,
         lastStatus: "Paused: security check/CAPTCHA detected. Complete manually.",
       });
-      await closeTabSafely();
       return { paused: true, outcome: "PAUSED_CAPTCHA" };
     }
 
@@ -160,7 +197,6 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         missingQuestions: [`Sign in to ${job.platform} in Chrome browser, then click Retry`],
         notes: "Platform login required",
       });
-      await closeTabSafely();
       return { paused: false, outcome: "NEEDS_USER_INPUT" };
     }
 
@@ -168,9 +204,8 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
       await reportJob(apiUrl, pairingToken, {
         jobId: job.id,
         status: "APPLIED",
-        notes: "Already submitted on platform",
+        notes: "Already applied on platform",
       });
-      await closeTabSafely();
       return { paused: false, outcome: "APPLIED" };
     }
 
@@ -178,9 +213,8 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
       await reportJob(apiUrl, pairingToken, {
         jobId: job.id,
         status: "SKIPPED",
-        notes: "Registration / application closed on platform",
+        notes: "Registration deadline closed on platform",
       });
-      await closeTabSafely();
       return { paused: false, outcome: "SKIPPED" };
     }
 
@@ -189,22 +223,37 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         jobId: job.id,
         status: "NEEDS_USER_INPUT",
         missingQuestions: ["External application URL or custom registration portal"],
-        notes: "No instant Easy Apply / Quick Register button found",
+        notes: "No instant Easy Apply / Register button found",
       });
-      await closeTabSafely();
       return { paused: false, outcome: "NEEDS_USER_INPUT" };
     }
 
-    // Wait briefly in case Unstop Register navigates or renders an Angular dialog
-    await sleep(2200);
+    // Wait for modal or /register route navigation inside minimized window
+    await sleep(2400);
 
     const filledSummary = {};
     for (let step = 0; step < 5; step++) {
-      const readRes = await chrome.tabs
-        .sendMessage(tab.id, { type: "READ_MODAL_FIELDS" })
-        .catch(() => ({ fields: [], captchaDetected: false, loginRequired: false }));
+      let readRes = null;
+      for (let rTry = 0; rTry < 3; rTry++) {
+        readRes = await chrome.tabs
+          .sendMessage(worker.tabId, { type: "READ_MODAL_FIELDS" })
+          .catch(() => null);
+        if (readRes) break;
+        await sleep(1400);
+      }
+      readRes = readRes || { fields: [], captchaDetected: false, loginRequired: false, alreadyApplied: false };
 
-      if (readRes?.captchaDetected) {
+      if (readRes.alreadyApplied) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "APPLIED",
+          filledAnswers: filledSummary,
+          notes: "Submitted via Unstop saved details",
+        });
+        return { paused: false, outcome: "APPLIED" };
+      }
+
+      if (readRes.captchaDetected) {
         await reportJob(apiUrl, pairingToken, {
           jobId: job.id,
           status: "PAUSED_CAPTCHA",
@@ -214,18 +263,16 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           paused: true,
           lastStatus: "Paused: CAPTCHA detected mid-form.",
         });
-        await closeTabSafely();
         return { paused: true, outcome: "PAUSED_CAPTCHA" };
       }
 
-      if (readRes?.loginRequired) {
+      if (readRes.loginRequired) {
         await reportJob(apiUrl, pairingToken, {
           jobId: job.id,
           status: "NEEDS_USER_INPUT",
           missingQuestions: [`Sign in to ${job.platform} in Chrome browser, then click Retry`],
-          notes: "Login modal opened after clicking Register",
+          notes: "Login prompt appeared after clicking Register",
         });
-        await closeTabSafely();
         return { paused: false, outcome: "NEEDS_USER_INPUT" };
       }
 
@@ -235,14 +282,14 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           "content-type": "application/json",
           "x-pairing-token": pairingToken,
         },
-        body: JSON.stringify({ jobId: job.id, fields: readRes?.fields || [] }),
+        body: JSON.stringify({ jobId: job.id, fields: readRes.fields || [] }),
       });
       const plan = await planRes.json();
 
       if (plan.filled && Object.keys(plan.filled).length > 0) {
         Object.assign(filledSummary, plan.filled);
         await chrome.tabs
-          .sendMessage(tab.id, { type: "FILL_MODAL_FIELDS", filled: plan.filled })
+          .sendMessage(worker.tabId, { type: "FILL_MODAL_FIELDS", filled: plan.filled })
           .catch(() => {});
         await sleep(900);
       }
@@ -253,9 +300,8 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           status: "NEEDS_USER_INPUT",
           filledAnswers: filledSummary,
           missingQuestions: plan.missing || ["Extra custom questions need your answer"],
-          notes: "Moved to Needs Extra Details list automatically",
+          notes: "Moved cleanly to Needs Extra Details",
         });
-        await closeTabSafely();
         return { paused: false, outcome: "NEEDS_USER_INPUT" };
       }
 
@@ -264,26 +310,24 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           jobId: job.id,
           status: "FORM_FILLED_READY",
           filledAnswers: filledSummary,
-          notes: "Form pre-filled; ready for 1-click submit",
+          notes: "Ready for submit in ASSISTED mode",
         });
-        await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
         return { paused: false, outcome: "FORM_FILLED_READY" };
       }
 
-      await sleep(randomDelay(1400, 2400));
+      await sleep(randomDelay(1200, 2000));
       const clickRes = await chrome.tabs
-        .sendMessage(tab.id, { type: "CLICK_SUBMIT_OR_NEXT" })
+        .sendMessage(worker.tabId, { type: "CLICK_SUBMIT_OR_NEXT" })
         .catch(() => ({ submitted: false, advanced: false }));
 
       if (clickRes?.submitted) {
+        await sleep(2200);
         await reportJob(apiUrl, pairingToken, {
           jobId: job.id,
           status: "APPLIED",
           filledAnswers: filledSummary,
-          notes: `Auto-submitted cleanly on step ${step + 1}`,
+          notes: `Submitted using saved profile on step ${step + 1}`,
         });
-        await sleep(2200);
-        await closeTabSafely();
         return { paused: false, outcome: "APPLIED" };
       }
 
@@ -292,28 +336,27 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           jobId: job.id,
           status: "NEEDS_USER_INPUT",
           filledAnswers: filledSummary,
-          missingQuestions: ["Multi-step form or resume upload requires one-time manual review"],
-          notes: "Could not find enabled Next/Submit button; moved to Needs Extra Details",
+          missingQuestions: ["Form requires manual selection/review on portal"],
+          notes: "Next/Submit button not active after filling known fields",
         });
-        await closeTabSafely();
         return { paused: false, outcome: "NEEDS_USER_INPUT" };
       }
 
-      await sleep(1800);
+      await sleep(2200);
     }
 
     await reportJob(apiUrl, pairingToken, {
       jobId: job.id,
       status: "NEEDS_USER_INPUT",
       filledAnswers: filledSummary,
-      missingQuestions: ["Form exceeded 5 steps — review manually"],
+      missingQuestions: ["Multi-step form exceeded 5 steps"],
       notes: "Step limit reached safely",
     });
-    await closeTabSafely();
     return { paused: false, outcome: "NEEDS_USER_INPUT" };
   } catch (err) {
-    await closeTabSafely();
     return { paused: false, outcome: `ERROR: ${err.message}` };
+  } finally {
+    await closeWorkerWindow(worker);
   }
 }
 
@@ -355,33 +398,36 @@ async function runDueCycle({
       for (const schedule of due.dueSchedules) {
         const targets = buildSearchTargets(schedule);
         for (const target of targets) {
-          const tab = await chrome.tabs.create({ url: target.url, active: false });
-          const extracted = await extractWithRetries(tab.id, target.platform);
-          await chrome.tabs.remove(tab.id).catch(() => {});
-
-          if (extracted?.captchaDetected) {
-            await chrome.storage.local.set({
-              paused: true,
-              lastStatus: `Paused: ${target.platform} security check/CAPTCHA detected. Complete manually.`,
-            });
-            return `Paused due to ${target.platform} security check.`;
-          }
-          if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
-            totalExtracted += extracted.jobs.length;
-            const ingestRes = await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "x-pairing-token": cfg.pairingToken,
-              },
-              body: JSON.stringify({
-                scheduleId: schedule.id,
-                platform: target.platform,
-                jobs: extracted.jobs,
-              }),
-            });
-            const ingJson = await ingestRes.json().catch(() => ({}));
-            totalInserted += Number(ingJson.insertedCount || 0);
+          const worker = await openHiddenWorkerWindow(target.url);
+          if (!worker.tabId) continue;
+          try {
+            const extracted = await extractWithRetries(worker.tabId, target.platform);
+            if (extracted?.captchaDetected) {
+              await chrome.storage.local.set({
+                paused: true,
+                lastStatus: `Paused: ${target.platform} security check/CAPTCHA detected. Complete manually.`,
+              });
+              return `Paused due to ${target.platform} security check.`;
+            }
+            if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
+              totalExtracted += extracted.jobs.length;
+              const ingestRes = await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-pairing-token": cfg.pairingToken,
+                },
+                body: JSON.stringify({
+                  scheduleId: schedule.id,
+                  platform: target.platform,
+                  jobs: extracted.jobs,
+                }),
+              });
+              const ingJson = await ingestRes.json().catch(() => ({}));
+              totalInserted += Number(ingJson.insertedCount || 0);
+            }
+          } finally {
+            await closeWorkerWindow(worker);
           }
         }
       }
@@ -424,7 +470,7 @@ async function runDueCycle({
       else if (res.outcome === "FORM_FILLED_READY") break;
 
       if (i + 1 < iterations) {
-        await sleep(randomDelay(2500, 4000));
+        await sleep(randomDelay(2000, 3200));
       }
     }
 
