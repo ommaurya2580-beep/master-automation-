@@ -6,6 +6,7 @@ import {
   hashPairingToken,
   hashPassword,
   signJwt,
+  verifyFirebaseIdToken,
   verifyJwt,
   verifyPassword,
 } from "./auth.js";
@@ -115,8 +116,16 @@ export async function ingestJobsForUser(params: {
       resumes,
       schedule,
     });
+    if (!scored.isRelevant) {
+      continue;
+    }
     const minScore = schedule?.minMatchScore ?? 50;
-    const status = scored.matchScore >= minScore ? "MATCHED" : "DISCOVERED";
+    const isExternal = item.applyType === "EXTERNAL";
+    const status = isExternal
+      ? "NEEDS_USER_INPUT"
+      : scored.matchScore >= minScore
+      ? "MATCHED"
+      : "DISCOVERED";
     const res = await store.ingestJob({
       userId,
       platform: itemPlatform,
@@ -126,14 +135,14 @@ export async function ingestJobsForUser(params: {
       company: item.company.trim(),
       location: (item.location || "").trim(),
       workMode: (item.workMode || "").trim(),
-      applyType: item.applyType === "EXTERNAL" ? "EXTERNAL" : "EASY_APPLY",
+      applyType: isExternal ? "EXTERNAL" : "EASY_APPLY",
       jobUrl: item.jobUrl.trim(),
       description: (item.description || "").slice(0, 8000),
       matchScore: scored.matchScore,
       matchedResumeId: scored.matchedResume?.id || null,
       matchedResumeName: scored.matchedResume?.fileName || null,
       status,
-      missingQuestions: [],
+      missingQuestions: isExternal ? ["External application link — complete on company site"] : [],
     });
     if (res.inserted) insertedCount++;
     else duplicateCount++;
@@ -229,11 +238,20 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
     const auth = req.headers.authorization || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     const verified = token ? verifyJwt(token) : null;
-    if (!verified) {
-      reply.code(401).send({ error: "Unauthorized" });
-      return null;
+    if (verified) {
+      return verified.sub;
     }
-    return verified.sub;
+
+    if (token && LINKEDIN_CONFIG.firebaseProjectId) {
+      const fbUser = await verifyFirebaseIdToken(token, LINKEDIN_CONFIG.firebaseProjectId);
+      if (fbUser) {
+        const user = await store.findOrCreateFirebaseUser(fbUser);
+        return user.id;
+      }
+    }
+
+    reply.code(401).send({ error: "Unauthorized" });
+    return null;
   }
 
   app.get("/health", async () => ({
@@ -334,6 +352,150 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       user: user
         ? { id: user.id, email: user.email, name: user.name, extensionStatus: user.extensionStatus }
         : null,
+    };
+  });
+
+  // --- Unified Sync from Cadence Internships & Mail Vault ---
+  app.post<{
+    Body: {
+      profile?: Partial<ProfileRecord>;
+      resumes?: Array<{
+        roleLabel: string;
+        fileName: string;
+        keywords?: string[];
+        summary?: string;
+        isDefault?: boolean;
+      }>;
+      roleKeywords?: string[];
+      locations?: string[];
+    };
+  }>("/api/sync-vault", async (req, reply) => {
+    const userId = await requireUser(req, reply);
+    if (!userId) return;
+
+    const existingProfile = await store.getProfile(userId);
+    const p = req.body?.profile || {};
+    const profile = await store.upsertProfile({
+      userId,
+      fullName: p.fullName || existingProfile?.fullName || "",
+      email: p.email || existingProfile?.email || "",
+      phone: p.phone || existingProfile?.phone || "",
+      currentCity: p.currentCity || existingProfile?.currentCity || "",
+      linkedinUrl: p.linkedinUrl || existingProfile?.linkedinUrl || "",
+      githubUrl: p.githubUrl || existingProfile?.githubUrl || "",
+      portfolioUrl: p.portfolioUrl || existingProfile?.portfolioUrl || "",
+      college: p.college || existingProfile?.college || "",
+      degree: p.degree || existingProfile?.degree || "",
+      branch: p.branch || existingProfile?.branch || "",
+      graduationYear: p.graduationYear ?? existingProfile?.graduationYear ?? null,
+      cgpa: p.cgpa || existingProfile?.cgpa || "",
+      skills:
+        Array.isArray(p.skills) && p.skills.length > 0
+          ? p.skills
+          : existingProfile?.skills ?? [],
+      experienceYears: Number(p.experienceYears ?? existingProfile?.experienceYears ?? 0),
+      noticePeriodDays: Number(p.noticePeriodDays ?? existingProfile?.noticePeriodDays ?? 0),
+      workAuthorization: p.workAuthorization || existingProfile?.workAuthorization || "India",
+      updatedAt: new Date().toISOString(),
+    });
+
+    const syncedResumes =
+      Array.isArray(req.body?.resumes) && req.body.resumes.length > 0
+        ? await store.syncVaultResumes(
+            userId,
+            req.body.resumes.map((r, idx) => ({
+              roleLabel: r.roleLabel,
+              fileName: r.fileName,
+              keywords: Array.isArray(r.keywords) ? r.keywords : [],
+              summary: r.summary || "",
+              storageUrl: "",
+              isDefault: idx === 0 || Boolean(r.isDefault),
+            }))
+          )
+        : await store.listResumes(userId);
+
+    const roleKeywords = Array.isArray(req.body?.roleKeywords)
+      ? req.body.roleKeywords.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+
+    // Re-score pending jobs and prune irrelevant low-relevance rows (e.g., 20% Business Development noise)
+    const schedules = await store.listSchedules(userId);
+    const primarySchedule = schedules[0] || null;
+    if (schedules.length === 0 && roleKeywords.length > 0) {
+      await store.upsertSchedule({
+        userId,
+        name: "Synced Roles Schedule",
+        platform: "BOTH",
+        roleKeywords,
+        locations:
+          Array.isArray(req.body?.locations) && req.body.locations.length > 0
+            ? req.body.locations
+            : ["Noida", "Delhi NCR", "Remote"],
+        jobType: "INTERNSHIP",
+        easyApplyOnly: true,
+        datePosted: "PAST_24H",
+        scheduleTimesIst: ["10:00", "18:00"],
+        dailyApplyLimit: 15,
+        minMatchScore: 50,
+        mode: "AUTO",
+        enabled: true,
+        lastRunSlot: null,
+      });
+    }
+
+    const currentJobs = await store.listJobs(userId);
+    const badIds: string[] = [];
+    for (const job of currentJobs) {
+      if (job.status === "APPLIED") continue;
+      const rescored = scoreJobAndSelectResume({
+        title: job.title,
+        description: job.description,
+        location: job.location,
+        profile,
+        resumes: syncedResumes,
+        schedule: primarySchedule || (roleKeywords.length > 0 ? {
+          id: "sync",
+          userId,
+          name: "Synced",
+          platform: "BOTH",
+          roleKeywords,
+          locations: req.body?.locations || ["India"],
+          jobType: "INTERNSHIP",
+          easyApplyOnly: true,
+          datePosted: "PAST_24H",
+          scheduleTimesIst: ["10:00"],
+          dailyApplyLimit: 15,
+          minMatchScore: 50,
+          mode: "AUTO",
+          enabled: true,
+          lastRunSlot: null,
+          createdAt: "",
+        } : null),
+      });
+      if (!rescored.isRelevant) {
+        badIds.push(job.id);
+      } else if (job.status === "DISCOVERED" || job.status === "MATCHED") {
+        const nextStatus =
+          job.applyType === "EXTERNAL"
+            ? "NEEDS_USER_INPUT"
+            : rescored.matchScore >= (primarySchedule?.minMatchScore ?? 50)
+            ? "MATCHED"
+            : "DISCOVERED";
+        await store.updateJobScoring(userId, job.id, {
+          matchScore: rescored.matchScore,
+          matchedResumeId: rescored.matchedResume?.id || null,
+          matchedResumeName: rescored.matchedResume?.fileName || null,
+          status: nextStatus,
+        });
+      }
+    }
+    const removedNoise = await store.removeLowRelevanceJobs(userId, badIds);
+
+    return {
+      ok: true,
+      profile,
+      resumesCount: syncedResumes.length,
+      removedNoise,
     };
   });
 
@@ -681,11 +843,12 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
 
   app.patch<{
     Params: { id: string };
-    Body: { status: "MATCHED" | "SKIPPED" | "APPLIED" | "FORM_FILLED_READY" };
+    Body: { status: "MATCHED" | "SKIPPED" | "APPLIED" | "FORM_FILLED_READY" | "NEEDS_USER_INPUT" };
   }>("/api/jobs/:id/status", async (req, reply) => {
     const userId = await requireUser(req, reply);
     if (!userId) return;
-    const job = await store.updateJobStatus(userId, req.params.id, req.body.status);
+    const clearMissing = req.body.status === "MATCHED" ? [] : undefined;
+    const job = await store.updateJobStatus(userId, req.params.id, req.body.status, clearMissing);
     if (!job) return reply.code(404).send({ error: "Job not found" });
     return { job };
   });
@@ -714,18 +877,26 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       pendingExtensionRuns.delete(userId);
     }
 
-    const dueSchedules = schedules.filter((s) => {
-      if (!s.enabled || s.mode === "PAUSED") return false;
-      if (force) return true;
-      if (hasValidPending && pending.scheduleIds.has(s.id)) return true;
-      return isScheduleDueNow(s, slotKey, minutesNow);
-    });
+    // Only ask Chrome Extension to scrape LinkedIn when enabled (Unstop discovery already runs on server)
+    const dueSchedules = schedules
+      .filter((s) => {
+        if (!s.enabled || s.mode === "PAUSED") return false;
+        if (s.platform === "UNSTOP") return false;
+        if (force) return true;
+        if (hasValidPending && pending.scheduleIds.has(s.id)) return true;
+        return isScheduleDueNow(s, slotKey, minutesNow);
+      })
+      .map((s) => ({
+        ...s,
+        platform: "LINKEDIN" as const,
+      }));
 
     if (hasValidPending) {
       pendingExtensionRuns.delete(userId);
     }
 
-    const enabledSchedules = schedules.filter((s) => s.enabled);
+    const enabledSchedules = schedules.filter((s) => s.enabled && s.mode !== "PAUSED");
+    const autoModeEnabled = enabledSchedules.some((s) => s.mode === "AUTO");
     const maxDailyLimit =
       enabledSchedules.length > 0
         ? enabledSchedules.reduce((max, s) => Math.max(max, s.dailyApplyLimit), 1)
@@ -733,16 +904,17 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
     const remainingQuota = Math.max(0, maxDailyLimit - todayApplied);
 
     const applyQueue =
-      remainingQuota > 0
+      remainingQuota > 0 && enabledSchedules.length > 0
         ? jobs
             .filter((j) => j.applyType === "EASY_APPLY" && j.status === "MATCHED")
-            .slice(0, Math.min(5, remainingQuota))
+            .slice(0, 1)
         : [];
 
     return {
       istSlot: slotKey,
       todayApplied,
       remainingQuota,
+      autoModeEnabled,
       dueSchedules,
       applyQueue,
     };
@@ -783,7 +955,7 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
   app.post<{
     Body: {
       jobId: string;
-      status: "APPLIED" | "SKIPPED" | "NEEDS_USER_INPUT" | "PAUSED_CAPTCHA";
+      status: "APPLIED" | "SKIPPED" | "NEEDS_USER_INPUT" | "PAUSED_CAPTCHA" | "FORM_FILLED_READY";
       filledAnswers?: Record<string, string>;
       missingQuestions?: string[];
       notes?: string;
@@ -805,6 +977,10 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       req.body.status,
       req.body.missingQuestions
     );
+
+    if (req.body.status === "FORM_FILLED_READY") {
+      return { ok: true, application: null };
+    }
 
     const application = await store.recordApplication({
       userId,

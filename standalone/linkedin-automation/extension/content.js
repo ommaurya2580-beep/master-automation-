@@ -4,8 +4,22 @@ function hasSecurityChallenge() {
   const text = (document.body?.innerText || "").toLowerCase();
   return (
     text.includes("let's do a quick security check") ||
-    text.includes("verify you are human")
+    text.includes("verify you are human") ||
+    text.includes("unusual traffic")
   );
+}
+
+function isLoginRequired() {
+  const url = window.location.href.toLowerCase();
+  if (url.includes("/login") || url.includes("/uas/login") || url.includes("authwall")) {
+    return true;
+  }
+  const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+  const text = (document.body?.innerText || "").toLowerCase();
+  if (hasPasswordField && (text.includes("sign in") || text.includes("log in"))) {
+    return true;
+  }
+  return false;
 }
 
 function extractJobsFromSearchPage() {
@@ -71,39 +85,68 @@ function extractJobsFromSearchPage() {
   return { captchaDetected: false, jobs: jobs.slice(0, 25) };
 }
 
+function findActiveFormContainer() {
+  return (
+    document.querySelector(".jobs-easy-apply-modal") ||
+    document.querySelector("mat-dialog-container, .mat-mdc-dialog-container") ||
+    document.querySelector("[role='dialog']") ||
+    document.querySelector(".modal-dialog, .reg_form, main form, form")
+  );
+}
+
 function readEasyApplyFields() {
-  const modal = document.querySelector(".jobs-easy-apply-modal, [role='dialog']");
-  if (!modal) return [];
+  const container = findActiveFormContainer();
+  if (!container) return [];
   const fields = [];
-  const inputs = modal.querySelectorAll("input, select, textarea");
+  const inputs = container.querySelectorAll("input, select, textarea");
   for (const el of inputs) {
-    if (el.type === "hidden" || el.type === "file") continue;
+    if (el.type === "hidden" || el.type === "file" || el.disabled) continue;
+    const rect = el.getBoundingClientRect?.();
+    if (rect && rect.width === 0 && rect.height === 0) continue;
+
     const id = el.id || el.name || `field_${fields.length}`;
     const labelEl =
-      (el.id && modal.querySelector(`label[for="${CSS.escape(el.id)}"]`)) ||
-      el.closest("div")?.querySelector("label, legend, span");
-    const label = (labelEl?.textContent || el.getAttribute("aria-label") || el.placeholder || "").trim();
+      (el.id && container.querySelector(`label[for="${CSS.escape(el.id)}"]`)) ||
+      el.closest("div, mat-form-field, .form-group")?.querySelector("label, legend, span");
+    const label = (
+      labelEl?.textContent ||
+      el.getAttribute("aria-label") ||
+      el.placeholder ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
     if (!label) continue;
+
     let type = "text";
     if (el.tagName === "SELECT") type = "select";
     else if (el.type === "radio") type = "radio";
     else if (el.type === "checkbox") type = "checkbox";
     else if (el.type === "number") type = "number";
+
+    const currentVal = String(el.value || "").trim();
+    // Skip fields already cleanly pre-filled by Unstop/LinkedIn profile
+    if (currentVal && el.type !== "radio" && el.type !== "checkbox") continue;
+
     fields.push({ key: id, label, type, required: el.required });
   }
   return fields;
 }
 
 function fillEasyApplyFields(filledMap) {
-  const modal = document.querySelector(".jobs-easy-apply-modal, [role='dialog']");
-  if (!modal) return 0;
+  const container = findActiveFormContainer();
+  if (!container) return 0;
   let filledCount = 0;
   for (const [key, val] of Object.entries(filledMap || {})) {
     const el =
-      modal.querySelector(`#${CSS.escape(key)}`) ||
-      modal.querySelector(`[name="${CSS.escape(key)}"]`);
+      container.querySelector(`#${CSS.escape(key)}`) ||
+      container.querySelector(`[name="${CSS.escape(key)}"]`);
     if (!el) continue;
-    el.value = val;
+    if (el.type === "checkbox") {
+      el.checked = /^(yes|true|1)$/i.test(String(val));
+    } else {
+      el.value = val;
+    }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
     filledCount++;
@@ -152,32 +195,74 @@ function extractUnstopOpportunities() {
 }
 
 function openEasyApplyModal() {
-  if (hasSecurityChallenge()) return { captchaDetected: true, opened: false };
+  if (hasSecurityChallenge()) {
+    return { captchaDetected: true, loginRequired: false, alreadyApplied: false, opened: false };
+  }
+  if (isLoginRequired()) {
+    return { captchaDetected: false, loginRequired: true, alreadyApplied: false, opened: false };
+  }
+
+  const bodyText = (document.body?.innerText || "").toLowerCase();
+  if (
+    bodyText.includes("you have already applied") ||
+    bodyText.includes("already registered") ||
+    bodyText.includes("application submitted")
+  ) {
+    return { captchaDetected: false, loginRequired: false, alreadyApplied: true, opened: false };
+  }
+
   const isUnstop = window.location.hostname.includes("unstop.com");
   const btn = isUnstop
     ? Array.from(document.querySelectorAll("button, a")).find((b) =>
-        /register|apply now|quick apply/i.test(b.textContent || "")
+        /^(register|apply now|quick apply|apply)$/i.test((b.textContent || "").trim())
+      ) ||
+      Array.from(document.querySelectorAll("button, a")).find((b) =>
+        /register|apply now|quick apply/i.test((b.textContent || "").trim())
       )
     : document.querySelector(".jobs-apply-button--top-card button") ||
       Array.from(document.querySelectorAll("button")).find((b) =>
-        /easy apply/i.test(b.textContent || "")
+        /easy apply/i.test((b.textContent || "").trim())
       );
-  if (!btn) return { captchaDetected: false, opened: false };
+
+  if (!btn) {
+    return { captchaDetected: false, loginRequired: false, alreadyApplied: false, opened: false };
+  }
   btn.click();
-  return { captchaDetected: false, opened: true };
+  return { captchaDetected: false, loginRequired: false, alreadyApplied: false, opened: true };
 }
 
 function clickSubmitOrNext() {
-  const modal = document.querySelector(".jobs-easy-apply-modal, [role='dialog']");
-  if (!modal) return { submitted: false };
-  const submitBtn = Array.from(modal.querySelectorAll("button")).find((b) =>
-    /submit application/i.test(b.textContent || "")
+  const container = findActiveFormContainer() || document.body;
+  if (!container) return { submitted: false, advanced: false };
+
+  const buttons = Array.from(container.querySelectorAll("button"));
+  const isEnabled = (b) => !b.disabled && b.getAttribute("aria-disabled") !== "true";
+
+  const submitBtn = buttons.find(
+    (b) =>
+      isEnabled(b) &&
+      /submit application|complete registration|confirm registration|confirm & submit|submit$/i.test(
+        (b.textContent || "").replace(/\s+/g, " ").trim()
+      )
   );
-  if (submitBtn && !submitBtn.disabled) {
+  if (submitBtn) {
     submitBtn.click();
-    return { submitted: true };
+    return { submitted: true, advanced: false };
   }
-  return { submitted: false };
+
+  const nextBtn = buttons.find(
+    (b) =>
+      isEnabled(b) &&
+      /^(next|continue|review|save & next|save and next|proceed)$/i.test(
+        (b.textContent || "").replace(/\s+/g, " ").trim()
+      )
+  );
+  if (nextBtn) {
+    nextBtn.click();
+    return { submitted: false, advanced: true };
+  }
+
+  return { submitted: false, advanced: false };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

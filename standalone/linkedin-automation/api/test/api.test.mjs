@@ -241,6 +241,57 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
       matchDueSlot(resumed.json().schedule, "2026-12-23 00:16", 16),
       "2026-12-23 00:15"
     );
+
+    // 10. Sync-vault + strict relevance filter blocks Business Development / Senior & company+title dup
+    const ingestFiltered = await app.inject({
+      method: "POST",
+      url: "/api/jobs/ingest",
+      headers: { "x-pairing-token": pairingToken },
+      payload: {
+        scheduleId,
+        jobs: [
+          {
+            linkedinJobId: "unstop_999111",
+            platform: "UNSTOP",
+            title: "Business Development Internship",
+            company: "Solvrex Private Limited",
+            jobUrl: "https://unstop.com/internships/bd-999111",
+          },
+          {
+            linkedinJobId: "unstop_999222",
+            platform: "UNSTOP",
+            title: "Senior Staff Backend Architect",
+            company: "BigCorp",
+            jobUrl: "https://unstop.com/internships/sr-999222",
+          },
+          {
+            linkedinJobId: "998878",
+            platform: "UNSTOP",
+            title: "Backend Developer Intern",
+            company: "Unstop Startup",
+            jobUrl: "https://unstop.com/internships/backend-developer-intern-998878",
+            description: "Node.js TypeScript internship",
+          },
+        ],
+      },
+    });
+    assert.equal(ingestFiltered.statusCode, 200);
+    assert.equal(ingestFiltered.json().insertedCount, 0);
+
+    const syncRes = await app.inject({
+      method: "POST",
+      url: "/api/sync-vault",
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: {
+        profile: { fullName: "Om Maurya", skills: ["Node.js", "TypeScript", "React"] },
+        resumes: [
+          { roleLabel: "Backend Developer Intern", fileName: "OM_MAURYA_RESUME_.pdf", keywords: ["Node.js", "TypeScript"] },
+        ],
+        roleKeywords: ["Backend Developer Intern"],
+      },
+    });
+    assert.equal(syncRes.statusCode, 200);
+    assert.equal(syncRes.json().resumesCount, 1);
   } finally {
     await app.close();
     await store.close();

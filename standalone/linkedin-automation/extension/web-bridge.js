@@ -20,7 +20,13 @@ window.addEventListener("message", (event) => {
   }
 
   if (data.type === "RUN_DUE_NOW") {
-    chrome.runtime.sendMessage({ type: "RUN_DUE_NOW", force: Boolean(data.force) }, (resp) => {
+    chrome.runtime.sendMessage(
+      {
+        type: "RUN_DUE_NOW",
+        force: Boolean(data.force),
+        applyOnly: Boolean(data.applyOnly),
+      },
+      (resp) => {
       window.postMessage(
         {
           source: "cadence-copilot-ext",

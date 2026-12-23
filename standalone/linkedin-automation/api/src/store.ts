@@ -117,6 +117,42 @@ export class StandaloneLinkedInStore {
     return user;
   }
 
+  async findOrCreateFirebaseUser(input: {
+    uid: string;
+    email: string;
+    name: string;
+  }): Promise<UserRecord> {
+    const email = input.email.toLowerCase().trim();
+    const byEmail = await this.findUserByEmail(email);
+    if (byEmail) return byEmail;
+
+    const byId = await this.findUserById(input.uid);
+    if (byId) return byId;
+
+    const user: UserRecord = {
+      id: input.uid || `usr_${crypto.randomUUID()}`,
+      email,
+      passwordHash: `firebase_sso_${crypto.randomUUID()}`,
+      name: input.name || email.split("@")[0],
+      pairingTokenHash: null,
+      extensionLastSeenAt: null,
+      extensionStatus: "DISCONNECTED",
+      createdAt: new Date().toISOString(),
+    };
+    if (this.pool) {
+      await this.pool.query(
+        `INSERT INTO li_users (id, email, password_hash, name, extension_status, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (email) DO NOTHING`,
+        [user.id, user.email, user.passwordHash, user.name, user.extensionStatus, user.createdAt]
+      );
+      return (await this.findUserByEmail(email)) || user;
+    }
+    this.state.users.push(user);
+    this.saveJson();
+    return user;
+  }
+
   async findUserByEmail(email: string): Promise<UserRecord | null> {
     const norm = email.toLowerCase().trim();
     if (this.pool) {
@@ -264,6 +300,56 @@ export class StandaloneLinkedInStore {
     this.state.resumes.unshift(rec);
     this.saveJson();
     return rec;
+  }
+
+  async syncVaultResumes(
+    userId: string,
+    incoming: Array<Omit<ResumeRecord, "id" | "userId" | "createdAt">>
+  ): Promise<ResumeRecord[]> {
+    const clean = incoming
+      .filter((r) => r.roleLabel.trim() && r.fileName.trim())
+      .slice(0, 12);
+    const now = new Date().toISOString();
+    const records: ResumeRecord[] = clean.map((r, idx) => ({
+      ...r,
+      id: `res_sync_${userId.slice(0, 12)}_${idx}_${crypto
+        .createHash("sha1")
+        .update(`${r.roleLabel}:${r.fileName}`)
+        .digest("hex")
+        .slice(0, 8)}`,
+      userId,
+      isDefault: idx === 0 || Boolean(r.isDefault),
+      createdAt: now,
+    }));
+
+    if (this.pool) {
+      await this.pool.query(`DELETE FROM li_resumes WHERE user_id = $1`, [userId]);
+      for (const rec of records) {
+        await this.pool.query(
+          `INSERT INTO li_resumes (id, user_id, role_label, file_name, keywords, summary, storage_url, is_default, created_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9)`,
+          [
+            rec.id,
+            rec.userId,
+            rec.roleLabel,
+            rec.fileName,
+            JSON.stringify(rec.keywords),
+            rec.summary,
+            rec.storageUrl,
+            rec.isDefault,
+            rec.createdAt,
+          ]
+        );
+      }
+      return records;
+    }
+
+    this.state.resumes = [
+      ...records,
+      ...this.state.resumes.filter((r) => r.userId !== userId),
+    ];
+    this.saveJson();
+    return records;
   }
 
   async deleteResume(userId: string, id: string): Promise<boolean> {
@@ -419,9 +505,21 @@ export class StandaloneLinkedInStore {
     input: Omit<DiscoveredJobRecord, "id" | "discoveredAt">
   ): Promise<{ job: DiscoveredJobRecord; inserted: boolean }> {
     if (this.pool) {
+      const normalizedCompany = input.company.trim().toLowerCase().replace(/\s+/g, " ");
+      const normalizedTitle = input.title.trim().toLowerCase().replace(/\s+/g, " ");
       const existing = await this.pool.query(
-        `SELECT * FROM li_jobs WHERE user_id = $1 AND linkedin_job_id = $2`,
-        [input.userId, input.linkedinJobId]
+        `SELECT * FROM li_jobs
+         WHERE user_id = $1
+           AND (
+             linkedin_job_id = $2
+             OR (
+               platform = $3
+               AND LOWER(TRIM(company)) = $4
+               AND LOWER(TRIM(title)) = $5
+             )
+           )
+         LIMIT 1`,
+        [input.userId, input.linkedinJobId, input.platform, normalizedCompany, normalizedTitle]
       );
       if (existing.rows[0]) {
         return { job: this.mapJob(existing.rows[0]), inserted: false };
@@ -447,8 +545,15 @@ export class StandaloneLinkedInStore {
       return { job: rec, inserted: true };
     }
 
+    const normalizedCompany = input.company.trim().toLowerCase().replace(/\s+/g, " ");
+    const normalizedTitle = input.title.trim().toLowerCase().replace(/\s+/g, " ");
     const dup = this.state.jobs.find(
-      (j) => j.userId === input.userId && j.linkedinJobId === input.linkedinJobId
+      (j) =>
+        j.userId === input.userId &&
+        (j.linkedinJobId === input.linkedinJobId ||
+          (j.platform === input.platform &&
+            j.company.trim().toLowerCase().replace(/\s+/g, " ") === normalizedCompany &&
+            j.title.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTitle))
     );
     if (dup) return { job: dup, inserted: false };
     const rec: DiscoveredJobRecord = {
@@ -459,6 +564,60 @@ export class StandaloneLinkedInStore {
     this.state.jobs.unshift(rec);
     this.saveJson();
     return { job: rec, inserted: true };
+  }
+
+  async removeLowRelevanceJobs(userId: string, badIds: string[]): Promise<number> {
+    if (badIds.length === 0) return 0;
+    if (this.pool) {
+      const r = await this.pool.query(
+        `DELETE FROM li_jobs
+         WHERE user_id = $1 AND id = ANY($2::text[]) AND status IN ('DISCOVERED','MATCHED','SKIPPED')`,
+        [userId, badIds]
+      );
+      return r.rowCount || 0;
+    }
+    const before = this.state.jobs.length;
+    const badSet = new Set(badIds);
+    this.state.jobs = this.state.jobs.filter(
+      (j) =>
+        !(
+          j.userId === userId &&
+          badSet.has(j.id) &&
+          (j.status === "DISCOVERED" || j.status === "MATCHED" || j.status === "SKIPPED")
+        )
+    );
+    const removed = before - this.state.jobs.length;
+    if (removed > 0) this.saveJson();
+    return removed;
+  }
+
+  async updateJobScoring(
+    userId: string,
+    jobId: string,
+    patch: {
+      matchScore: number;
+      matchedResumeId: string | null;
+      matchedResumeName: string | null;
+      status: DiscoveredJobRecord["status"];
+    }
+  ): Promise<void> {
+    if (this.pool) {
+      await this.pool.query(
+        `UPDATE li_jobs
+         SET match_score = $3, matched_resume_id = $4, matched_resume_name = $5, status = $6
+         WHERE user_id = $1 AND id = $2`,
+        [userId, jobId, patch.matchScore, patch.matchedResumeId, patch.matchedResumeName, patch.status]
+      );
+      return;
+    }
+    const job = this.state.jobs.find((j) => j.userId === userId && j.id === jobId);
+    if (job) {
+      job.matchScore = patch.matchScore;
+      job.matchedResumeId = patch.matchedResumeId;
+      job.matchedResumeName = patch.matchedResumeName;
+      job.status = patch.status;
+      this.saveJson();
+    }
   }
 
   async updateJobStatus(

@@ -13,6 +13,91 @@ function tokenize(text: string): string[] {
     .filter((w) => w.length > 1);
 }
 
+const BLOCKED_SENIOR_PATTERN =
+  /\b(senior|sr\.?|staff|principal|lead|manager|director|vp|vice\s+president|head\s+of|architect|chief|iii|iv|tier\s*iii)\b/i;
+
+const NON_TECH_NOISE_PATTERN =
+  /\b(business\s+development|sales\s+executive|field\s+sales|telecaller|telesales|bpo|customer\s+support|customer\s+service|human\s+resources|hr\s+intern|recruitment|talent\s+acquisition|digital\s+marketing|social\s+media|content\s+writ|graphic\s+design|video\s+edit|accounting|finance\s+intern|operations\s+executive|data\s+entry|campus\s+ambassador)\b/i;
+
+const STOP_ROLE_WORDS = new Set([
+  "intern",
+  "internship",
+  "developer",
+  "engineer",
+  "engineering",
+  "associate",
+  "trainee",
+  "fresher",
+  "junior",
+  "jr",
+  "remote",
+  "india",
+]);
+
+export function checkJobRelevance(params: {
+  title: string;
+  description: string;
+  roleKeywords: string[];
+  resumes: ResumeRecord[];
+}): { relevant: boolean; reason?: string } {
+  const titleLower = params.title.toLowerCase().trim();
+  const wantedText = [
+    ...params.roleKeywords,
+    ...params.resumes.map((r) => r.roleLabel),
+    ...params.resumes.flatMap((r) => r.keywords),
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  if (BLOCKED_SENIOR_PATTERN.test(titleLower) && !/senior/i.test(wantedText)) {
+    return { relevant: false, reason: "senior_or_lead_role" };
+  }
+
+  if (
+    NON_TECH_NOISE_PATTERN.test(titleLower) &&
+    !NON_TECH_NOISE_PATTERN.test(wantedText)
+  ) {
+    return { relevant: false, reason: "non_target_domain" };
+  }
+
+  const meaningfulRoleTokens = new Set<string>();
+  for (const rk of params.roleKeywords) {
+    for (const w of tokenize(rk)) {
+      if (!STOP_ROLE_WORDS.has(w)) meaningfulRoleTokens.add(w);
+    }
+  }
+  for (const r of params.resumes) {
+    for (const w of tokenize(r.roleLabel)) {
+      if (!STOP_ROLE_WORDS.has(w)) meaningfulRoleTokens.add(w);
+    }
+  }
+
+  if (meaningfulRoleTokens.size === 0) {
+    return { relevant: true };
+  }
+
+  const combined = `${titleLower} ${params.description.toLowerCase().slice(0, 1200)}`;
+  let tokenMatch = false;
+  for (const tok of meaningfulRoleTokens) {
+    if (titleLower.includes(tok) || combined.includes(tok)) {
+      tokenMatch = true;
+      break;
+    }
+  }
+
+  // Fallback check: match against resume keywords inside title/description
+  if (!tokenMatch) {
+    const resumeKws = params.resumes.flatMap((r) => r.keywords).map((k) => k.toLowerCase().trim());
+    let kwHits = 0;
+    for (const kw of resumeKws) {
+      if (kw && combined.includes(kw)) kwHits++;
+    }
+    if (kwHits >= 2) tokenMatch = true;
+  }
+
+  return tokenMatch ? { relevant: true } : { relevant: false, reason: "role_mismatch" };
+}
+
 export function scoreJobAndSelectResume(params: {
   title: string;
   description: string;
@@ -23,6 +108,8 @@ export function scoreJobAndSelectResume(params: {
 }): {
   matchScore: number;
   matchedResume: ResumeRecord | null;
+  isRelevant: boolean;
+  rejectReason?: string;
 } {
   const jobText = `${params.title} ${params.description}`.toLowerCase();
   const titleLower = params.title.toLowerCase();
@@ -48,15 +135,29 @@ export function scoreJobAndSelectResume(params: {
     }
   }
 
+  const roleKeywords = params.schedule?.roleKeywords || [];
+  const rel = checkJobRelevance({
+    title: params.title,
+    description: params.description,
+    roleKeywords,
+    resumes: params.resumes,
+  });
+
   let score = 20;
 
   // Role keyword alignment (max +35)
-  const roleKeywords = params.schedule?.roleKeywords || [];
   if (roleKeywords.length > 0) {
-    const matchedRole = roleKeywords.some((rk) =>
+    const matchedExact = roleKeywords.some((rk) =>
       titleLower.includes(rk.toLowerCase()) || jobText.includes(rk.toLowerCase())
     );
-    if (matchedRole) score += 35;
+    const meaningfulMatches = roleKeywords.filter((rk) =>
+      tokenize(rk)
+        .filter((w) => !STOP_ROLE_WORDS.has(w))
+        .some((w) => titleLower.includes(w))
+    ).length;
+
+    if (matchedExact) score += 35;
+    else if (meaningfulMatches > 0) score += 28;
   } else if (bestResumeHits > 0) {
     score += 25;
   }
@@ -86,9 +187,12 @@ export function scoreJobAndSelectResume(params: {
     score += 15;
   }
 
+  const clampedScore = Math.max(0, Math.min(100, score));
   return {
-    matchScore: Math.max(0, Math.min(100, score)),
+    matchScore: clampedScore,
     matchedResume: bestResume,
+    isRelevant: rel.relevant && clampedScore >= 45,
+    rejectReason: rel.reason,
   };
 }
 

@@ -1,4 +1,5 @@
 const ALARM_NAME = "linkedin_auto_poll";
+let isCycleRunning = false;
 
 function ensureAlarm() {
   chrome.alarms.get(ALARM_NAME, (existing) => {
@@ -20,13 +21,16 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
-    void runDueCycle(false);
+    void runDueCycle({ force: false, applyOnly: false });
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "RUN_DUE_NOW") {
-    void runDueCycle(Boolean(msg.force)).then((message) => sendResponse({ message }));
+    void runDueCycle({
+      force: Boolean(msg.force),
+      applyOnly: Boolean(msg.applyOnly),
+    }).then((message) => sendResponse({ message }));
     return true;
   }
   return false;
@@ -38,6 +42,7 @@ function buildSearchTargets(schedule) {
   const keywords = (schedule.roleKeywords || []).join(" OR ");
   const location = (schedule.locations && schedule.locations[0]) || "India";
 
+  // Server already fetches Unstop public listings directly; Extension only opens LinkedIn search
   if (platform === "LINKEDIN" || platform === "BOTH") {
     const params = new URLSearchParams({ keywords, location });
     if (schedule.easyApplyOnly) params.set("f_AL", "true");
@@ -47,17 +52,6 @@ function buildSearchTargets(schedule) {
     targets.push({
       platform: "LINKEDIN",
       url: `https://www.linkedin.com/jobs/search/?${params.toString()}`,
-    });
-  }
-
-  if (platform === "UNSTOP" || platform === "BOTH") {
-    const q = encodeURIComponent(
-      (schedule.roleKeywords && schedule.roleKeywords[0]) || "developer intern"
-    );
-    const section = schedule.jobType === "FULL_TIME" ? "jobs" : "internships";
-    targets.push({
-      platform: "UNSTOP",
-      url: `https://unstop.com/${section}?search=${q}`,
     });
   }
 
@@ -118,97 +112,197 @@ async function reportJob(apiUrl, pairingToken, payload) {
   }).catch(() => {});
 }
 
-async function processEasyApplyJob(apiUrl, pairingToken, job, autoSubmit) {
-  const tab = await chrome.tabs.create({ url: job.jobUrl, active: true });
-  await waitForTabComplete(tab.id, 12000);
-  await sleep(randomDelay(2500, 4000));
-
-  const openRes = await chrome.tabs
-    .sendMessage(tab.id, { type: "OPEN_EASY_APPLY" })
-    .catch(() => null);
-
-  if (!openRes || openRes.captchaDetected) {
-    await reportJob(apiUrl, pairingToken, {
-      jobId: job.id,
-      status: "PAUSED_CAPTCHA",
-      notes: "Security verification / CAPTCHA detected",
-    });
-    await chrome.storage.local.set({
-      paused: true,
-      lastStatus: "Paused: security check/CAPTCHA detected. Complete manually.",
-    });
-    return { paused: true };
-  }
-
-  if (!openRes.opened) {
-    await reportJob(apiUrl, pairingToken, {
-      jobId: job.id,
-      status: "SKIPPED",
-      notes: "Easy Apply / Quick Apply button not available on page",
-    });
+async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
+  // Never spawn active foreground spam tabs; open silently in background unless assisted review is ready
+  const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
+  const closeTabSafely = async () => {
     await chrome.tabs.remove(tab.id).catch(() => {});
-    return { paused: false };
-  }
+  };
 
-  await sleep(randomDelay(1800, 3000));
-  const readRes = await chrome.tabs
-    .sendMessage(tab.id, { type: "READ_MODAL_FIELDS" })
-    .catch(() => ({ fields: [] }));
+  try {
+    await waitForTabComplete(tab.id, 14000);
+    await sleep(randomDelay(2500, 3800));
 
-  const planRes = await fetch(`${apiUrl}/api/extension/fill-plan`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-pairing-token": pairingToken,
-    },
-    body: JSON.stringify({ jobId: job.id, fields: readRes.fields || [] }),
-  });
-  const plan = await planRes.json();
+    const openRes = await chrome.tabs
+      .sendMessage(tab.id, { type: "OPEN_EASY_APPLY" })
+      .catch(() => null);
 
-  if (plan.filled && Object.keys(plan.filled).length > 0) {
-    await chrome.tabs
-      .sendMessage(tab.id, { type: "FILL_MODAL_FIELDS", filled: plan.filled })
-      .catch(() => {});
-  }
+    if (!openRes) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "NEEDS_USER_INPUT",
+        missingQuestions: ["Page did not expose extension form — open link to review"],
+        notes: "Content script did not respond",
+      });
+      await closeTabSafely();
+      return { paused: false, outcome: "NEEDS_USER_INPUT" };
+    }
 
-  if (!plan.readyToSubmit) {
+    if (openRes.captchaDetected) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "PAUSED_CAPTCHA",
+        notes: "Security verification / CAPTCHA detected",
+      });
+      await chrome.storage.local.set({
+        paused: true,
+        lastStatus: "Paused: security check/CAPTCHA detected. Complete manually.",
+      });
+      await closeTabSafely();
+      return { paused: true, outcome: "PAUSED_CAPTCHA" };
+    }
+
+    if (openRes.loginRequired) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "NEEDS_USER_INPUT",
+        missingQuestions: [`Sign in to ${job.platform} in Chrome browser, then click Retry`],
+        notes: "Platform login required",
+      });
+      await closeTabSafely();
+      return { paused: false, outcome: "NEEDS_USER_INPUT" };
+    }
+
+    if (openRes.alreadyApplied) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "APPLIED",
+        notes: "Already submitted on platform",
+      });
+      await closeTabSafely();
+      return { paused: false, outcome: "APPLIED" };
+    }
+
+    if (!openRes.opened) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "NEEDS_USER_INPUT",
+        missingQuestions: ["External application URL or custom registration portal"],
+        notes: "No instant Easy Apply / Quick Register button found",
+      });
+      await closeTabSafely();
+      return { paused: false, outcome: "NEEDS_USER_INPUT" };
+    }
+
+    // Multi-step sequential form fill loop (up to 5 steps)
+    const filledSummary = {};
+    for (let step = 0; step < 5; step++) {
+      await sleep(randomDelay(1600, 2600));
+      const readRes = await chrome.tabs
+        .sendMessage(tab.id, { type: "READ_MODAL_FIELDS" })
+        .catch(() => ({ fields: [], captchaDetected: false }));
+
+      if (readRes?.captchaDetected) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "PAUSED_CAPTCHA",
+          notes: "CAPTCHA detected mid-application",
+        });
+        await chrome.storage.local.set({
+          paused: true,
+          lastStatus: "Paused: CAPTCHA detected mid-form.",
+        });
+        await closeTabSafely();
+        return { paused: true, outcome: "PAUSED_CAPTCHA" };
+      }
+
+      const planRes = await fetch(`${apiUrl}/api/extension/fill-plan`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-pairing-token": pairingToken,
+        },
+        body: JSON.stringify({ jobId: job.id, fields: readRes?.fields || [] }),
+      });
+      const plan = await planRes.json();
+
+      if (plan.filled && Object.keys(plan.filled).length > 0) {
+        Object.assign(filledSummary, plan.filled);
+        await chrome.tabs
+          .sendMessage(tab.id, { type: "FILL_MODAL_FIELDS", filled: plan.filled })
+          .catch(() => {});
+        await sleep(800);
+      }
+
+      if (!plan.readyToSubmit) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "NEEDS_USER_INPUT",
+          filledAnswers: filledSummary,
+          missingQuestions: plan.missing || ["Extra custom questions need your answer"],
+          notes: "Moved to Needs Extra Details list automatically",
+        });
+        await closeTabSafely();
+        return { paused: false, outcome: "NEEDS_USER_INPUT" };
+      }
+
+      if (!autoSubmit) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "FORM_FILLED_READY",
+          filledAnswers: filledSummary,
+          notes: "Form pre-filled; ready for 1-click submit",
+        });
+        // Bring only this ONE ready tab to focus in ASSISTED mode
+        await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+        return { paused: false, outcome: "FORM_FILLED_READY" };
+      }
+
+      await sleep(randomDelay(1800, 3200));
+      const clickRes = await chrome.tabs
+        .sendMessage(tab.id, { type: "CLICK_SUBMIT_OR_NEXT" })
+        .catch(() => ({ submitted: false, advanced: false }));
+
+      if (clickRes?.submitted) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "APPLIED",
+          filledAnswers: filledSummary,
+          notes: `Auto-submitted cleanly on step ${step + 1}`,
+        });
+        await sleep(2200);
+        await closeTabSafely();
+        return { paused: false, outcome: "APPLIED" };
+      }
+
+      if (!clickRes?.advanced) {
+        // Neither Final Submit nor Next/Review button was available -> move to Needs Extra Details & close tab
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "NEEDS_USER_INPUT",
+          filledAnswers: filledSummary,
+          missingQuestions: ["Multi-step form or resume upload requires one-time manual review"],
+          notes: "Could not find enabled Next/Submit button; moved to Needs Extra Details",
+        });
+        await closeTabSafely();
+        return { paused: false, outcome: "NEEDS_USER_INPUT" };
+      }
+    }
+
     await reportJob(apiUrl, pairingToken, {
       jobId: job.id,
       status: "NEEDS_USER_INPUT",
-      filledAnswers: plan.filled || {},
-      missingQuestions: plan.missing || [],
-      notes: "Waiting for user to answer unmapped fields",
+      filledAnswers: filledSummary,
+      missingQuestions: ["Form exceeded 5 steps — review manually"],
+      notes: "Step limit reached safely",
     });
-    return { paused: false };
+    await closeTabSafely();
+    return { paused: false, outcome: "NEEDS_USER_INPUT" };
+  } catch (err) {
+    await closeTabSafely();
+    return { paused: false, outcome: `ERROR: ${err.message}` };
   }
-
-  if (!autoSubmit) {
-    return { paused: false };
-  }
-
-  await sleep(randomDelay(2500, 4500));
-  const submitRes = await chrome.tabs
-    .sendMessage(tab.id, { type: "CLICK_SUBMIT_OR_NEXT" })
-    .catch(() => ({ submitted: false }));
-
-  if (submitRes?.submitted) {
-    await reportJob(apiUrl, pairingToken, {
-      jobId: job.id,
-      status: "APPLIED",
-      filledAnswers: plan.filled || {},
-      notes: "Submitted via Easy Apply",
-    });
-    await sleep(2000);
-    await chrome.tabs.remove(tab.id).catch(() => {});
-  }
-  return { paused: false };
 }
 
-async function runDueCycle(force) {
+async function runDueCycle({ force = false, applyOnly = false } = {}) {
+  if (isCycleRunning) {
+    return "Cycle already running — waiting for current job to finish.";
+  }
   const cfg = await chrome.storage.local.get(["apiUrl", "pairingToken", "paused"]);
   if (cfg.paused) return "Paused by user.";
   if (!cfg.apiUrl || !cfg.pairingToken) return "Extension not paired yet.";
 
+  isCycleRunning = true;
   try {
     const dueRes = await fetch(
       `${cfg.apiUrl}/api/extension/due-tasks${force ? "?force=1" : ""}`,
@@ -220,7 +314,7 @@ async function runDueCycle(force) {
     let totalExtracted = 0;
     let totalInserted = 0;
 
-    if (due.dueSchedules && due.dueSchedules.length > 0) {
+    if (!applyOnly && due.dueSchedules && due.dueSchedules.length > 0) {
       for (const schedule of due.dueSchedules) {
         const targets = buildSearchTargets(schedule);
         for (const target of targets) {
@@ -256,27 +350,30 @@ async function runDueCycle(force) {
       }
     }
 
-    const autoSchedule = (due.dueSchedules || []).find((s) => s.mode === "AUTO");
+    let applyOutcome = "";
     if (due.applyQueue && due.applyQueue.length > 0 && due.remainingQuota > 0) {
       const nextJob = due.applyQueue[0];
-      const res = await processEasyApplyJob(
+      const res = await processSingleApplication(
         cfg.apiUrl,
         cfg.pairingToken,
         nextJob,
-        Boolean(autoSchedule)
+        Boolean(due.autoModeEnabled)
       );
       if (res.paused) return "Paused due to platform security check.";
+      applyOutcome = ` · Auto-Apply: ${nextJob.company} -> ${res.outcome}`;
     }
 
     const msg =
       totalExtracted > 0
-        ? `Synced ${due.istSlot}: ${totalExtracted} scanned (${totalInserted} new). Quota left: ${due.remainingQuota}.`
-        : `Synced ${due.istSlot}. No new due cards yet. Quota left: ${due.remainingQuota}.`;
+        ? `Synced ${due.istSlot}: ${totalExtracted} LinkedIn scanned (${totalInserted} new)${applyOutcome}. Quota left: ${due.remainingQuota}.`
+        : `Synced ${due.istSlot}${applyOutcome || " · Queue checked"}. Quota left: ${due.remainingQuota}.`;
     await chrome.storage.local.set({ lastStatus: msg });
     return msg;
   } catch (err) {
     const msg = `Sync error: ${err.message}`;
     await chrome.storage.local.set({ lastStatus: msg });
     return msg;
+  } finally {
+    isCycleRunning = false;
   }
 }
