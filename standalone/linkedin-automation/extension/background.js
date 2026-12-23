@@ -1,7 +1,21 @@
 const ALARM_NAME = "linkedin_auto_poll";
 
+function ensureAlarm() {
+  chrome.alarms.get(ALARM_NAME, (existing) => {
+    if (!existing) {
+      chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+    }
+  });
+}
+
+ensureAlarm();
+
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 5 });
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -37,7 +51,9 @@ function buildSearchTargets(schedule) {
   }
 
   if (platform === "UNSTOP" || platform === "BOTH") {
-    const q = encodeURIComponent((schedule.roleKeywords && schedule.roleKeywords[0]) || "developer intern");
+    const q = encodeURIComponent(
+      (schedule.roleKeywords && schedule.roleKeywords[0]) || "developer intern"
+    );
     const section = schedule.jobType === "FULL_TIME" ? "jobs" : "internships";
     targets.push({
       platform: "UNSTOP",
@@ -56,6 +72,41 @@ function randomDelay(minMs, maxMs) {
   return minMs + Math.floor(Math.random() * (maxMs - minMs));
 }
 
+function waitForTabComplete(tabId, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") {
+        finish();
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    setTimeout(finish, timeoutMs);
+  });
+}
+
+async function extractWithRetries(tabId, platform) {
+  await waitForTabComplete(tabId, 12000);
+  await sleep(2200);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const extracted = await chrome.tabs
+      .sendMessage(tabId, { type: "EXTRACT_JOBS", platform })
+      .catch(() => null);
+    if (extracted?.captchaDetected) return extracted;
+    if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
+      return extracted;
+    }
+    await sleep(2200);
+  }
+  return { captchaDetected: false, jobs: [] };
+}
+
 async function reportJob(apiUrl, pairingToken, payload) {
   await fetch(`${apiUrl}/api/extension/report`, {
     method: "POST",
@@ -69,7 +120,8 @@ async function reportJob(apiUrl, pairingToken, payload) {
 
 async function processEasyApplyJob(apiUrl, pairingToken, job, autoSubmit) {
   const tab = await chrome.tabs.create({ url: job.jobUrl, active: true });
-  await sleep(randomDelay(4500, 6500));
+  await waitForTabComplete(tab.id, 12000);
+  await sleep(randomDelay(2500, 4000));
 
   const openRes = await chrome.tabs
     .sendMessage(tab.id, { type: "OPEN_EASY_APPLY" })
@@ -83,7 +135,7 @@ async function processEasyApplyJob(apiUrl, pairingToken, job, autoSubmit) {
     });
     await chrome.storage.local.set({
       paused: true,
-      lastStatus: "Paused: LinkedIn security check/CAPTCHA detected. Complete manually.",
+      lastStatus: "Paused: security check/CAPTCHA detected. Complete manually.",
     });
     return { paused: true };
   }
@@ -92,7 +144,7 @@ async function processEasyApplyJob(apiUrl, pairingToken, job, autoSubmit) {
     await reportJob(apiUrl, pairingToken, {
       jobId: job.id,
       status: "SKIPPED",
-      notes: "Easy Apply button not available on page",
+      notes: "Easy Apply / Quick Apply button not available on page",
     });
     await chrome.tabs.remove(tab.id).catch(() => {});
     return { paused: false };
@@ -131,7 +183,6 @@ async function processEasyApplyJob(apiUrl, pairingToken, job, autoSubmit) {
   }
 
   if (!autoSubmit) {
-    // ASSISTED mode: leave tab open with fields pre-filled for 1-click user review/submit
     return { paused: false };
   }
 
@@ -166,15 +217,17 @@ async function runDueCycle(force) {
     if (!dueRes.ok) return `API error: ${dueRes.status}`;
     const due = await dueRes.json();
 
+    let totalExtracted = 0;
+    let totalInserted = 0;
+
     if (due.dueSchedules && due.dueSchedules.length > 0) {
       for (const schedule of due.dueSchedules) {
         const targets = buildSearchTargets(schedule);
         for (const target of targets) {
           const tab = await chrome.tabs.create({ url: target.url, active: false });
-          await sleep(5500);
-          const extracted = await chrome.tabs
-            .sendMessage(tab.id, { type: "EXTRACT_JOBS", platform: target.platform })
-            .catch(() => null);
+          const extracted = await extractWithRetries(tab.id, target.platform);
+          await chrome.tabs.remove(tab.id).catch(() => {});
+
           if (extracted?.captchaDetected) {
             await chrome.storage.local.set({
               paused: true,
@@ -183,7 +236,8 @@ async function runDueCycle(force) {
             return `Paused due to ${target.platform} security check.`;
           }
           if (Array.isArray(extracted?.jobs) && extracted.jobs.length > 0) {
-            await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
+            totalExtracted += extracted.jobs.length;
+            const ingestRes = await fetch(`${cfg.apiUrl}/api/jobs/ingest`, {
               method: "POST",
               headers: {
                 "content-type": "application/json",
@@ -195,8 +249,9 @@ async function runDueCycle(force) {
                 jobs: extracted.jobs,
               }),
             });
+            const ingJson = await ingestRes.json().catch(() => ({}));
+            totalInserted += Number(ingJson.insertedCount || 0);
           }
-          await chrome.tabs.remove(tab.id).catch(() => {});
         }
       }
     }
@@ -210,10 +265,13 @@ async function runDueCycle(force) {
         nextJob,
         Boolean(autoSchedule)
       );
-      if (res.paused) return "Paused due to LinkedIn security check.";
+      if (res.paused) return "Paused due to platform security check.";
     }
 
-    const msg = `Synced at ${due.istSlot}. Remaining quota: ${due.remainingQuota}.`;
+    const msg =
+      totalExtracted > 0
+        ? `Synced ${due.istSlot}: ${totalExtracted} scanned (${totalInserted} new). Quota left: ${due.remainingQuota}.`
+        : `Synced ${due.istSlot}. No new due cards yet. Quota left: ${due.remainingQuota}.`;
     await chrome.storage.local.set({ lastStatus: msg });
     return msg;
   } catch (err) {

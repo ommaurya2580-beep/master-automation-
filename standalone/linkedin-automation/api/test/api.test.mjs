@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StandaloneLinkedInStore } from "../dist/store.js";
-import { buildLinkedInApp } from "../dist/app.js";
+import { buildLinkedInApp, matchDueSlot, normalizeScheduleTime } from "../dist/app.js";
 
 test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume matching, fill-plan, and apply report", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "li-auto-test-"));
@@ -216,6 +216,31 @@ test("Standalone LinkedIn Automation API: auth, pairing, deduplication, resume m
     assert.equal(due.statusCode, 200);
     assert.equal(due.json().todayApplied, 1);
     assert.equal(due.json().remainingQuota, 9);
+
+    // 9. Patch schedule pause/resume + IST slot normalization
+    assert.equal(normalizeScheduleTime("0:15"), "00:15");
+    const patched = await app.inject({
+      method: "PATCH",
+      url: `/api/schedules/${scheduleId}`,
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: { enabled: false, mode: "PAUSED", scheduleTimesIst: ["00:15", "18:00"] },
+    });
+    assert.equal(patched.statusCode, 200);
+    assert.equal(patched.json().schedule.enabled, false);
+    assert.deepEqual(patched.json().schedule.scheduleTimesIst, ["00:15", "18:00"]);
+    assert.equal(matchDueSlot(patched.json().schedule, "2026-12-23 00:16", 16), null);
+
+    const resumed = await app.inject({
+      method: "PATCH",
+      url: `/api/schedules/${scheduleId}`,
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: { enabled: true, mode: "ASSISTED" },
+    });
+    assert.equal(resumed.statusCode, 200);
+    assert.equal(
+      matchDueSlot(resumed.json().schedule, "2026-12-23 00:16", 16),
+      "2026-12-23 00:15"
+    );
   } finally {
     await app.close();
     await store.close();

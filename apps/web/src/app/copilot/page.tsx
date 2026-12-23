@@ -3,12 +3,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
+  Clock,
+  ExternalLink,
   KeyRound,
   LogOut,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
+  Rocket,
   ShieldCheck,
   Trash2,
+  XCircle,
 } from "lucide-react";
 import {
   Panel,
@@ -68,6 +74,7 @@ interface CopilotSchedule {
   dailyApplyLimit: number;
   mode: "ASSISTED" | "AUTO" | "PAUSED";
   enabled: boolean;
+  lastRunSlot?: string | null;
 }
 
 interface CopilotJob {
@@ -95,6 +102,16 @@ interface CopilotApplication {
   appliedAt: string;
 }
 
+function formatTime12h(hhmm: string): string {
+  const [hStr, mStr] = hhmm.split(":");
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return hhmm;
+  const ampm = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
+}
+
 export default function ApplyCopilotPage() {
   const [token, setToken] = useState<string>("");
   const [user, setUser] = useState<CopilotUser | null>(null);
@@ -102,12 +119,14 @@ export default function ApplyCopilotPage() {
   const [authPassword, setAuthPassword] = useState("");
   const [authError, setAuthError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [runningSearch, setRunningSearch] = useState(false);
 
   const [pairingToken, setPairingToken] = useState("");
   const [activeTab, setActiveTab] = useState<
     "schedules" | "profile" | "answers" | "jobs" | "apps"
   >("schedules");
   const [platformFilter, setPlatformFilter] = useState<"ALL" | "LINKEDIN" | "UNSTOP">("ALL");
+  const [statusFilter, setStatusFilter] = useState<string>("ALL");
 
   const [schedules, setSchedules] = useState<CopilotSchedule[]>([]);
   const [resumes, setResumes] = useState<CopilotResume[]>([]);
@@ -116,12 +135,13 @@ export default function ApplyCopilotPage() {
   const [applications, setApplications] = useState<CopilotApplication[]>([]);
   const [todayApplied, setTodayApplied] = useState(0);
 
-  // Schedule form
+  // Schedule builder form
   const [schName, setSchName] = useState("");
   const [schPlatform, setSchPlatform] = useState<"BOTH" | "LINKEDIN" | "UNSTOP">("BOTH");
   const [schRoles, setSchRoles] = useState("Backend Developer Intern, AI Engineer Intern");
   const [schLocs, setSchLocs] = useState("Noida, Delhi NCR, Remote");
-  const [schTimes, setSchTimes] = useState("10:00, 18:00");
+  const [schTimesList, setSchTimesList] = useState<string[]>(["10:00", "18:00"]);
+  const [newTimeInput, setNewTimeInput] = useState("21:00");
   const [schLimit, setSchLimit] = useState(15);
   const [schMode, setSchMode] = useState<"ASSISTED" | "AUTO" | "PAUSED">("ASSISTED");
 
@@ -145,6 +165,8 @@ export default function ApplyCopilotPage() {
   const [ansPattern, setAnsPattern] = useState("");
   const [ansValue, setAnsValue] = useState("");
   const [noticeMsg, setNoticeMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [extBridgeStatus, setExtBridgeStatus] = useState<string>("");
 
   const apiFetch = useCallback(
     async <T,>(path: string, init?: RequestInit, overrideToken?: string): Promise<T> => {
@@ -167,7 +189,7 @@ export default function ApplyCopilotPage() {
   );
 
   const hydrate = useCallback(
-    async (overrideToken?: string) => {
+    async (overrideToken?: string, silent?: boolean) => {
       const activeToken = overrideToken ?? token;
       if (!activeToken) return;
       try {
@@ -182,7 +204,7 @@ export default function ApplyCopilotPage() {
           apiFetch<{ jobs: CopilotJob[]; todayApplied: number }>("/api/jobs", undefined, activeToken),
           apiFetch<{ applications: CopilotApplication[] }>("/api/applications", undefined, activeToken),
         ]);
-        if (profRes.profile) {
+        if (profRes.profile && !silent) {
           const p = profRes.profile;
           setProfName(p.fullName || "");
           setProfEmail(p.email || "");
@@ -203,9 +225,11 @@ export default function ApplyCopilotPage() {
         setTodayApplied(jobRes.todayApplied || 0);
         setApplications(appRes.applications || []);
       } catch {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-        setToken("");
-        setUser(null);
+        if (!silent) {
+          localStorage.removeItem(TOKEN_STORAGE_KEY);
+          setToken("");
+          setUser(null);
+        }
       }
     },
     [apiFetch, token]
@@ -223,8 +247,36 @@ export default function ApplyCopilotPage() {
     };
   }, [hydrate]);
 
+  // Listen to Chrome Extension web-bridge status events & ping on mount
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const d = event.data as { source?: string; type?: string; message?: string; lastStatus?: string };
+      if (!d || d.source !== "cadence-copilot-ext") return;
+      if (d.type === "EXTENSION_PONG" && d.lastStatus) {
+        setExtBridgeStatus(d.lastStatus);
+      } else if (d.type === "RUN_RESULT" && d.message) {
+        setExtBridgeStatus(d.message);
+        void hydrate(undefined, true);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    window.postMessage({ source: "cadence-copilot-web", type: "PING_EXTENSION" }, "*");
+    return () => window.removeEventListener("message", onMessage);
+  }, [hydrate]);
+
+  // Periodic live refresh every 15s while dashboard is open
+  useEffect(() => {
+    if (!token) return;
+    const id = setInterval(() => {
+      void hydrate(token, true);
+    }, 15_000);
+    return () => clearInterval(id);
+  }, [token, hydrate]);
+
   async function handleAuth(mode: "login" | "register") {
     setAuthError("");
+    setErrorMsg("");
     setBusy(true);
     try {
       const data = await apiFetch<{ token: string; user: CopilotUser }>(`/api/auth/${mode}`, {
@@ -251,20 +303,45 @@ export default function ApplyCopilotPage() {
 
   async function handleGeneratePairing() {
     setBusy(true);
+    setErrorMsg("");
     try {
       const res = await apiFetch<{ pairingToken: string }>("/api/pairing/create", {
         method: "POST",
       });
       setPairingToken(res.pairingToken);
-      setNoticeMsg("Pairing token generated. Paste it into the Chrome Extension popup.");
+      setNoticeMsg("Pairing token generated. Paste it into the Chrome Extension popup and click Connect.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to generate pairing token");
     } finally {
       setBusy(false);
     }
   }
 
+  function addTimeChip() {
+    const clean = newTimeInput.trim();
+    if (!/^\d{2}:\d{2}$/.test(clean)) return;
+    if (!schTimesList.includes(clean)) {
+      setSchTimesList([...schTimesList, clean].slice(0, 8));
+    }
+  }
+
+  function removeTimeChip(t: string) {
+    if (schTimesList.length <= 1) return;
+    setSchTimesList(schTimesList.filter((item) => item !== t));
+  }
+
   async function handleAddSchedule(e: React.FormEvent) {
     e.preventDefault();
-    if (!schName.trim()) return;
+    setErrorMsg("");
+    if (!schName.trim()) {
+      setErrorMsg("Please enter a schedule name (e.g. Backend Internships).");
+      return;
+    }
+    const roleKeywords = schRoles.split(",").map((s) => s.trim()).filter(Boolean);
+    if (roleKeywords.length === 0) {
+      setErrorMsg("Please enter at least one role keyword.");
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch("/api/schedules", {
@@ -272,29 +349,90 @@ export default function ApplyCopilotPage() {
         body: JSON.stringify({
           name: schName.trim(),
           platform: schPlatform,
-          roleKeywords: schRoles.split(",").map((s) => s.trim()).filter(Boolean),
+          roleKeywords,
           locations: schLocs.split(",").map((s) => s.trim()).filter(Boolean),
-          scheduleTimesIst: schTimes.split(",").map((s) => s.trim()).filter(Boolean),
+          scheduleTimesIst: schTimesList,
           dailyApplyLimit: Number(schLimit) || 15,
           mode: schMode,
         }),
       });
       setSchName("");
-      setNoticeMsg("Schedule saved to dedicated Neon DB.");
-      await hydrate();
+      setNoticeMsg("Schedule saved to Neon DB. Server runs Unstop automatically & Chrome Extension runs LinkedIn.");
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save schedule");
     } finally {
       setBusy(false);
     }
   }
 
+  async function handleToggleSchedule(s: CopilotSchedule) {
+    setErrorMsg("");
+    try {
+      const nextEnabled = !s.enabled;
+      const nextMode = nextEnabled && s.mode === "PAUSED" ? "ASSISTED" : s.mode;
+      await apiFetch(`/api/schedules/${s.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: nextEnabled, mode: nextMode }),
+      });
+      setNoticeMsg(`${s.name} is now ${nextEnabled ? "ACTIVE" : "PAUSED"}.`);
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to update schedule");
+    }
+  }
+
+  async function handleRunScheduleNow(scheduleId?: string) {
+    setRunningSearch(true);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      const endpoint = scheduleId ? `/api/schedules/${scheduleId}/run` : "/api/jobs/run-now";
+      const res = await apiFetch<{
+        unstopFound: number;
+        unstopInserted: number;
+        queuedForExtension: boolean;
+        errors?: string[];
+      }>(endpoint, { method: "POST" });
+
+      // Wake Chrome Extension immediately if installed in this browser
+      window.postMessage({ source: "cadence-copilot-web", type: "RUN_DUE_NOW", force: true }, "*");
+
+      const parts = [
+        `Unstop live scan: ${res.unstopFound} active roles found (${res.unstopInserted} new saved)`,
+      ];
+      if (res.queuedForExtension) {
+        parts.push("LinkedIn queued for Chrome Extension");
+      }
+      setNoticeMsg(parts.join(" · ") + ".");
+      if (res.errors && res.errors.length > 0) {
+        setErrorMsg(res.errors[0]);
+      }
+      await hydrate(undefined, true);
+      if (res.unstopInserted > 0 || res.unstopFound > 0) {
+        setActiveTab("jobs");
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to trigger search");
+    } finally {
+      setRunningSearch(false);
+    }
+  }
+
   async function handleDeleteSchedule(id: string) {
-    await apiFetch(`/api/schedules/${id}`, { method: "DELETE" });
-    await hydrate();
+    setErrorMsg("");
+    try {
+      await apiFetch(`/api/schedules/${id}`, { method: "DELETE" });
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete schedule");
+    }
   }
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
+    setErrorMsg("");
     try {
       await apiFetch("/api/profile", {
         method: "PUT",
@@ -312,8 +450,10 @@ export default function ApplyCopilotPage() {
           skills: profSkills.split(",").map((s) => s.trim()).filter(Boolean),
         }),
       });
-      setNoticeMsg("Candidate profile saved.");
-      await hydrate();
+      setNoticeMsg("Verified candidate profile saved.");
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save profile");
     } finally {
       setBusy(false);
     }
@@ -321,7 +461,11 @@ export default function ApplyCopilotPage() {
 
   async function handleAddResume(e: React.FormEvent) {
     e.preventDefault();
-    if (!resRole.trim() || !resFile.trim()) return;
+    setErrorMsg("");
+    if (!resRole.trim() || !resFile.trim()) {
+      setErrorMsg("Role label and PDF filename are required.");
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch("/api/resumes", {
@@ -335,15 +479,31 @@ export default function ApplyCopilotPage() {
       setResRole("");
       setResFile("");
       setResKeywords("");
-      await hydrate();
+      setNoticeMsg("Resume mapping added.");
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to add resume mapping");
     } finally {
       setBusy(false);
     }
   }
 
+  async function handleDeleteResume(id: string) {
+    try {
+      await apiFetch(`/api/resumes/${id}`, { method: "DELETE" });
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete resume");
+    }
+  }
+
   async function handleAddAnswer(e: React.FormEvent) {
     e.preventDefault();
-    if (!ansPattern.trim() || !ansValue.trim()) return;
+    setErrorMsg("");
+    if (!ansPattern.trim() || !ansValue.trim()) {
+      setErrorMsg("Question pattern and verified answer are required.");
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch("/api/answers", {
@@ -355,25 +515,60 @@ export default function ApplyCopilotPage() {
       });
       setAnsPattern("");
       setAnsValue("");
-      await hydrate();
+      setNoticeMsg("Answer memory saved.");
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save answer");
     } finally {
       setBusy(false);
     }
   }
 
+  async function handleDeleteAnswer(id: string) {
+    try {
+      await apiFetch(`/api/answers/${id}`, { method: "DELETE" });
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete answer");
+    }
+  }
+
+  async function handleJobStatusChange(jobId: string, status: "MATCHED" | "SKIPPED" | "APPLIED") {
+    try {
+      await apiFetch(`/api/jobs/${jobId}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      await hydrate(undefined, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to update job status");
+    }
+  }
+
   const filteredJobs = useMemo(() => {
-    if (platformFilter === "ALL") return jobs;
-    return jobs.filter((j) => j.platform === platformFilter);
-  }, [jobs, platformFilter]);
+    return jobs.filter((j) => {
+      if (platformFilter !== "ALL" && j.platform !== platformFilter) return false;
+      if (statusFilter !== "ALL" && j.status !== statusFilter) return false;
+      return true;
+    });
+  }, [jobs, platformFilter, statusFilter]);
 
   return (
     <div className="space-y-6">
       <SectionHeader
         title="LinkedIn & Unstop Apply Copilot"
-        subtitle="Isolated backend (linkedin-auto-api) & dedicated Neon DB via your Chrome Extension session."
+        subtitle="Isolated Neon DB & API (linkedin-auto-api) + Chrome Extension form-filler. Unstop runs on schedule & on-demand; LinkedIn runs via Chrome Extension."
         actions={
           user ? (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                disabled={runningSearch}
+                onClick={() => void handleRunScheduleNow()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-60"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                {runningSearch ? "Searching..." : "Run Search & Match Now"}
+              </button>
               <button
                 onClick={() => void hydrate()}
                 className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle"
@@ -449,12 +644,24 @@ export default function ApplyCopilotPage() {
       ) : (
         <>
           {noticeMsg ? (
-            <div className="flex items-center justify-between rounded-md border border-line bg-subtle px-3 py-2 text-[12px] text-ink">
+            <div className="flex items-center justify-between rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[12px] text-ink">
               <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 {noticeMsg}
               </span>
               <button onClick={() => setNoticeMsg("")} className="text-muted hover:text-ink">
+                Dismiss
+              </button>
+            </div>
+          ) : null}
+
+          {errorMsg ? (
+            <div className="flex items-center justify-between rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-ink">
+              <span className="flex items-center gap-1.5">
+                <XCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                {errorMsg}
+              </span>
+              <button onClick={() => setErrorMsg("")} className="text-muted hover:text-ink">
                 Dismiss
               </button>
             </div>
@@ -476,6 +683,12 @@ export default function ApplyCopilotPage() {
                 />
               </div>
               <p className="mt-1.5 font-mono text-[11px] text-muted">{user.email}</p>
+              <p className="mt-1 text-[11px] text-muted">
+                {extBridgeStatus ||
+                  (user.extensionLastSeenAt
+                    ? `Extension seen: ${new Date(user.extensionLastSeenAt).toLocaleTimeString()}`
+                    : "Unstop runs server-side automatically; LinkedIn syncs when extension polls.")}
+              </p>
             </Panel>
 
             <Panel className="p-4">
@@ -484,7 +697,7 @@ export default function ApplyCopilotPage() {
                 <ShieldCheck className="h-4 w-4 text-emerald-500" />
               </div>
               <p className="mt-1.5 font-mono text-[11px] text-muted">
-                Applied today: {todayApplied} · Pause on CAPTCHA/OTP
+                Applied today: {todayApplied} · Discovered: {jobs.length} · Pause on CAPTCHA/OTP
               </p>
             </Panel>
 
@@ -500,7 +713,7 @@ export default function ApplyCopilotPage() {
                 </button>
               </div>
               <p className="mt-1.5 break-all font-mono text-[11px] text-muted">
-                {pairingToken || "Generate & paste into Chrome Extension popup"}
+                {pairingToken || "Extension already connected? Keep current token or regenerate to re-pair."}
               </p>
             </Panel>
           </div>
@@ -529,67 +742,149 @@ export default function ApplyCopilotPage() {
 
           {activeTab === "schedules" ? (
             <Panel className="p-5">
-              <h3 className="text-[14px] font-semibold text-ink">
-                Add LinkedIn &amp; Unstop Search Schedule
-              </h3>
-              <form onSubmit={(e) => void handleAddSchedule(e)} className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                <input
-                  value={schName}
-                  onChange={(e) => setSchName(e.target.value)}
-                  placeholder="Schedule name (e.g. Backend & AI Internships)"
-                  className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                />
-                <select
-                  value={schPlatform}
-                  onChange={(e) => setSchPlatform(e.target.value as "BOTH" | "LINKEDIN" | "UNSTOP")}
-                  className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                >
-                  <option value="BOTH">Both (LinkedIn + Unstop)</option>
-                  <option value="LINKEDIN">LinkedIn Only</option>
-                  <option value="UNSTOP">Unstop Only</option>
-                </select>
-                <select
-                  value={schMode}
-                  onChange={(e) => setSchMode(e.target.value as "ASSISTED" | "AUTO" | "PAUSED")}
-                  className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                >
-                  <option value="ASSISTED">ASSISTED (Pre-fill + 1-click submit)</option>
-                  <option value="AUTO">AUTO (Guardrailed auto-submit)</option>
-                  <option value="PAUSED">PAUSED</option>
-                </select>
-                <input
-                  value={schRoles}
-                  onChange={(e) => setSchRoles(e.target.value)}
-                  placeholder="Role keywords (comma-separated)"
-                  className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                />
-                <input
-                  value={schLocs}
-                  onChange={(e) => setSchLocs(e.target.value)}
-                  placeholder="Locations (comma-separated)"
-                  className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                />
-                <div className="flex gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-ink">
+                    Configure LinkedIn &amp; Unstop Search Schedule
+                  </h3>
+                  <p className="text-[11px] text-muted">
+                    At your IST schedule times (or on clicking Run Now), Unstop internships fetch live automatically and LinkedIn runs via your connected Chrome Extension.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleAddSchedule(e)} className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                    Schedule Name
+                  </label>
                   <input
-                    value={schTimes}
-                    onChange={(e) => setSchTimes(e.target.value)}
-                    placeholder="IST times (10:00, 18:00)"
-                    className="flex-1 rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    max={25}
-                    value={schLimit}
-                    onChange={(e) => setSchLimit(Number(e.target.value))}
-                    className="w-20 rounded-md border border-line bg-canvas px-2 py-2 text-[12px] text-ink"
+                    value={schName}
+                    onChange={(e) => setSchName(e.target.value)}
+                    placeholder="e.g. Backend & Fullstack Internships"
+                    className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
                   />
                 </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                    Platforms
+                  </label>
+                  <select
+                    value={schPlatform}
+                    onChange={(e) => setSchPlatform(e.target.value as "BOTH" | "LINKEDIN" | "UNSTOP")}
+                    className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
+                  >
+                    <option value="BOTH">Both (LinkedIn + Unstop)</option>
+                    <option value="UNSTOP">Unstop Live API + Extension</option>
+                    <option value="LINKEDIN">LinkedIn Extension Only</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                    Apply Mode
+                  </label>
+                  <select
+                    value={schMode}
+                    onChange={(e) => setSchMode(e.target.value as "ASSISTED" | "AUTO" | "PAUSED")}
+                    className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
+                  >
+                    <option value="ASSISTED">ASSISTED (Pre-fill + 1-click review)</option>
+                    <option value="AUTO">AUTO (Guardrailed auto-submit)</option>
+                    <option value="PAUSED">PAUSED</option>
+                  </select>
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                    Target Roles (comma-separated)
+                  </label>
+                  <input
+                    value={schRoles}
+                    onChange={(e) => setSchRoles(e.target.value)}
+                    placeholder="Backend Developer Intern, Full Stack Intern, AI Intern"
+                    className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                      Locations
+                    </label>
+                    <input
+                      value={schLocs}
+                      onChange={(e) => setSchLocs(e.target.value)}
+                      placeholder="Noida, Delhi NCR, Remote"
+                      className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted">
+                      Cap / Day
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={25}
+                      value={schLimit}
+                      onChange={(e) => setSchLimit(Number(e.target.value))}
+                      className="w-full rounded-md border border-line bg-canvas px-2 py-2 text-[12px] text-ink"
+                    />
+                  </div>
+                </div>
+
+                <div className="md:col-span-3 rounded-md border border-line bg-subtle/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium uppercase tracking-wide text-muted">
+                        <Clock className="h-3.5 w-3.5" />
+                        IST Schedule Times:
+                      </span>
+                      {schTimesList.map((t) => (
+                        <span
+                          key={t}
+                          className="inline-flex items-center gap-1.5 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink"
+                        >
+                          {formatTime12h(t)} ({t})
+                          {schTimesList.length > 1 ? (
+                            <button
+                              type="button"
+                              onClick={() => removeTimeChip(t)}
+                              className="text-muted hover:text-red-500"
+                              title="Remove time"
+                            >
+                              ×
+                            </button>
+                          ) : null}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="time"
+                        value={newTimeInput}
+                        onChange={(e) => setNewTimeInput(e.target.value)}
+                        className="rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink"
+                      />
+                      <button
+                        type="button"
+                        onClick={addTimeChip}
+                        className="rounded border border-line bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-subtle"
+                      >
+                        + Add Time
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="md:col-span-3">
                   <button
                     disabled={busy}
                     type="submit"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-2 text-[12px] font-medium text-canvas hover:opacity-90"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-ink px-4 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Save Schedule
@@ -597,28 +892,79 @@ export default function ApplyCopilotPage() {
                 </div>
               </form>
 
-              <div className="mt-5 space-y-2">
+              <div className="mt-5 space-y-2.5">
+                {schedules.length === 0 ? (
+                  <p className="text-[12px] text-muted">No schedules saved yet. Create one above.</p>
+                ) : null}
                 {schedules.map((s) => (
                   <div
                     key={s.id}
-                    className="flex items-center justify-between rounded-md border border-line bg-canvas p-3"
+                    className="flex flex-col justify-between gap-3 rounded-md border border-line bg-canvas p-3.5 sm:flex-row sm:items-center"
                   >
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[13px] font-semibold text-ink">{s.name}</span>
                         <StatusBadge label={s.platform} tone="info" />
-                        <StatusBadge label={s.mode} tone={s.mode === "PAUSED" ? "warning" : "success"} />
+                        <StatusBadge
+                          label={!s.enabled || s.mode === "PAUSED" ? "PAUSED" : s.mode}
+                          tone={!s.enabled || s.mode === "PAUSED" ? "warning" : "success"}
+                        />
+                        {s.lastRunSlot ? (
+                          <span className="font-mono text-[10px] text-muted">
+                            Last run: {s.lastRunSlot} IST
+                          </span>
+                        ) : null}
                       </div>
                       <p className="mt-1 font-mono text-[11px] text-muted">
-                        Roles: {s.roleKeywords.join(", ")} · IST: {s.scheduleTimesIst.join(", ")} · Limit: {s.dailyApplyLimit}/day
+                        Roles: {s.roleKeywords.join(", ")} · Locations: {s.locations.join(", ")} · Limit: {s.dailyApplyLimit}/day
                       </p>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {s.scheduleTimesIst.map((t) => (
+                          <span
+                            key={t}
+                            className="rounded border border-line bg-subtle px-2 py-0.5 font-mono text-[10px] text-ink"
+                          >
+                            {formatTime12h(t)} IST
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                    <button
-                      onClick={() => void handleDeleteSchedule(s.id)}
-                      className="rounded p-1.5 text-muted hover:bg-subtle hover:text-red-500"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        disabled={runningSearch}
+                        onClick={() => void handleRunScheduleNow(s.id)}
+                        className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-50"
+                        title="Run discovery right now for this schedule"
+                      >
+                        <Play className="h-3 w-3" />
+                        Run Now
+                      </button>
+                      <button
+                        onClick={() => void handleToggleSchedule(s)}
+                        className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle"
+                        title={s.enabled ? "Pause schedule" : "Resume schedule"}
+                      >
+                        {s.enabled && s.mode !== "PAUSED" ? (
+                          <>
+                            <Pause className="h-3 w-3" />
+                            Pause
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3 w-3" />
+                            Resume
+                          </>
+                        )}
+                      </button>
+                      <button
+                        onClick={() => void handleDeleteSchedule(s.id)}
+                        className="rounded p-1.5 text-muted hover:bg-subtle hover:text-red-500"
+                        title="Delete schedule"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -629,20 +975,56 @@ export default function ApplyCopilotPage() {
             <div className="space-y-4">
               <Panel className="p-5">
                 <h3 className="text-[14px] font-semibold text-ink">Verified Candidate Profile</h3>
+                <p className="mt-0.5 text-[11px] text-muted">
+                  Only facts saved here are ever auto-filled into Easy Apply or Unstop forms.
+                </p>
                 <form onSubmit={(e) => void handleSaveProfile(e)} className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <input value={profName} onChange={(e) => setProfName(e.target.value)} placeholder="Full Name" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profEmail} onChange={(e) => setProfEmail(e.target.value)} placeholder="Email" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profPhone} onChange={(e) => setProfPhone(e.target.value)} placeholder="Phone" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profCity} onChange={(e) => setProfCity(e.target.value)} placeholder="Current City" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profLinkedin} onChange={(e) => setProfLinkedin(e.target.value)} placeholder="LinkedIn URL" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profGithub} onChange={(e) => setProfGithub(e.target.value)} placeholder="GitHub URL" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profCollege} onChange={(e) => setProfCollege(e.target.value)} placeholder="College" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profGradYear} onChange={(e) => setProfGradYear(e.target.value)} placeholder="Graduation Year" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profCgpa} onChange={(e) => setProfCgpa(e.target.value)} placeholder="CGPA" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profNotice} onChange={(e) => setProfNotice(e.target.value)} placeholder="Notice Period (days)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={profSkills} onChange={(e) => setProfSkills(e.target.value)} placeholder="Skills (comma-separated)" className="md:col-span-2 rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Full Name</label>
+                    <input value={profName} onChange={(e) => setProfName(e.target.value)} placeholder="Om Maurya" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Email</label>
+                    <input value={profEmail} onChange={(e) => setProfEmail(e.target.value)} placeholder="om@example.com" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Phone</label>
+                    <input value={profPhone} onChange={(e) => setProfPhone(e.target.value)} placeholder="+91 98..." className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Current City</label>
+                    <input value={profCity} onChange={(e) => setProfCity(e.target.value)} placeholder="Noida" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">LinkedIn URL</label>
+                    <input value={profLinkedin} onChange={(e) => setProfLinkedin(e.target.value)} placeholder="https://linkedin.com/in/..." className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">GitHub URL</label>
+                    <input value={profGithub} onChange={(e) => setProfGithub(e.target.value)} placeholder="https://github.com/..." className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">College / University</label>
+                    <input value={profCollege} onChange={(e) => setProfCollege(e.target.value)} placeholder="Institute name" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Graduation Year</label>
+                    <input value={profGradYear} onChange={(e) => setProfGradYear(e.target.value)} placeholder="2026" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">CGPA / Percentage</label>
+                    <input value={profCgpa} onChange={(e) => setProfCgpa(e.target.value)} placeholder="8.5" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Notice Period (Days)</label>
+                    <input value={profNotice} onChange={(e) => setProfNotice(e.target.value)} placeholder="0" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Skills (comma-separated)</label>
+                    <input value={profSkills} onChange={(e) => setProfSkills(e.target.value)} placeholder="Node.js, TypeScript, React, Python, PostgreSQL" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
                   <div className="md:col-span-3">
-                    <button disabled={busy} type="submit" className="rounded-md bg-ink px-3 py-2 text-[12px] font-medium text-canvas hover:opacity-90">
+                    <button disabled={busy} type="submit" className="rounded-md bg-ink px-4 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50">
                       Save Profile
                     </button>
                   </div>
@@ -651,20 +1033,42 @@ export default function ApplyCopilotPage() {
 
               <Panel className="p-5">
                 <h3 className="text-[14px] font-semibold text-ink">Role-to-Resume Mapping</h3>
+                <p className="mt-0.5 text-[11px] text-muted">
+                  Map each target track to its resume label and keywords so every matched job gets scored accurately.
+                </p>
                 <form onSubmit={(e) => void handleAddResume(e)} className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <input value={resRole} onChange={(e) => setResRole(e.target.value)} placeholder="Role (e.g. Backend Developer)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={resFile} onChange={(e) => setResFile(e.target.value)} placeholder="PDF Name (e.g. Backend_Resume.pdf)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                  <input value={resKeywords} onChange={(e) => setResKeywords(e.target.value)} placeholder="Keywords (Node.js, PostgreSQL)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Target Role</label>
+                    <input value={resRole} onChange={(e) => setResRole(e.target.value)} placeholder="e.g. Backend Developer Intern" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">PDF Resume Name</label>
+                    <input value={resFile} onChange={(e) => setResFile(e.target.value)} placeholder="e.g. Backend_Resume.pdf" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-muted">Keywords (comma-separated)</label>
+                    <input value={resKeywords} onChange={(e) => setResKeywords(e.target.value)} placeholder="Node.js, PostgreSQL, REST API" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                  </div>
                   <div className="md:col-span-3">
-                    <button disabled={busy} type="submit" className="rounded-md bg-ink px-3 py-2 text-[12px] font-medium text-canvas hover:opacity-90">
+                    <button disabled={busy} type="submit" className="rounded-md bg-ink px-4 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50">
                       Add Resume Mapping
                     </button>
                   </div>
                 </form>
-                <div className="mt-4 space-y-1.5">
+                <div className="mt-4 space-y-2">
                   {resumes.map((r) => (
-                    <div key={r.id} className="font-mono text-[12px] text-muted">
-                      • <strong className="text-ink">{r.roleLabel}</strong> → {r.fileName} ({r.keywords.join(", ")})
+                    <div key={r.id} className="flex items-center justify-between rounded-md border border-line bg-canvas px-3 py-2 text-[12px]">
+                      <div className="font-mono text-muted">
+                        <strong className="text-ink">{r.roleLabel}</strong> → {r.fileName}{" "}
+                        {r.keywords.length > 0 ? `(${r.keywords.join(", ")})` : ""}
+                      </div>
+                      <button
+                        onClick={() => void handleDeleteResume(r.id)}
+                        className="rounded p-1 text-muted hover:text-red-500"
+                        title="Delete resume mapping"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -676,16 +1080,33 @@ export default function ApplyCopilotPage() {
             <Panel className="p-5">
               <h3 className="text-[14px] font-semibold text-ink">Answer Memory Vault (Zero Hallucination)</h3>
               <form onSubmit={(e) => void handleAddAnswer(e)} className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                <input value={ansPattern} onChange={(e) => setAnsPattern(e.target.value)} placeholder="Question pattern (e.g. comfortable commuting)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                <input value={ansValue} onChange={(e) => setAnsValue(e.target.value)} placeholder="Verified answer (e.g. Yes)" className="rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
-                <button disabled={busy} type="submit" className="rounded-md bg-ink px-3 py-2 text-[12px] font-medium text-canvas hover:opacity-90">
-                  Save Answer
-                </button>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-muted">Question Pattern</label>
+                  <input value={ansPattern} onChange={(e) => setAnsPattern(e.target.value)} placeholder="e.g. comfortable commuting" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-muted">Verified Answer</label>
+                  <input value={ansValue} onChange={(e) => setAnsValue(e.target.value)} placeholder="e.g. Yes" className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-[12px] text-ink" />
+                </div>
+                <div className="flex items-end">
+                  <button disabled={busy} type="submit" className="w-full rounded-md bg-ink px-3 py-2 text-[12px] font-medium text-canvas hover:opacity-90 disabled:opacity-50">
+                    Save Answer
+                  </button>
+                </div>
               </form>
-              <div className="mt-4 space-y-1.5">
+              <div className="mt-4 space-y-2">
                 {answers.map((a) => (
-                  <div key={a.id} className="font-mono text-[12px] text-muted">
-                    • &quot;{a.questionPattern}&quot; → <strong className="text-ink">{a.answerValue}</strong>
+                  <div key={a.id} className="flex items-center justify-between rounded-md border border-line bg-canvas px-3 py-2 text-[12px]">
+                    <div className="font-mono text-muted">
+                      &quot;{a.questionPattern}&quot; → <strong className="text-ink">{a.answerValue}</strong>
+                    </div>
+                    <button
+                      onClick={() => void handleDeleteAnswer(a.id)}
+                      className="rounded p-1 text-muted hover:text-red-500"
+                      title="Delete answer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 ))}
               </div>
@@ -695,49 +1116,111 @@ export default function ApplyCopilotPage() {
           {activeTab === "jobs" ? (
             <Panel className="p-5">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[14px] font-semibold text-ink">Discovered Jobs List</h3>
-                <div className="flex gap-1.5">
-                  {(["ALL", "LINKEDIN", "UNSTOP"] as const).map((p) => (
-                    <button
-                      key={p}
-                      onClick={() => setPlatformFilter(p)}
-                      className={`rounded px-2.5 py-1 text-[11px] font-medium ${
-                        platformFilter === p ? "bg-ink text-canvas" : "border border-line text-muted"
-                      }`}
-                    >
-                      {p}
-                    </button>
-                  ))}
+                <h3 className="text-[14px] font-semibold text-ink">Discovered Jobs List ({filteredJobs.length})</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex gap-1">
+                    {(["ALL", "LINKEDIN", "UNSTOP"] as const).map((p) => (
+                      <button
+                        key={p}
+                        onClick={() => setPlatformFilter(p)}
+                        className={`rounded px-2.5 py-1 text-[11px] font-medium ${
+                          platformFilter === p ? "bg-ink text-canvas" : "border border-line text-muted"
+                        }`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="rounded border border-line bg-canvas px-2 py-1 text-[11px] text-ink"
+                  >
+                    <option value="ALL">All Status</option>
+                    <option value="MATCHED">MATCHED</option>
+                    <option value="DISCOVERED">DISCOVERED</option>
+                    <option value="APPLIED">APPLIED</option>
+                    <option value="SKIPPED">SKIPPED</option>
+                  </select>
                 </div>
               </div>
               {filteredJobs.length === 0 ? (
-                <p className="text-[12px] text-muted">No jobs discovered yet. Pair Chrome Extension to start scheduled search.</p>
+                <div className="rounded-md border border-dashed border-line p-6 text-center">
+                  <p className="text-[12px] text-muted">
+                    No jobs discovered yet matching your filters. Click &quot;Run Search &amp; Match Now&quot; above to pull live Unstop &amp; LinkedIn listings.
+                  </p>
+                </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-[12px]">
                     <thead>
                       <tr className="border-b border-line text-muted">
                         <th className="py-2 pr-3">Platform</th>
-                        <th className="py-2 pr-3">Title</th>
+                        <th className="py-2 pr-3">Role &amp; Location</th>
                         <th className="py-2 pr-3">Company</th>
                         <th className="py-2 pr-3">Score</th>
                         <th className="py-2 pr-3">Resume</th>
-                        <th className="py-2">Status</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredJobs.map((j) => (
                         <tr key={j.id} className="border-b border-line/60">
-                          <td className="py-2 pr-3"><StatusBadge label={j.platform} tone="info" /></td>
-                          <td className="py-2 pr-3">
-                            <a href={j.jobUrl} target="_blank" rel="noreferrer" className="font-medium text-ink underline">
-                              {j.title}
-                            </a>
+                          <td className="py-2.5 pr-3">
+                            <StatusBadge label={j.platform} tone="info" />
                           </td>
-                          <td className="py-2 pr-3 text-muted">{j.company}</td>
-                          <td className="py-2 pr-3 font-mono">{j.matchScore}%</td>
-                          <td className="py-2 pr-3 font-mono text-muted">{j.matchedResumeName || "-"}</td>
-                          <td className="py-2"><StatusBadge label={j.status} tone={j.status === "APPLIED" ? "success" : "neutral"} /></td>
+                          <td className="py-2.5 pr-3">
+                            <a
+                              href={j.jobUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-medium text-ink underline"
+                            >
+                              {j.title}
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                            {j.location ? (
+                              <div className="text-[10px] text-muted">{j.location}</div>
+                            ) : null}
+                          </td>
+                          <td className="py-2.5 pr-3 text-muted">{j.company}</td>
+                          <td className="py-2.5 pr-3 font-mono">{j.matchScore}%</td>
+                          <td className="py-2.5 pr-3 font-mono text-muted">
+                            {j.matchedResumeName || "-"}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <StatusBadge
+                              label={j.status}
+                              tone={
+                                j.status === "APPLIED"
+                                  ? "success"
+                                  : j.status === "MATCHED"
+                                  ? "info"
+                                  : "neutral"
+                              }
+                            />
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              {j.status !== "APPLIED" ? (
+                                <button
+                                  onClick={() => void handleJobStatusChange(j.id, "APPLIED")}
+                                  className="rounded border border-line bg-canvas px-2 py-0.5 text-[10px] font-medium text-ink hover:bg-subtle"
+                                >
+                                  Mark Applied
+                                </button>
+                              ) : null}
+                              {j.status !== "SKIPPED" ? (
+                                <button
+                                  onClick={() => void handleJobStatusChange(j.id, "SKIPPED")}
+                                  className="rounded border border-line bg-canvas px-2 py-0.5 text-[10px] font-medium text-muted hover:text-ink"
+                                >
+                                  Skip
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>

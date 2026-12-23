@@ -1,6 +1,6 @@
 import { LINKEDIN_CONFIG } from "./config.js";
 import { StandaloneLinkedInStore } from "./store.js";
-import { buildLinkedInApp } from "./app.js";
+import { buildLinkedInApp, tickScheduledDiscovery } from "./app.js";
 
 async function main() {
   const store = new StandaloneLinkedInStore();
@@ -10,6 +10,14 @@ async function main() {
   console.log(
     `[linkedin-auto-api] listening on http://${LINKEDIN_CONFIG.host}:${LINKEDIN_CONFIG.port} (storage=${store.storageMode})`
   );
+
+  // Run scheduled IST Unstop discovery + extension queue wake every 60s
+  const timer = setInterval(() => {
+    void tickScheduledDiscovery(store).catch((err) => {
+      console.error("[linkedin-auto-api] scheduler tick failed:", err);
+    });
+  }, 60_000);
+  timer.unref?.();
 }
 
 main().catch((err) => {

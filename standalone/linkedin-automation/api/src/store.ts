@@ -328,6 +328,16 @@ export class StandaloneLinkedInStore {
   }
 
   // --- Schedules ---
+  async listEnabledSchedules(): Promise<ScheduleRecord[]> {
+    if (this.pool) {
+      const r = await this.pool.query(
+        `SELECT * FROM li_schedules WHERE enabled = TRUE AND mode <> 'PAUSED' ORDER BY created_at DESC`
+      );
+      return r.rows.map((row) => this.mapSchedule(row));
+    }
+    return this.state.schedules.filter((s) => s.enabled && s.mode !== "PAUSED");
+  }
+
   async listSchedules(userId: string): Promise<ScheduleRecord[]> {
     if (this.pool) {
       const r = await this.pool.query(

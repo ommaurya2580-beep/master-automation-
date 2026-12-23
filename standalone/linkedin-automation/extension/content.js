@@ -12,40 +12,57 @@ function extractJobsFromSearchPage() {
   if (hasSecurityChallenge()) {
     return { captchaDetected: true, jobs: [] };
   }
-  const cards = document.querySelectorAll("[data-job-id], .job-card-container");
+  try {
+    window.scrollBy(0, 600);
+  } catch {}
+  const cards = document.querySelectorAll(
+    "[data-job-id], [data-occludable-job-id], .job-card-container, .scaffold-layout__list-item, ul.jobs-search__results-list li"
+  );
+  const seen = new Set();
   const jobs = [];
   for (const card of cards) {
     const rawId =
       card.getAttribute("data-job-id") ||
       card.getAttribute("data-occludable-job-id") ||
+      card.querySelector("[data-job-id]")?.getAttribute("data-job-id") ||
       "";
     const linkEl = card.querySelector("a[href*='/jobs/view/']");
     const href = linkEl?.getAttribute("href") || "";
-    const idMatch = href.match(/\/jobs\/view\/(\d+)/);
+    const idMatch = href.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d+)/);
     const linkedinJobId = (rawId || idMatch?.[1] || "").replace(/\D+/g, "");
-    if (!linkedinJobId) continue;
+    if (!linkedinJobId || seen.has(linkedinJobId)) continue;
+    seen.add(linkedinJobId);
 
     const title = (
-      card.querySelector(".job-card-list__title, strong, a[href*='/jobs/view/']")
-        ?.textContent || ""
-    ).trim();
+      card.querySelector(
+        ".job-card-list__title--link strong, .job-card-list__title, .artdeco-entity-lockup__title, .base-search-card__title, a[href*='/jobs/view/']"
+      )?.textContent || ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
     const company = (
-      card.querySelector(".job-card-container__primary-description, .artdeco-entity-lockup__subtitle")
-        ?.textContent || ""
-    ).trim();
+      card.querySelector(
+        ".job-card-container__company-name, .job-card-container__primary-description, .artdeco-entity-lockup__subtitle span, .artdeco-entity-lockup__subtitle, .base-search-card__subtitle"
+      )?.textContent || "Company on LinkedIn"
+    )
+      .replace(/\s+/g, " ")
+      .trim();
     const location = (
-      card.querySelector(".job-card-container__metadata-item, .artdeco-entity-lockup__caption")
-        ?.textContent || ""
-    ).trim();
+      card.querySelector(
+        ".job-card-container__metadata-wrapper li, .job-card-container__metadata-item, .artdeco-entity-lockup__caption, .job-search-card__location"
+      )?.textContent || ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
     const cardText = (card.textContent || "").toLowerCase();
     const applyType = cardText.includes("easy apply") ? "EASY_APPLY" : "EXTERNAL";
 
-    if (title && company) {
+    if (title) {
       jobs.push({
         linkedinJobId,
-        title,
-        company,
-        location,
+        title: title.slice(0, 140),
+        company: company.slice(0, 100),
+        location: location.slice(0, 100),
         applyType,
         jobUrl: `https://www.linkedin.com/jobs/view/${linkedinJobId}/`,
       });

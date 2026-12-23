@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn + Unstop Auto Copilot (Standalone)",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Standalone LinkedIn & Unstop job discovery, curated list builder, and verified form filler.",
   "permissions": ["storage", "alarms", "tabs", "scripting"],
   "host_permissions": [
@@ -21,6 +21,15 @@
     {
       "matches": ["https://www.linkedin.com/*", "https://unstop.com/*"],
       "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://cadence-automation.pages.dev/*",
+        "http://localhost:3000/*",
+        "http://localhost:3100/*"
+      ],
+      "js": ["web-bridge.js"],
       "run_at": "document_idle"
     }
   ]

@@ -15,9 +15,21 @@ import {
   type FormFieldInput,
 } from "./matcher.js";
 import { StandaloneLinkedInStore } from "./store.js";
+import { discoverUnstopPublicOpportunities } from "./unstop-fetcher.js";
 import type { ProfileRecord, ScheduleRecord } from "./types.js";
 
-function getCurrentIstSlot(): { slotKey: string; hhmm: string; minutesNow: number } {
+const pendingExtensionRuns = new Map<string, { scheduleIds: Set<string>; expiresAt: number }>();
+
+export function normalizeScheduleTime(raw: string): string | null {
+  const m = String(raw || "").trim().match(/^(\d{1,2}):(\d{1,2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
+export function getCurrentIstSlot(): { slotKey: string; hhmm: string; minutesNow: number } {
   const now = new Date();
   const ist = new Date(now.getTime() + 5.5 * 60 * 60_000);
   const yyyy = ist.getUTCFullYear();
@@ -32,24 +44,154 @@ function getCurrentIstSlot(): { slotKey: string; hhmm: string; minutesNow: numbe
   };
 }
 
-function isScheduleDueNow(schedule: ScheduleRecord, slotKey: string, minutesNow: number): boolean {
-  if (!schedule.enabled || schedule.mode === "PAUSED") return false;
+export function matchDueSlot(
+  schedule: ScheduleRecord,
+  slotKey: string,
+  minutesNow: number
+): string | null {
+  if (!schedule.enabled || schedule.mode === "PAUSED") return null;
   const datePrefix = slotKey.slice(0, 10);
-  for (const t of schedule.scheduleTimesIst) {
+  for (const rawTime of schedule.scheduleTimesIst) {
+    const t = normalizeScheduleTime(rawTime);
+    if (!t) continue;
     const [hStr, mStr] = t.split(":");
-    const h = Number(hStr);
-    const m = Number(mStr);
-    if (!Number.isFinite(h) || !Number.isFinite(m)) continue;
-    const targetMins = h * 60 + m;
+    const targetMins = Number(hStr) * 60 + Number(mStr);
     const diff = minutesNow - targetMins;
     if (diff >= 0 && diff <= 20) {
       const candidateSlot = `${datePrefix} ${t}`;
       if (schedule.lastRunSlot !== candidateSlot) {
-        return true;
+        return candidateSlot;
       }
     }
   }
-  return false;
+  return null;
+}
+
+function isScheduleDueNow(schedule: ScheduleRecord, slotKey: string, minutesNow: number): boolean {
+  return Boolean(matchDueSlot(schedule, slotKey, minutesNow));
+}
+
+export async function ingestJobsForUser(params: {
+  store: StandaloneLinkedInStore;
+  userId: string;
+  schedule: ScheduleRecord | null;
+  defaultPlatform?: "LINKEDIN" | "UNSTOP";
+  rawJobs: Array<{
+    linkedinJobId: string;
+    platform?: "LINKEDIN" | "UNSTOP";
+    title: string;
+    company: string;
+    location?: string;
+    workMode?: string;
+    applyType?: "EASY_APPLY" | "EXTERNAL";
+    jobUrl: string;
+    description?: string;
+  }>;
+}) {
+  const { store, userId, schedule, rawJobs } = params;
+  const profile = await store.getProfile(userId);
+  const resumes = await store.listResumes(userId);
+
+  let insertedCount = 0;
+  let duplicateCount = 0;
+  const ingested = [];
+
+  for (const item of rawJobs) {
+    if (!item.linkedinJobId || !item.title || !item.company || !item.jobUrl) continue;
+    const itemPlatform =
+      item.platform === "UNSTOP" || params.defaultPlatform === "UNSTOP"
+        ? "UNSTOP"
+        : "LINKEDIN";
+    const rawId = String(item.linkedinJobId).trim();
+    const dedupJobId =
+      itemPlatform === "UNSTOP" && !rawId.startsWith("unstop_")
+        ? `unstop_${rawId}`
+        : rawId;
+    const scored = scoreJobAndSelectResume({
+      title: item.title,
+      description: item.description || "",
+      location: item.location || "",
+      profile,
+      resumes,
+      schedule,
+    });
+    const minScore = schedule?.minMatchScore ?? 50;
+    const status = scored.matchScore >= minScore ? "MATCHED" : "DISCOVERED";
+    const res = await store.ingestJob({
+      userId,
+      platform: itemPlatform,
+      linkedinJobId: dedupJobId,
+      scheduleId: schedule?.id || null,
+      title: item.title.trim(),
+      company: item.company.trim(),
+      location: (item.location || "").trim(),
+      workMode: (item.workMode || "").trim(),
+      applyType: item.applyType === "EXTERNAL" ? "EXTERNAL" : "EASY_APPLY",
+      jobUrl: item.jobUrl.trim(),
+      description: (item.description || "").slice(0, 8000),
+      matchScore: scored.matchScore,
+      matchedResumeId: scored.matchedResume?.id || null,
+      matchedResumeName: scored.matchedResume?.fileName || null,
+      status,
+      missingQuestions: [],
+    });
+    if (res.inserted) insertedCount++;
+    else duplicateCount++;
+    ingested.push(res.job);
+  }
+
+  return { insertedCount, duplicateCount, ingested };
+}
+
+export async function runUnstopServerDiscoveryForSchedule(
+  store: StandaloneLinkedInStore,
+  schedule: ScheduleRecord
+): Promise<{ found: number; inserted: number; errors: string[] }> {
+  if (schedule.platform !== "UNSTOP" && schedule.platform !== "BOTH") {
+    return { found: 0, inserted: 0, errors: [] };
+  }
+  const fetched = await discoverUnstopPublicOpportunities({
+    roleKeywords: schedule.roleKeywords,
+    locations: schedule.locations,
+    jobType: schedule.jobType,
+    perRoleLimit: 12,
+  });
+  if (fetched.jobs.length === 0) {
+    return { found: 0, inserted: 0, errors: fetched.errors };
+  }
+  const ing = await ingestJobsForUser({
+    store,
+    userId: schedule.userId,
+    schedule,
+    defaultPlatform: "UNSTOP",
+    rawJobs: fetched.jobs,
+  });
+  return { found: fetched.jobs.length, inserted: ing.insertedCount, errors: fetched.errors };
+}
+
+export async function tickScheduledDiscovery(store: StandaloneLinkedInStore): Promise<void> {
+  const { slotKey, minutesNow } = getCurrentIstSlot();
+  const enabledSchedules = await store.listEnabledSchedules();
+  for (const sch of enabledSchedules) {
+    const dueSlot = matchDueSlot(sch, slotKey, minutesNow);
+    if (!dueSlot) continue;
+    try {
+      await runUnstopServerDiscoveryForSchedule(store, sch);
+      // Mark server-side discovery done for this slot while still allowing Chrome Extension via pendingExtensionRuns
+      if (sch.platform === "LINKEDIN" || sch.platform === "BOTH") {
+        const entry = pendingExtensionRuns.get(sch.userId) || {
+          scheduleIds: new Set<string>(),
+          expiresAt: Date.now() + 15 * 60_000,
+        };
+        entry.scheduleIds.add(sch.id);
+        entry.expiresAt = Date.now() + 15 * 60_000;
+        pendingExtensionRuns.set(sch.userId, entry);
+      }
+      await store.upsertSchedule({ ...sch, lastRunSlot: dueSlot });
+    } catch (err) {
+      console.error(`[linkedin-auto-api] scheduled tick error for ${sch.id}:`, err);
+    }
+  }
 }
 
 export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<FastifyInstance> {
@@ -338,15 +480,135 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       datePosted: body.datePosted || "PAST_24H",
       scheduleTimesIst:
         Array.isArray(body.scheduleTimesIst) && body.scheduleTimesIst.length > 0
-          ? body.scheduleTimesIst.filter((t) => /^\d{2}:\d{2}$/.test(t)).slice(0, 8)
+          ? body.scheduleTimesIst
+              .map((t) => normalizeScheduleTime(String(t)))
+              .filter((t): t is string => Boolean(t))
+              .slice(0, 8)
           : ["10:00", "18:00"],
       dailyApplyLimit: Math.min(25, Math.max(1, Number(body.dailyApplyLimit || 15))),
-      minMatchScore: Math.min(100, Math.max(0, Number(body.minMatchScore ?? 60))),
+      minMatchScore: Math.min(100, Math.max(0, Number(body.minMatchScore ?? 50))),
       mode: body.mode || "ASSISTED",
       enabled: body.enabled ?? true,
       lastRunSlot: body.lastRunSlot ?? null,
     });
     return reply.code(201).send({ schedule });
+  });
+
+  app.patch<{ Params: { id: string }; Body: Partial<ScheduleRecord> }>(
+    "/api/schedules/:id",
+    async (req, reply) => {
+      const userId = await requireUser(req, reply);
+      if (!userId) return;
+      const schedules = await store.listSchedules(userId);
+      const existing = schedules.find((s) => s.id === req.params.id);
+      if (!existing) return reply.code(404).send({ error: "Schedule not found" });
+
+      const body = req.body || {};
+      const updatedTimes = Array.isArray(body.scheduleTimesIst)
+        ? body.scheduleTimesIst
+            .map((t) => normalizeScheduleTime(String(t)))
+            .filter((t): t is string => Boolean(t))
+            .slice(0, 8)
+        : existing.scheduleTimesIst;
+
+      const updated = await store.upsertSchedule({
+        ...existing,
+        name: body.name ? body.name.trim() : existing.name,
+        platform:
+          body.platform === "UNSTOP" || body.platform === "BOTH" || body.platform === "LINKEDIN"
+            ? body.platform
+            : existing.platform,
+        roleKeywords:
+          Array.isArray(body.roleKeywords) && body.roleKeywords.length > 0
+            ? body.roleKeywords.map((s) => String(s).trim()).filter(Boolean)
+            : existing.roleKeywords,
+        locations:
+          Array.isArray(body.locations) && body.locations.length > 0
+            ? body.locations.map((s) => String(s).trim()).filter(Boolean)
+            : existing.locations,
+        scheduleTimesIst: updatedTimes.length > 0 ? updatedTimes : existing.scheduleTimesIst,
+        dailyApplyLimit:
+          body.dailyApplyLimit != null
+            ? Math.min(25, Math.max(1, Number(body.dailyApplyLimit)))
+            : existing.dailyApplyLimit,
+        mode: body.mode || existing.mode,
+        enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
+      });
+      return { schedule: updated };
+    }
+  );
+
+  app.post<{ Params: { id: string } }>("/api/schedules/:id/run", async (req, reply) => {
+    const userId = await requireUser(req, reply);
+    if (!userId) return;
+    const schedules = await store.listSchedules(userId);
+    const schedule = schedules.find((s) => s.id === req.params.id);
+    if (!schedule) return reply.code(404).send({ error: "Schedule not found" });
+
+    const unstopResult = await runUnstopServerDiscoveryForSchedule(store, schedule);
+    if (schedule.platform === "LINKEDIN" || schedule.platform === "BOTH") {
+      const entry = pendingExtensionRuns.get(userId) || {
+        scheduleIds: new Set<string>(),
+        expiresAt: Date.now() + 5 * 60_000,
+      };
+      entry.scheduleIds.add(schedule.id);
+      entry.expiresAt = Date.now() + 5 * 60_000;
+      pendingExtensionRuns.set(userId, entry);
+    }
+
+    const jobs = await store.listJobs(userId);
+    return {
+      ok: true,
+      scheduleId: schedule.id,
+      unstopFound: unstopResult.found,
+      unstopInserted: unstopResult.inserted,
+      queuedForExtension: schedule.platform === "LINKEDIN" || schedule.platform === "BOTH",
+      errors: unstopResult.errors,
+      jobs,
+    };
+  });
+
+  app.post("/api/jobs/run-now", async (req, reply) => {
+    const userId = await requireUser(req, reply);
+    if (!userId) return;
+    const schedules = (await store.listSchedules(userId)).filter(
+      (s) => s.enabled && s.mode !== "PAUSED"
+    );
+    if (schedules.length === 0) {
+      return reply.code(400).send({ error: "No active schedule found. Add or resume a schedule first." });
+    }
+
+    let totalFound = 0;
+    let totalInserted = 0;
+    const errors: string[] = [];
+    let queuedForExtension = false;
+
+    for (const sch of schedules) {
+      const res = await runUnstopServerDiscoveryForSchedule(store, sch);
+      totalFound += res.found;
+      totalInserted += res.inserted;
+      errors.push(...res.errors);
+      if (sch.platform === "LINKEDIN" || sch.platform === "BOTH") {
+        queuedForExtension = true;
+        const entry = pendingExtensionRuns.get(userId) || {
+          scheduleIds: new Set<string>(),
+          expiresAt: Date.now() + 5 * 60_000,
+        };
+        entry.scheduleIds.add(sch.id);
+        entry.expiresAt = Date.now() + 5 * 60_000;
+        pendingExtensionRuns.set(userId, entry);
+      }
+    }
+
+    return {
+      ok: true,
+      schedulesRun: schedules.length,
+      unstopFound: totalFound,
+      unstopInserted: totalInserted,
+      queuedForExtension,
+      errors,
+      jobs: await store.listJobs(userId),
+    };
   });
 
   app.delete<{ Params: { id: string } }>("/api/schedules/:id", async (req, reply) => {
@@ -386,69 +648,28 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
     const userId = await requireUser(req, reply);
     if (!userId) return;
     const rawJobs = Array.isArray(req.body?.jobs) ? req.body.jobs : [];
-    const profile = await store.getProfile(userId);
-    const resumes = await store.listResumes(userId);
     const schedules = await store.listSchedules(userId);
     const schedule = req.body?.scheduleId
       ? schedules.find((s) => s.id === req.body.scheduleId) || null
       : null;
 
-    let insertedCount = 0;
-    let duplicateCount = 0;
-    const ingested = [];
-
-    for (const item of rawJobs) {
-      if (!item.linkedinJobId || !item.title || !item.company || !item.jobUrl) continue;
-      const itemPlatform =
-        item.platform === "UNSTOP" || req.body?.platform === "UNSTOP"
-          ? "UNSTOP"
-          : "LINKEDIN";
-      const rawId = String(item.linkedinJobId).trim();
-      const dedupJobId =
-        itemPlatform === "UNSTOP" && !rawId.startsWith("unstop_")
-          ? `unstop_${rawId}`
-          : rawId;
-      const scored = scoreJobAndSelectResume({
-        title: item.title,
-        description: item.description || "",
-        location: item.location || "",
-        profile,
-        resumes,
-        schedule,
-      });
-      const minScore = schedule?.minMatchScore ?? 50;
-      const status = scored.matchScore >= minScore ? "MATCHED" : "DISCOVERED";
-      const res = await store.ingestJob({
-        userId,
-        platform: itemPlatform,
-        linkedinJobId: dedupJobId,
-        scheduleId: schedule?.id || null,
-        title: item.title.trim(),
-        company: item.company.trim(),
-        location: (item.location || "").trim(),
-        workMode: (item.workMode || "").trim(),
-        applyType: item.applyType === "EXTERNAL" ? "EXTERNAL" : "EASY_APPLY",
-        jobUrl: item.jobUrl.trim(),
-        description: (item.description || "").slice(0, 8000),
-        matchScore: scored.matchScore,
-        matchedResumeId: scored.matchedResume?.id || null,
-        matchedResumeName: scored.matchedResume?.fileName || null,
-        status,
-        missingQuestions: [],
-      });
-      if (res.inserted) insertedCount++;
-      else duplicateCount++;
-      ingested.push(res.job);
-    }
+    const { insertedCount, duplicateCount, ingested } = await ingestJobsForUser({
+      store,
+      userId,
+      schedule,
+      defaultPlatform: req.body?.platform,
+      rawJobs,
+    });
 
     if (schedule) {
-      const { slotKey } = getCurrentIstSlot();
-      const datePrefix = slotKey.slice(0, 10);
-      const hhmm = slotKey.slice(11);
-      await store.upsertSchedule({
-        ...schedule,
-        lastRunSlot: `${datePrefix} ${hhmm}`,
-      });
+      const { slotKey, minutesNow } = getCurrentIstSlot();
+      const matchedSlot = matchDueSlot(schedule, slotKey, minutesNow);
+      if (matchedSlot) {
+        await store.upsertSchedule({
+          ...schedule,
+          lastRunSlot: matchedSlot,
+        });
+      }
     }
 
     return {
@@ -487,10 +708,22 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
     const todayApplied = await store.countTodayApplications(userId);
     const { slotKey, minutesNow } = getCurrentIstSlot();
     const force = req.query?.force === "1";
+    const pending = pendingExtensionRuns.get(userId);
+    const hasValidPending = pending && pending.expiresAt > Date.now();
+    if (pending && !hasValidPending) {
+      pendingExtensionRuns.delete(userId);
+    }
 
-    const dueSchedules = schedules.filter((s) =>
-      force ? s.enabled && s.mode !== "PAUSED" : isScheduleDueNow(s, slotKey, minutesNow)
-    );
+    const dueSchedules = schedules.filter((s) => {
+      if (!s.enabled || s.mode === "PAUSED") return false;
+      if (force) return true;
+      if (hasValidPending && pending.scheduleIds.has(s.id)) return true;
+      return isScheduleDueNow(s, slotKey, minutesNow);
+    });
+
+    if (hasValidPending) {
+      pendingExtensionRuns.delete(userId);
+    }
 
     const enabledSchedules = schedules.filter((s) => s.enabled);
     const maxDailyLimit =
