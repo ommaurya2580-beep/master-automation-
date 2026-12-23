@@ -1798,6 +1798,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       return {
         paused: true,
         dispatchedCount: 0,
+        reason: "Mail sending is PAUSED. Turn Auto-Send Active ON first.",
+        errors: [],
         deliveries: [],
         opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
       };
@@ -1826,21 +1828,40 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const remaining = Math.max(0, cap - sentToday);
 
     const all = await repo.listOpportunities(userId);
-    const queued = all
-      .filter((o) => o.mailStatus !== "sent" && Boolean(o.recipientEmail))
-      .slice(0, remaining);
+    const unsent = all.filter((o) => o.mailStatus !== "sent");
+    const withEmail = unsent.filter((o) => Boolean(o.recipientEmail && o.recipientEmail.includes("@")));
+    const noEmailCount = unsent.length - withEmail.length;
+    const queued = withEmail.slice(0, remaining);
     const dispatched = [];
+    const errors: string[] = [];
     for (const opp of queued) {
       try {
         const res = await handleSendSingle(userId, opp.id, "manual-batch");
         if (res) dispatched.push(res.delivery);
-      } catch {
-        // Error recorded in mail_runs; continue with remaining batch items
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : `Failed for ${opp.company}`);
+      }
+    }
+
+    let reason = "";
+    if (dispatched.length === 0) {
+      if (remaining <= 0) {
+        reason = `Daily cap reached (${sentToday}/${cap} sent today). Increase Cap to send more.`;
+      } else if (errors.length > 0) {
+        reason = errors[0];
+      } else if (noEmailCount > 0 && queued.length === 0) {
+        reason = `All ${unsent.length} queued items are Apply-Link only (no HR email published). Click Run Auto-Discovery or use Apply Copilot.`;
+      } else {
+        reason = "No eligible queued emails found. Click Run Auto-Discovery first.";
       }
     }
 
     return {
       dispatchedCount: dispatched.length,
+      remainingQuota: Math.max(0, remaining - dispatched.length),
+      noEmailCount,
+      errors,
+      reason,
       deliveries: dispatched,
       opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
     };

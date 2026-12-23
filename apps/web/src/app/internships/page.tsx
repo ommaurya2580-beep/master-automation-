@@ -233,7 +233,15 @@ export default function InternshipsStudioPage() {
   );
 
   const queuedCount = useMemo(
-    () => internships.filter((j) => j.mailStatus !== "sent").length,
+    () =>
+      internships.filter(
+        (j) =>
+          j.mailStatus !== "sent" &&
+          Boolean(j.recipientEmail && j.recipientEmail.includes("@")) &&
+          j.verificationStatus !== "risky_contact" &&
+          j.verificationStatus !== "invalid_or_bounced" &&
+          j.verificationStatus !== "no_public_contact"
+      ).length,
     [internships]
   );
 

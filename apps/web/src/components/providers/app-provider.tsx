@@ -2516,7 +2516,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } else {
           pushToast({
             title: "No Emails Sent",
-            detail: "Check Gmail connection, verified HR emails, or daily cap.",
+            detail:
+              res.data.reason ||
+              res.data.errors?.[0] ||
+              "Check Gmail connection, verified HR emails, or daily cap.",
             tone: "warning",
           });
         }

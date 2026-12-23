@@ -600,6 +600,10 @@ export function sendSingleMailApi(token: string, jobId: string) {
 export function sendBatchMailApi(token: string, dailyCap: number) {
   return gatewayRequest<{
     dispatchedCount: number;
+    paused?: boolean;
+    reason?: string;
+    errors?: string[];
+    noEmailCount?: number;
     opportunities: InternshipOpportunity[];
   }>("/api/v1/mail/send-batch", {
     method: "POST",
