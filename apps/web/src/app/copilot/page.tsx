@@ -172,6 +172,7 @@ export default function ApplyCopilotPage() {
   const [noticeMsg, setNoticeMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [extBridgeStatus, setExtBridgeStatus] = useState<string>("");
+  const [extBridgeConnected, setExtBridgeConnected] = useState(false);
 
   const hasSyncedInitialRef = useRef(false);
 
@@ -344,12 +345,20 @@ export default function ApplyCopilotPage() {
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
-      const d = event.data as { source?: string; type?: string; message?: string; lastStatus?: string };
+      const d = event.data as {
+        source?: string;
+        type?: string;
+        message?: string;
+        lastStatus?: string;
+      };
       if (!d || d.source !== "cadence-copilot-ext") return;
+      setExtBridgeConnected(true);
       if (d.type === "EXTENSION_PONG" && d.lastStatus) {
         setExtBridgeStatus(d.lastStatus);
       } else if (d.type === "RUN_RESULT" && d.message) {
         setExtBridgeStatus(d.message);
+        setNoticeMsg(d.message);
+        setRunningApply(false);
         void hydrate(true);
       }
     };
@@ -487,17 +496,58 @@ export default function ApplyCopilotPage() {
     }
   }
 
-  async function handleRunAutoApplyOne() {
+  async function handleRunAutoApply(opts?: { batchCount?: number; jobId?: string }) {
     setRunningApply(true);
     setErrorMsg("");
-    try {
-      window.postMessage(
-        { source: "cadence-copilot-web", type: "RUN_DUE_NOW", force: false, applyOnly: true },
-        "*"
+    const batchCount = opts?.batchCount ?? 1;
+    const jobId = opts?.jobId || "";
+    window.postMessage(
+      {
+        source: "cadence-copilot-web",
+        type: "RUN_DUE_NOW",
+        force: false,
+        applyOnly: true,
+        applyNow: true,
+        batchCount,
+        jobId,
+      },
+      "*"
+    );
+    setNoticeMsg(
+      jobId
+        ? "Auto-Applying selected job via Chrome Extension (1 background tab)..."
+        : batchCount > 1
+        ? `Running sequential Auto-Apply batch (up to ${batchCount} jobs, 1 tab at a time)...`
+        : "Auto-Applying next queued job via Chrome Extension (1 tab)..."
+    );
+    if (!extBridgeConnected) {
+      setErrorMsg(
+        "Chrome Extension bridge not detected on this page — open chrome://extensions and click Reload (↻) on LinkedIn + Unstop Auto Copilot (v1.4.0)."
       );
-      setNoticeMsg("Sent sequential 1-tab Auto-Apply signal to Chrome Extension. Watch status update here.");
+      setRunningApply(false);
+      return;
+    }
+    setTimeout(() => setRunningApply(false), Math.min(25_000, batchCount * 6000));
+  }
+
+  async function handleSwitchScheduleToAuto() {
+    setErrorMsg("");
+    const assisted = schedules.filter((s) => s.enabled && s.mode !== "AUTO");
+    if (assisted.length === 0) return;
+    setBusy(true);
+    try {
+      for (const s of assisted) {
+        await apiFetch(`/api/schedules/${s.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ mode: "AUTO", enabled: true }),
+        });
+      }
+      setNoticeMsg("Schedule switched to AUTO mode — easy forms will auto-submit on schedule too.");
+      await hydrate(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to switch schedule mode");
     } finally {
-      setTimeout(() => setRunningApply(false), 1500);
+      setBusy(false);
     }
   }
 
@@ -629,11 +679,11 @@ export default function ApplyCopilotPage() {
               </button>
               <button
                 disabled={runningApply || autoApplyQueue.length === 0}
-                onClick={() => void handleRunAutoApplyOne()}
+                onClick={() => void handleRunAutoApply({ batchCount: 5 })}
                 className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-3 py-1.5 text-[12px] font-medium text-ink hover:bg-subtle disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
-                {runningApply ? "Running..." : "Auto-Apply Next (1 Tab)"}
+                {runningApply ? "Applying..." : "Start Auto-Apply Batch (5)"}
               </button>
               <button
                 onClick={() => void syncFromMainVault(false)}
@@ -800,6 +850,25 @@ export default function ApplyCopilotPage() {
 
           {activeTab === "queue" ? (
             <Panel className="p-5">
+              {schedules.some((s) => s.enabled && s.mode !== "AUTO") ? (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-ink">
+                  <span>
+                    Your active schedule is currently in{" "}
+                    <strong>
+                      {schedules.find((s) => s.enabled && s.mode !== "AUTO")?.mode}
+                    </strong>{" "}
+                    mode (pauses before submit). Switch to AUTO for hands-free submission.
+                  </span>
+                  <button
+                    disabled={busy}
+                    onClick={() => void handleSwitchScheduleToAuto()}
+                    className="rounded bg-ink px-2.5 py-1 text-[11px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                  >
+                    Switch to AUTO Mode
+                  </button>
+                </div>
+              ) : null}
+
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-[14px] font-semibold text-ink">
@@ -809,6 +878,26 @@ export default function ApplyCopilotPage() {
                     Only relevant role-matched internships appear here. Extension fills 1 tab at a time using your Internships &amp; Mail resumes; any form needing extra answers moves automatically to &quot;Needs Extra Details&quot;.
                   </p>
                 </div>
+                {autoApplyQueue.length > 0 ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      disabled={runningApply}
+                      onClick={() => void handleRunAutoApply({ batchCount: 1 })}
+                      className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-3 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3" />
+                      Auto-Apply Next (1)
+                    </button>
+                    <button
+                      disabled={runningApply}
+                      onClick={() => void handleRunAutoApply({ batchCount: 5 })}
+                      className="inline-flex items-center gap-1 rounded bg-ink px-3 py-1.5 text-[11px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3" />
+                      {runningApply ? "Applying..." : "Start Auto-Apply Batch (5)"}
+                    </button>
+                  </div>
+                ) : null}
               </div>
               {autoApplyQueue.length === 0 ? (
                 <div className="rounded-md border border-dashed border-line p-6 text-center text-[12px] text-muted">
@@ -861,6 +950,14 @@ export default function ApplyCopilotPage() {
                           </td>
                           <td className="py-2.5 text-right">
                             <div className="inline-flex items-center gap-1">
+                              <button
+                                disabled={runningApply}
+                                onClick={() => void handleRunAutoApply({ batchCount: 1, jobId: j.id })}
+                                className="inline-flex items-center gap-1 rounded bg-ink px-2.5 py-0.5 text-[10px] font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Play className="h-2.5 w-2.5" />
+                                Auto-Apply
+                              </button>
                               <button
                                 onClick={() => void handleJobStatusChange(j.id, "APPLIED")}
                                 className="rounded border border-line bg-canvas px-2 py-0.5 text-[10px] font-medium text-ink hover:bg-subtle"

@@ -474,10 +474,16 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
       });
       if (!rescored.isRelevant) {
         badIds.push(job.id);
-      } else if (job.status === "DISCOVERED" || job.status === "MATCHED") {
+      } else if (
+        job.status === "DISCOVERED" ||
+        job.status === "MATCHED" ||
+        job.status === "FORM_FILLED_READY"
+      ) {
         const nextStatus =
           job.applyType === "EXTERNAL"
             ? "NEEDS_USER_INPUT"
+            : job.status === "FORM_FILLED_READY"
+            ? "FORM_FILLED_READY"
             : rescored.matchScore >= (primarySchedule?.minMatchScore ?? 50)
             ? "MATCHED"
             : "DISCOVERED";
@@ -861,64 +867,84 @@ export async function buildLinkedInApp(store: StandaloneLinkedInStore): Promise<
   });
 
   // --- Extension Endpoints ---
-  app.get<{ Querystring: { force?: string } }>("/api/extension/due-tasks", async (req, reply) => {
-    const userId = await requireUser(req, reply);
-    if (!userId) return;
-    await store.updateExtensionHeartbeat(userId, "CONNECTED");
+  app.get<{ Querystring: { force?: string; applyNow?: string; jobId?: string } }>(
+    "/api/extension/due-tasks",
+    async (req, reply) => {
+      const userId = await requireUser(req, reply);
+      if (!userId) return;
+      await store.updateExtensionHeartbeat(userId, "CONNECTED");
 
-    const schedules = await store.listSchedules(userId);
-    const jobs = await store.listJobs(userId);
-    const todayApplied = await store.countTodayApplications(userId);
-    const { slotKey, minutesNow } = getCurrentIstSlot();
-    const force = req.query?.force === "1";
-    const pending = pendingExtensionRuns.get(userId);
-    const hasValidPending = pending && pending.expiresAt > Date.now();
-    if (pending && !hasValidPending) {
-      pendingExtensionRuns.delete(userId);
+      const schedules = await store.listSchedules(userId);
+      const jobs = await store.listJobs(userId);
+      const todayApplied = await store.countTodayApplications(userId);
+      const { slotKey, minutesNow } = getCurrentIstSlot();
+      const force = req.query?.force === "1";
+      const applyNow = req.query?.applyNow === "1";
+      const targetJobId = (req.query?.jobId || "").trim();
+      const pending = pendingExtensionRuns.get(userId);
+      const hasValidPending = pending && pending.expiresAt > Date.now();
+      if (pending && !hasValidPending) {
+        pendingExtensionRuns.delete(userId);
+      }
+
+      // Only ask Chrome Extension to scrape LinkedIn when enabled (Unstop discovery already runs on server)
+      const dueSchedules = schedules
+        .filter((s) => {
+          if (!s.enabled || s.mode === "PAUSED") return false;
+          if (s.platform === "UNSTOP") return false;
+          if (force) return true;
+          if (hasValidPending && pending.scheduleIds.has(s.id)) return true;
+          return isScheduleDueNow(s, slotKey, minutesNow);
+        })
+        .map((s) => ({
+          ...s,
+          platform: "LINKEDIN" as const,
+        }));
+
+      if (hasValidPending) {
+        pendingExtensionRuns.delete(userId);
+      }
+
+      const enabledSchedules = schedules.filter((s) => s.enabled && s.mode !== "PAUSED");
+      const autoModeEnabled = applyNow || enabledSchedules.some((s) => s.mode === "AUTO");
+      const maxDailyLimit =
+        enabledSchedules.length > 0
+          ? enabledSchedules.reduce((max, s) => Math.max(max, s.dailyApplyLimit), 1)
+          : 15;
+      const remainingQuota = Math.max(0, maxDailyLimit - todayApplied);
+
+      let applyQueue: typeof jobs = [];
+      if (remainingQuota > 0) {
+        if (targetJobId) {
+          const explicit = jobs.find(
+            (j) =>
+              j.id === targetJobId &&
+              j.status !== "APPLIED" &&
+              j.status !== "SKIPPED"
+          );
+          if (explicit) applyQueue = [explicit];
+        } else if (applyNow || enabledSchedules.length > 0) {
+          applyQueue = jobs
+            .filter(
+              (j) =>
+                j.applyType === "EASY_APPLY" &&
+                (j.status === "MATCHED" ||
+                  (autoModeEnabled && j.status === "FORM_FILLED_READY"))
+            )
+            .slice(0, 1);
+        }
+      }
+
+      return {
+        istSlot: slotKey,
+        todayApplied,
+        remainingQuota,
+        autoModeEnabled,
+        dueSchedules,
+        applyQueue,
+      };
     }
-
-    // Only ask Chrome Extension to scrape LinkedIn when enabled (Unstop discovery already runs on server)
-    const dueSchedules = schedules
-      .filter((s) => {
-        if (!s.enabled || s.mode === "PAUSED") return false;
-        if (s.platform === "UNSTOP") return false;
-        if (force) return true;
-        if (hasValidPending && pending.scheduleIds.has(s.id)) return true;
-        return isScheduleDueNow(s, slotKey, minutesNow);
-      })
-      .map((s) => ({
-        ...s,
-        platform: "LINKEDIN" as const,
-      }));
-
-    if (hasValidPending) {
-      pendingExtensionRuns.delete(userId);
-    }
-
-    const enabledSchedules = schedules.filter((s) => s.enabled && s.mode !== "PAUSED");
-    const autoModeEnabled = enabledSchedules.some((s) => s.mode === "AUTO");
-    const maxDailyLimit =
-      enabledSchedules.length > 0
-        ? enabledSchedules.reduce((max, s) => Math.max(max, s.dailyApplyLimit), 1)
-        : 15;
-    const remainingQuota = Math.max(0, maxDailyLimit - todayApplied);
-
-    const applyQueue =
-      remainingQuota > 0 && enabledSchedules.length > 0
-        ? jobs
-            .filter((j) => j.applyType === "EASY_APPLY" && j.status === "MATCHED")
-            .slice(0, 1)
-        : [];
-
-    return {
-      istSlot: slotKey,
-      todayApplied,
-      remainingQuota,
-      autoModeEnabled,
-      dueSchedules,
-      applyQueue,
-    };
-  });
+  );
 
   app.post<{
     Body: {

@@ -125,10 +125,34 @@ function readEasyApplyFields() {
     else if (el.type === "number") type = "number";
 
     const currentVal = String(el.value || "").trim();
-    // Skip fields already cleanly pre-filled by Unstop/LinkedIn profile
     if (currentVal && el.type !== "radio" && el.type !== "checkbox") continue;
 
+    // Auto-check standard terms/consent checkboxes cleanly so Submit isn't blocked
+    if (el.type === "checkbox" && /agree|terms|confirm|declare|consent/i.test(label)) {
+      if (!el.checked) {
+        el.checked = true;
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      continue;
+    }
+
     fields.push({ key: id, label, type, required: el.required });
+  }
+
+  // Flag empty required file uploads unless a resume chip/preview is already attached
+  const fileInputs = container.querySelectorAll('input[type="file"]');
+  for (const f of fileInputs) {
+    if (f.required && (!f.files || f.files.length === 0)) {
+      const containerText = (container.textContent || "").toLowerCase();
+      if (!containerText.includes(".pdf") && !containerText.includes("uploaded")) {
+        fields.push({
+          key: f.id || f.name || "resume_file_upload",
+          label: "Resume PDF file upload required manually",
+          type: "text",
+          required: true,
+        });
+      }
+    }
   }
   return fields;
 }
@@ -196,10 +220,10 @@ function extractUnstopOpportunities() {
 
 function openEasyApplyModal() {
   if (hasSecurityChallenge()) {
-    return { captchaDetected: true, loginRequired: false, alreadyApplied: false, opened: false };
+    return { captchaDetected: true, loginRequired: false, alreadyApplied: false, closed: false, opened: false };
   }
   if (isLoginRequired()) {
-    return { captchaDetected: false, loginRequired: true, alreadyApplied: false, opened: false };
+    return { captchaDetected: false, loginRequired: true, alreadyApplied: false, closed: false, opened: false };
   }
 
   const bodyText = (document.body?.innerText || "").toLowerCase();
@@ -208,7 +232,14 @@ function openEasyApplyModal() {
     bodyText.includes("already registered") ||
     bodyText.includes("application submitted")
   ) {
-    return { captchaDetected: false, loginRequired: false, alreadyApplied: true, opened: false };
+    return { captchaDetected: false, loginRequired: false, alreadyApplied: true, closed: false, opened: false };
+  }
+  if (
+    bodyText.includes("registration closed") ||
+    bodyText.includes("applications closed") ||
+    bodyText.includes("opportunity expired")
+  ) {
+    return { captchaDetected: false, loginRequired: false, alreadyApplied: false, closed: true, opened: false };
   }
 
   const isUnstop = window.location.hostname.includes("unstop.com");
@@ -225,10 +256,10 @@ function openEasyApplyModal() {
       );
 
   if (!btn) {
-    return { captchaDetected: false, loginRequired: false, alreadyApplied: false, opened: false };
+    return { captchaDetected: false, loginRequired: false, alreadyApplied: false, closed: false, opened: false };
   }
   btn.click();
-  return { captchaDetected: false, loginRequired: false, alreadyApplied: false, opened: true };
+  return { captchaDetected: false, loginRequired: false, alreadyApplied: false, closed: false, opened: true };
 }
 
 function clickSubmitOrNext() {
@@ -279,6 +310,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "READ_MODAL_FIELDS") {
     sendResponse({
       captchaDetected: hasSecurityChallenge(),
+      loginRequired: isLoginRequired(),
       fields: readEasyApplyFields(),
     });
     return true;

@@ -21,7 +21,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
-    void runDueCycle({ force: false, applyOnly: false });
+    void runDueCycle({ force: false, applyOnly: false, applyNow: false, batchCount: 1 });
   }
 });
 
@@ -30,6 +30,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     void runDueCycle({
       force: Boolean(msg.force),
       applyOnly: Boolean(msg.applyOnly),
+      applyNow: Boolean(msg.applyNow),
+      batchCount: Math.min(10, Math.max(1, Number(msg.batchCount || 1))),
+      jobId: msg.jobId ? String(msg.jobId) : "",
     }).then((message) => sendResponse({ message }));
     return true;
   }
@@ -42,7 +45,6 @@ function buildSearchTargets(schedule) {
   const keywords = (schedule.roleKeywords || []).join(" OR ");
   const location = (schedule.locations && schedule.locations[0]) || "India";
 
-  // Server already fetches Unstop public listings directly; Extension only opens LinkedIn search
   if (platform === "LINKEDIN" || platform === "BOTH") {
     const params = new URLSearchParams({ keywords, location });
     if (schedule.easyApplyOnly) params.set("f_AL", "true");
@@ -113,7 +115,6 @@ async function reportJob(apiUrl, pairingToken, payload) {
 }
 
 async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
-  // Never spawn active foreground spam tabs; open silently in background unless assisted review is ready
   const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
   const closeTabSafely = async () => {
     await chrome.tabs.remove(tab.id).catch(() => {});
@@ -173,6 +174,16 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
       return { paused: false, outcome: "APPLIED" };
     }
 
+    if (openRes.closed) {
+      await reportJob(apiUrl, pairingToken, {
+        jobId: job.id,
+        status: "SKIPPED",
+        notes: "Registration / application closed on platform",
+      });
+      await closeTabSafely();
+      return { paused: false, outcome: "SKIPPED" };
+    }
+
     if (!openRes.opened) {
       await reportJob(apiUrl, pairingToken, {
         jobId: job.id,
@@ -184,13 +195,14 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
       return { paused: false, outcome: "NEEDS_USER_INPUT" };
     }
 
-    // Multi-step sequential form fill loop (up to 5 steps)
+    // Wait briefly in case Unstop Register navigates or renders an Angular dialog
+    await sleep(2200);
+
     const filledSummary = {};
     for (let step = 0; step < 5; step++) {
-      await sleep(randomDelay(1600, 2600));
       const readRes = await chrome.tabs
         .sendMessage(tab.id, { type: "READ_MODAL_FIELDS" })
-        .catch(() => ({ fields: [], captchaDetected: false }));
+        .catch(() => ({ fields: [], captchaDetected: false, loginRequired: false }));
 
       if (readRes?.captchaDetected) {
         await reportJob(apiUrl, pairingToken, {
@@ -204,6 +216,17 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         });
         await closeTabSafely();
         return { paused: true, outcome: "PAUSED_CAPTCHA" };
+      }
+
+      if (readRes?.loginRequired) {
+        await reportJob(apiUrl, pairingToken, {
+          jobId: job.id,
+          status: "NEEDS_USER_INPUT",
+          missingQuestions: [`Sign in to ${job.platform} in Chrome browser, then click Retry`],
+          notes: "Login modal opened after clicking Register",
+        });
+        await closeTabSafely();
+        return { paused: false, outcome: "NEEDS_USER_INPUT" };
       }
 
       const planRes = await fetch(`${apiUrl}/api/extension/fill-plan`, {
@@ -221,7 +244,7 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         await chrome.tabs
           .sendMessage(tab.id, { type: "FILL_MODAL_FIELDS", filled: plan.filled })
           .catch(() => {});
-        await sleep(800);
+        await sleep(900);
       }
 
       if (!plan.readyToSubmit) {
@@ -243,12 +266,11 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
           filledAnswers: filledSummary,
           notes: "Form pre-filled; ready for 1-click submit",
         });
-        // Bring only this ONE ready tab to focus in ASSISTED mode
         await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
         return { paused: false, outcome: "FORM_FILLED_READY" };
       }
 
-      await sleep(randomDelay(1800, 3200));
+      await sleep(randomDelay(1400, 2400));
       const clickRes = await chrome.tabs
         .sendMessage(tab.id, { type: "CLICK_SUBMIT_OR_NEXT" })
         .catch(() => ({ submitted: false, advanced: false }));
@@ -266,7 +288,6 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
       }
 
       if (!clickRes?.advanced) {
-        // Neither Final Submit nor Next/Review button was available -> move to Needs Extra Details & close tab
         await reportJob(apiUrl, pairingToken, {
           jobId: job.id,
           status: "NEEDS_USER_INPUT",
@@ -277,6 +298,8 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
         await closeTabSafely();
         return { paused: false, outcome: "NEEDS_USER_INPUT" };
       }
+
+      await sleep(1800);
     }
 
     await reportJob(apiUrl, pairingToken, {
@@ -294,18 +317,32 @@ async function processSingleApplication(apiUrl, pairingToken, job, autoSubmit) {
   }
 }
 
-async function runDueCycle({ force = false, applyOnly = false } = {}) {
+async function runDueCycle({
+  force = false,
+  applyOnly = false,
+  applyNow = false,
+  batchCount = 1,
+  jobId = "",
+} = {}) {
   if (isCycleRunning) {
     return "Cycle already running — waiting for current job to finish.";
   }
   const cfg = await chrome.storage.local.get(["apiUrl", "pairingToken", "paused"]);
-  if (cfg.paused) return "Paused by user.";
+  if (cfg.paused && !applyNow) return "Paused by user.";
+  if (cfg.paused && applyNow) {
+    await chrome.storage.local.set({ paused: false });
+  }
   if (!cfg.apiUrl || !cfg.pairingToken) return "Extension not paired yet.";
 
   isCycleRunning = true;
   try {
+    const qs = new URLSearchParams();
+    if (force) qs.set("force", "1");
+    if (applyNow) qs.set("applyNow", "1");
+    if (jobId) qs.set("jobId", jobId);
+
     const dueRes = await fetch(
-      `${cfg.apiUrl}/api/extension/due-tasks${force ? "?force=1" : ""}`,
+      `${cfg.apiUrl}/api/extension/due-tasks${qs.toString() ? `?${qs.toString()}` : ""}`,
       { headers: { "x-pairing-token": cfg.pairingToken } }
     );
     if (!dueRes.ok) return `API error: ${dueRes.status}`;
@@ -314,7 +351,7 @@ async function runDueCycle({ force = false, applyOnly = false } = {}) {
     let totalExtracted = 0;
     let totalInserted = 0;
 
-    if (!applyOnly && due.dueSchedules && due.dueSchedules.length > 0) {
+    if (!applyOnly && !jobId && due.dueSchedules && due.dueSchedules.length > 0) {
       for (const schedule of due.dueSchedules) {
         const targets = buildSearchTargets(schedule);
         for (const target of targets) {
@@ -350,23 +387,57 @@ async function runDueCycle({ force = false, applyOnly = false } = {}) {
       }
     }
 
-    let applyOutcome = "";
-    if (due.applyQueue && due.applyQueue.length > 0 && due.remainingQuota > 0) {
-      const nextJob = due.applyQueue[0];
+    let appliedCount = 0;
+    let needsInputCount = 0;
+    let lastOutcome = "";
+    const iterations = jobId ? 1 : Math.min(batchCount, Math.max(1, Number(due.remainingQuota || 1)));
+
+    for (let i = 0; i < iterations; i++) {
+      let currentDue = due;
+      if (i > 0) {
+        const q2 = new URLSearchParams();
+        if (applyNow) q2.set("applyNow", "1");
+        const r2 = await fetch(
+          `${cfg.apiUrl}/api/extension/due-tasks${q2.toString() ? `?${q2.toString()}` : ""}`,
+          { headers: { "x-pairing-token": cfg.pairingToken } }
+        );
+        if (!r2.ok) break;
+        currentDue = await r2.json();
+      }
+      if (!currentDue.applyQueue || currentDue.applyQueue.length === 0 || currentDue.remainingQuota <= 0) {
+        break;
+      }
+
+      const nextJob = currentDue.applyQueue[0];
       const res = await processSingleApplication(
         cfg.apiUrl,
         cfg.pairingToken,
         nextJob,
-        Boolean(due.autoModeEnabled)
+        Boolean(applyNow || currentDue.autoModeEnabled)
       );
-      if (res.paused) return "Paused due to platform security check.";
-      applyOutcome = ` · Auto-Apply: ${nextJob.company} -> ${res.outcome}`;
+      lastOutcome = `${nextJob.company} -> ${res.outcome}`;
+      if (res.paused) {
+        return `Paused due to security check on ${nextJob.company}.`;
+      }
+      if (res.outcome === "APPLIED") appliedCount++;
+      else if (res.outcome === "NEEDS_USER_INPUT") needsInputCount++;
+      else if (res.outcome === "FORM_FILLED_READY") break;
+
+      if (i + 1 < iterations) {
+        await sleep(randomDelay(2500, 4000));
+      }
     }
 
-    const msg =
-      totalExtracted > 0
-        ? `Synced ${due.istSlot}: ${totalExtracted} LinkedIn scanned (${totalInserted} new)${applyOutcome}. Quota left: ${due.remainingQuota}.`
-        : `Synced ${due.istSlot}${applyOutcome || " · Queue checked"}. Quota left: ${due.remainingQuota}.`;
+    const parts = [];
+    if (totalExtracted > 0) {
+      parts.push(`LinkedIn: ${totalExtracted} scanned (${totalInserted} new)`);
+    }
+    if (appliedCount > 0 || needsInputCount > 0 || lastOutcome) {
+      parts.push(`Auto-Apply: ${appliedCount} submitted, ${needsInputCount} moved to Extra Details (${lastOutcome})`);
+    } else {
+      parts.push(`Synced ${due.istSlot} · No pending items`);
+    }
+    const msg = `${parts.join(" · ")}. Quota left: ${Math.max(0, due.remainingQuota - appliedCount)}.`;
     await chrome.storage.local.set({ lastStatus: msg });
     return msg;
   } catch (err) {

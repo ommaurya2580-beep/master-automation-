@@ -9,6 +9,7 @@ window.addEventListener("message", (event) => {
         {
           source: "cadence-copilot-ext",
           type: "EXTENSION_PONG",
+          version: "1.4.0",
           paired: Boolean(cfg?.pairingToken),
           paused: Boolean(cfg?.paused),
           lastStatus: cfg?.lastStatus || "",
@@ -25,16 +26,20 @@ window.addEventListener("message", (event) => {
         type: "RUN_DUE_NOW",
         force: Boolean(data.force),
         applyOnly: Boolean(data.applyOnly),
+        applyNow: Boolean(data.applyNow),
+        batchCount: Number(data.batchCount || 1),
+        jobId: data.jobId ? String(data.jobId) : "",
       },
       (resp) => {
-      window.postMessage(
-        {
-          source: "cadence-copilot-ext",
-          type: "RUN_RESULT",
-          message: resp?.message || chrome.runtime.lastError?.message || "Triggered",
-        },
-        "*"
-      );
-    });
+        window.postMessage(
+          {
+            source: "cadence-copilot-ext",
+            type: "RUN_RESULT",
+            message: resp?.message || chrome.runtime.lastError?.message || "Triggered",
+          },
+          "*"
+        );
+      }
+    );
   }
 });
