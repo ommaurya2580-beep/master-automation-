@@ -73,15 +73,26 @@ function createPgPool(url: string): pg.Pool | null {
   });
 }
 
+export interface SchedulerStatus {
+  githubReposCached: number;
+  mailUsersCached: number;
+  lastSyncAt: string | null;
+  lastTickAt: string | null;
+  lastError: string | null;
+  totalGithubEnqueued: number;
+  totalMailEnqueued: number;
+}
+
 export interface CentralScheduler {
   start(): void;
   refreshSchedules(): Promise<{ githubReposCached: number; mailUsersCached: number }>;
   tickOnce(): Promise<{ githubEnqueued: number; mailEnqueued: number }>;
+  getStatus(): SchedulerStatus;
   stop(): Promise<void>;
 }
 
 /**
- * Evaluates IST due slots every 60s against Redis/memory cached schedules, syncing DBs only
+ * Evaluates IST due slots every 60s against cached schedules, syncing DBs only
  * on interval (default 15m) so Neon DB-02 can scale to zero cleanly between sync windows.
  */
 export function createCentralScheduler(qm: QueueManager): CentralScheduler {
@@ -99,7 +110,33 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
 
   let syncTimer: NodeJS.Timeout | null = null;
   let tickTimer: NodeJS.Timeout | null = null;
-  const firedRepoSlots = new Set<string>();
+  const firedRepoSlots = new Map<string, number>();
+  const slotRetryCounts = new Map<string, number>();
+  let lastSyncAt: string | null = null;
+  let lastTickAt: string | null = null;
+  let lastError: string | null = null;
+  let lastEmptyRecoveryMs = 0;
+  let totalGithubEnqueued = 0;
+  let totalMailEnqueued = 0;
+
+  qm.onJobExhausted((entry) => {
+    if (entry.queue === "github-maintenance") {
+      const uid = String(entry.payload.userId || "");
+      const rid = String(entry.payload.repoId || "");
+      const slot = String(entry.payload.slotKey || "");
+      if (uid && rid && slot) {
+        const key = `${uid}::${rid}::${slot}`;
+        firedRepoSlots.delete(key);
+        const attempts = slotRetryCounts.get(key) || 1;
+        if (attempts < 3) {
+          const cached = cachedRepos.find((r) => r.userId === uid && r.id === rid);
+          if (cached && cached.lastAutoSlot === slot) {
+            cached.lastAutoSlot = "";
+          }
+        }
+      }
+    }
+  });
 
   async function refreshMailSettingsOnly() {
     if (!jobsPool) return;
@@ -140,8 +177,9 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
             dailyCap: Number(r.daily_cap || 15),
           };
         });
-    } catch {
-      // Retain prior cache
+    } catch (err) {
+      lastError = `jobsPool refresh error: ${err instanceof Error ? err.message : String(err)}`;
+      console.error("[scheduler]", lastError);
     }
   }
 
@@ -153,19 +191,38 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
            FROM managed_repos
            WHERE enabled = TRUE`
         );
-        cachedRepos = res.rows.map((r: Record<string, unknown>) => ({
-          id: String(r.id),
-          userId: String(r.user_id),
-          scheduleTimes: Array.isArray(r.schedule_times)
-            ? r.schedule_times.map(String)
-            : ["09:00"],
-          scheduleTzOffset:
-            typeof r.schedule_tz_offset === "number" ? r.schedule_tz_offset : -330,
-          lastAutoSlot: typeof r.last_auto_slot === "string" ? r.last_auto_slot : "",
-          updatedAt: r.updated_at ? new Date(r.updated_at as string | Date).toISOString() : undefined,
-        }));
-      } catch {
-        // Retain prior cache on transient error
+        cachedRepos = res.rows.map((r: Record<string, unknown>) => {
+          const id = String(r.id);
+          const userId = String(r.user_id);
+          const dbLastSlot =
+            typeof r.last_auto_slot === "string" ? r.last_auto_slot : "";
+          // Release optimistic memory guard if DB still didn't lock the slot (retry up to 3x)
+          for (const [k, ts] of firedRepoSlots) {
+            if (k.startsWith(`${userId}::${id}::`)) {
+              const slotPart = k.slice(`${userId}::${id}::`.length);
+              if (dbLastSlot !== slotPart && Date.now() - ts > 180_000) {
+                if ((slotRetryCounts.get(k) || 0) < 3) {
+                  firedRepoSlots.delete(k);
+                }
+              }
+            }
+          }
+          return {
+            id,
+            userId,
+            scheduleTimes: Array.isArray(r.schedule_times)
+              ? r.schedule_times.map(String)
+              : ["09:00"],
+            scheduleTzOffset:
+              typeof r.schedule_tz_offset === "number" ? r.schedule_tz_offset : -330,
+            lastAutoSlot: dbLastSlot,
+            updatedAt: r.updated_at ? new Date(r.updated_at as string | Date).toISOString() : undefined,
+          };
+        });
+        lastSyncAt = new Date().toISOString();
+      } catch (err) {
+        lastError = `ghPool refresh error: ${err instanceof Error ? err.message : String(err)}`;
+        console.error("[scheduler]", lastError);
       }
     }
 
@@ -178,7 +235,14 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
   }
 
   async function tickOnce() {
-    await refreshMailSettingsOnly();
+    if (ghPool && cachedRepos.length === 0 && Date.now() - lastEmptyRecoveryMs > 120_000) {
+      lastEmptyRecoveryMs = Date.now();
+      await refreshSchedules();
+    } else {
+      await refreshMailSettingsOnly();
+    }
+
+    lastTickAt = new Date().toISOString();
     let githubEnqueued = 0;
     let mailEnqueued = 0;
 
@@ -187,13 +251,15 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
       if (!slotKey) continue;
       const memSlotKey = `${repo.userId}::${repo.id}::${slotKey}`;
       if (firedRepoSlots.has(memSlotKey)) continue;
+      if ((slotRetryCounts.get(memSlotKey) || 0) >= 3) continue;
       // Stagger simultaneous user ticks smoothly (0-120s jitter) to prevent API spikes
       const delayMs = Math.floor(Math.random() * 120_000);
       try {
+        const attemptNum = (slotRetryCounts.get(memSlotKey) || 0) + 1;
         await qm.enqueue({
           queue: "github-maintenance",
           name: "scheduled-repo-scan",
-          jobId: `gh_${repo.userId}_${repo.id}_${slotKey.replace(/[:\s]+/g, "_")}`,
+          jobId: `gh_${repo.userId}_${repo.id}_${slotKey.replace(/[:\s]+/g, "_")}_a${attemptNum}`,
           delayMs,
           data: {
             userId: repo.userId,
@@ -203,12 +269,15 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
           },
         });
         if (firedRepoSlots.size > 5000) firedRepoSlots.clear();
-        firedRepoSlots.add(memSlotKey);
+        if (slotRetryCounts.size > 5000) slotRetryCounts.clear();
+        firedRepoSlots.set(memSlotKey, Date.now());
+        slotRetryCounts.set(memSlotKey, attemptNum);
         repo.lastAutoSlot = slotKey;
-        repo.updatedAt = new Date().toISOString();
         githubEnqueued += 1;
-      } catch {
-        // Skip failed enqueue without crashing central scheduler loop
+        totalGithubEnqueued += 1;
+      } catch (err) {
+        lastError = `enqueue github error: ${err instanceof Error ? err.message : String(err)}`;
+        console.error("[scheduler]", lastError);
       }
     }
 
@@ -228,8 +297,10 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
         });
         u.lastAutoSlot = slotKey;
         mailEnqueued += 1;
-      } catch {
-        // Skip failed enqueue without crashing central scheduler loop
+        totalMailEnqueued += 1;
+      } catch (err) {
+        lastError = `enqueue mail error: ${err instanceof Error ? err.message : String(err)}`;
+        console.error("[scheduler]", lastError);
       }
     }
 
@@ -240,16 +311,36 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
     start() {
       void refreshSchedules()
         .then(() => tickOnce())
-        .catch(() => undefined);
+        .catch((err) => {
+          lastError = `startup scheduler error: ${err instanceof Error ? err.message : String(err)}`;
+          console.error("[scheduler]", lastError);
+        });
       syncTimer = setInterval(() => {
-        void refreshSchedules().catch(() => undefined);
+        void refreshSchedules().catch((err) => {
+          lastError = `syncTimer error: ${err instanceof Error ? err.message : String(err)}`;
+          console.error("[scheduler]", lastError);
+        });
       }, WORKER_CONFIG.scheduleSyncIntervalMs);
       tickTimer = setInterval(() => {
-        void tickOnce().catch(() => undefined);
+        void tickOnce().catch((err) => {
+          lastError = `tickTimer error: ${err instanceof Error ? err.message : String(err)}`;
+          console.error("[scheduler]", lastError);
+        });
       }, 60_000);
     },
     refreshSchedules,
     tickOnce,
+    getStatus() {
+      return {
+        githubReposCached: cachedRepos.length,
+        mailUsersCached: cachedMailUsers.length,
+        lastSyncAt,
+        lastTickAt,
+        lastError,
+        totalGithubEnqueued,
+        totalMailEnqueued,
+      };
+    },
     async stop() {
       if (syncTimer) clearInterval(syncTimer);
       if (tickTimer) clearInterval(tickTimer);

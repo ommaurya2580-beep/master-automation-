@@ -19,6 +19,8 @@ export const WORKER_CONFIG = {
     copilot: Math.max(1, Number(process.env.CONCURRENCY_COPILOT || 2)),
   },
   schedulerEnabled: process.env.CENTRAL_SCHEDULER_ENABLED !== "false",
+  // Opt-in for multi-instance Redis BZPOPMIN workers; default false prevents Upstash Free 500K/mo limit exhaustion
+  bullmqPollingWorkers: process.env.BULLMQ_POLLING_WORKERS === "true",
   scheduleSyncIntervalMs: Math.max(
     60_000,
     Number(process.env.SCHEDULE_SYNC_INTERVAL_MS || 15 * 60_000)

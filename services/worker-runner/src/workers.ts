@@ -23,6 +23,7 @@ async function callInternalService(
       "x-internal-secret": WORKER_CONFIG.internalSecret,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(90_000),
   });
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -189,8 +190,27 @@ export async function processQueueJob(
   }
 }
 
-export function startConsolidatedWorkers(qm: QueueManager): Worker[] {
-  if (!qm.redis) return [];
+export function startConsolidatedWorkers(qm: QueueManager): {
+  workers: Worker[];
+  activeWorkerCount: number;
+} {
+  // Always wire the in-process durable executor so scheduled/enqueued jobs run with
+  // zero idle Redis BZPOPMIN polling and automatic failover if Redis hits 500K/mo cap.
+  qm.setDirectExecutor(
+    async (queue, job) => processQueueJob(queue, job),
+    {
+      "github-maintenance": WORKER_CONFIG.concurrency.github,
+      "job-discovery": WORKER_CONFIG.concurrency.discovery,
+      "resume-processing": WORKER_CONFIG.concurrency.resume,
+      "ai-processing": WORKER_CONFIG.concurrency.ai,
+      "email-outreach": WORKER_CONFIG.concurrency.email,
+      "copilot-tasks": WORKER_CONFIG.concurrency.copilot,
+    }
+  );
+
+  if (!qm.redis || !WORKER_CONFIG.bullmqPollingWorkers) {
+    return { workers: [], activeWorkerCount: 6 };
+  }
   const connection = qm.redis as unknown as ConnectionOptions;
 
   const specs: {
@@ -225,6 +245,10 @@ export function startConsolidatedWorkers(qm: QueueManager): Worker[] {
       }
     );
 
+    worker.on("error", (err) => {
+      console.error(`[worker:${spec.name}] Redis worker error:`, err.message);
+    });
+
     worker.on("failed", (job, err) => {
       if (!job) return;
       const maxAttempts = job.opts.attempts || 1;
@@ -243,5 +267,5 @@ export function startConsolidatedWorkers(qm: QueueManager): Worker[] {
     workers.push(worker);
   }
 
-  return workers;
+  return { workers, activeWorkerCount: workers.length };
 }

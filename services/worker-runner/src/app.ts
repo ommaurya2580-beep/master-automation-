@@ -25,10 +25,12 @@ export function buildWorkerRunnerApp(options?: {
     options?.enableScheduler !== false && WORKER_CONFIG.schedulerEnabled
       ? createCentralScheduler(qm)
       : null;
-  const workers =
-    options?.enableWorkers !== false ? startConsolidatedWorkers(qm) : [];
+  const workerBundle =
+    options?.enableWorkers !== false
+      ? startConsolidatedWorkers(qm)
+      : { workers: [], activeWorkerCount: 0 };
 
-  if (scheduler && qm.redis) {
+  if (scheduler) {
     scheduler.start();
   }
 
@@ -51,9 +53,12 @@ export function buildWorkerRunnerApp(options?: {
     service: "cadence-worker-runner",
     status: "healthy",
     port: WORKER_CONFIG.port,
-    redisConnected: Boolean(qm.redis && qm.redis.status === "ready"),
-    activeWorkers: workers.length,
-    schedulerRunning: Boolean(scheduler && qm.redis),
+    executionMode: qm.executionMode,
+    redisConnected: Boolean(qm.redis && qm.redis.status === "ready" && !qm.redisQuotaBlocked),
+    redisQuotaBlocked: qm.redisQuotaBlocked,
+    activeWorkers: workerBundle.activeWorkerCount,
+    schedulerRunning: Boolean(scheduler),
+    scheduler: scheduler?.getStatus() || null,
   }));
 
   app.get("/queues/status", async () => qm.getMetrics());
@@ -107,7 +112,7 @@ export function buildWorkerRunnerApp(options?: {
 
   async function stopAll() {
     await scheduler?.stop();
-    await Promise.all(workers.map((w) => w.close().catch(() => undefined)));
+    await Promise.all(workerBundle.workers.map((w) => w.close().catch(() => undefined)));
     await qm.close();
     await app.close();
   }

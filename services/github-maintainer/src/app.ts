@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { GITHUB_CONFIG } from "./config.js";
 import {
   commitOrOpenPrOnGitHub,
-  fetchRepoCandidateFiles,
+  fetchRepoCandidateFilesWithStatus,
   fetchRepoReadmeFile,
   fetchUserGitHubPat,
   isValidGitHubSlug,
@@ -210,9 +210,19 @@ function escapeHtml(text: string): string {
   );
 }
 
+function detectDbLabel(): string {
+  const url = process.env.GITHUB_DATABASE_URL || process.env.DATABASE_URL || "";
+  if (!url) return "local-json";
+  if (url.includes("neon.tech")) return "neon-postgresql";
+  if (url.includes("aivencloud.com")) return "aiven-postgresql";
+  return "postgresql";
+}
+
 export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   const app = Fastify({ logger: false });
   const repoStore = createGitHubRepository(dataFile || GITHUB_CONFIG.dataFile);
+  const inFlightSlotKeys = new Set<string>();
+  const slotAttemptTracker = new Map<string, number>();
 
   const schedulerState = {
     active: true,
@@ -238,7 +248,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   app.get("/", async () => ({
     service: "github-maintainer",
     status: "healthy",
-    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+    database: detectDbLabel(),
     endpoints: ["/health", "/repos", "/remote-repos", "/repos/scan", "/oauth/url"],
   }));
 
@@ -246,7 +256,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     service: "github-maintainer",
     status: "healthy",
     port: GITHUB_CONFIG.port,
-    database: process.env.DATABASE_URL ? "aiven-postgresql" : "local-json",
+    database: detectDbLabel(),
     scheduler: schedulerState,
   }));
 
@@ -604,6 +614,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
   }): Promise<{
     updated: ManagedRepoRecord | null;
     pushedCount: number;
+    hadError: boolean;
   }> => {
     const { userId, repo, pat, model, autoCommit, triggerSource, dueSlot } = opts;
     const { minCommitsPerRun, maxCommitsPerRun } = sanitizeCommitBounds(
@@ -617,20 +628,44 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           Math.floor(Math.random() * (maxCommitsPerRun - minCommitsPerRun + 1))
       : 1;
 
-    const remoteFiles = pat
-      ? await fetchRepoCandidateFiles(
+    const mode = repo.maintenanceMode || "replace-fix";
+    const candidateLimit =
+      autoCommit && mode !== "readme-only" ? Math.max(targetCount + 3, 5) : targetCount;
+
+    const remoteRes = pat
+      ? await fetchRepoCandidateFilesWithStatus(
           pat,
           repo.fullName,
           repo.branch,
           repo.category,
-          targetCount,
+          candidateLimit,
           repo.latestPatch.filePath
         )
-      : [];
+      : { files: [] };
+
+    if (pat && remoteRes.authError && remoteRes.files.length === 0) {
+      await repoStore.insertRun({
+        id: `run-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        repoId: repo.id,
+        repoFullName: repo.fullName,
+        triggerSource,
+        scheduledSlot: dueSlot || "",
+        maintenanceMode: mode,
+        filePath: repo.latestPatch.filePath,
+        commitPolicy: repo.commitPolicy,
+        status: "error",
+        commitSha: "",
+        prUrl: "",
+        summary: "GitHub API authentication failed",
+        errorMessage: remoteRes.authError,
+      });
+      return { updated: null, pushedCount: 0, hadError: true };
+    }
 
     const candidates =
-      remoteFiles.length > 0
-        ? remoteFiles
+      remoteRes.files.length > 0
+        ? remoteRes.files
         : [
             {
               filePath: repo.latestPatch.filePath,
@@ -639,19 +674,23 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             },
           ];
 
-    const mode = repo.maintenanceMode || "replace-fix";
     const slmBase = GITHUB_CONFIG.slmRouterUrl.endsWith("/")
       ? GITHUB_CONFIG.slmRouterUrl
       : `${GITHUB_CONFIG.slmRouterUrl}/`;
 
     let lastUpdated: ManagedRepoRecord | null = null;
     let pushedCount = 0;
+    let hadError = false;
+    let deferredIdenticalSkip: { filePath: string; summary: string } | null = null;
     const readmeNotes: string[] = [];
     let lastSummary = repo.latestPatch.summary;
     let lastReason = repo.latestPatch.reason;
     let lastSlmModel = model || "ast-local-fallback";
 
     for (const candidate of candidates) {
+      if (autoCommit && mode !== "readme-only" && pushedCount >= targetCount) {
+        break;
+      }
       const filePath = candidate.filePath;
       const content = candidate.content;
       const remoteSha = candidate.sha;
@@ -679,16 +718,18 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             maintenanceMode: mode,
             customPrompt: repo.customPrompt || "",
           }),
+          signal: AbortSignal.timeout(45_000),
         });
         if (slmRes.ok) {
           analysis = (await slmRes.json()) as typeof analysis;
         } else {
-          throw new Error("SLM router non-200");
+          throw new Error(`SLM router HTTP ${slmRes.status}`);
         }
-      } catch {
+      } catch (err) {
+        hadError = true;
         analysis = {
           summary: repo.latestPatch.summary,
-          reason: repo.latestPatch.reason,
+          reason: err instanceof Error ? err.message : repo.latestPatch.reason,
           patchedContent: content,
           slmModel: model || "ast-local-fallback",
           lines: repo.latestPatch.lines,
@@ -704,6 +745,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
 
       if (mode === "readme-only") {
         readmeNotes.push(analysis.patchedContent);
+        if (readmeNotes.length >= targetCount) break;
         continue;
       }
 
@@ -731,22 +773,9 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             errorMessage: "GitHub OAuth / PAT not connected in Vault",
           });
         } else if (!analysis.patchedContent || analysis.patchedContent === content) {
-          await repoStore.insertRun({
-            id: `run-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-            userId,
-            repoId: repo.id,
-            repoFullName: repo.fullName,
-            triggerSource,
-            scheduledSlot: dueSlot || "",
-            maintenanceMode: mode,
-            filePath,
-            commitPolicy: repo.commitPolicy,
-            status: "skipped",
-            commitSha: "",
-            prUrl: "",
-            summary: analysis.summary,
-            errorMessage: "Analyzer produced identical content (no changes to commit)",
-          });
+          // Record only if none of the candidate files yield a non-identical patch
+          deferredIdenticalSkip = { filePath, summary: analysis.summary };
+          continue;
         } else {
           const ghRes = await commitOrOpenPrOnGitHub({
             pat,
@@ -783,6 +812,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
               errorMessage: "",
             });
           } else {
+            hadError = true;
             await repoStore.insertRun({
               id: `run-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
               userId,
@@ -821,6 +851,25 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
           prUrl: nextPrUrl,
           lines: analysis.lines,
         },
+      });
+    }
+
+    if (autoCommit && mode !== "readme-only" && pushedCount === 0 && deferredIdenticalSkip) {
+      await repoStore.insertRun({
+        id: `run-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        userId,
+        repoId: repo.id,
+        repoFullName: repo.fullName,
+        triggerSource,
+        scheduledSlot: dueSlot || "",
+        maintenanceMode: mode,
+        filePath: deferredIdenticalSkip.filePath,
+        commitPolicy: repo.commitPolicy,
+        status: "skipped",
+        commitSha: "",
+        prUrl: "",
+        summary: deferredIdenticalSkip.summary,
+        errorMessage: "Analyzer produced identical content across scanned files (no changes to commit)",
       });
     }
 
@@ -890,6 +939,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
               errorMessage: "",
             });
           } else {
+            hadError = true;
             await repoStore.insertRun({
               id: `run-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
               userId,
@@ -931,8 +981,68 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
       });
     }
 
-    return { updated: lastUpdated, pushedCount };
+    return { updated: lastUpdated, pushedCount, hadError };
   };
+
+  async function runWithSafeSlotLock(opts: {
+    userId: string;
+    repo: ManagedRepoRecord;
+    pat: string | null;
+    model?: string;
+    autoCommit: boolean;
+    triggerSource: AutomationRunRecord["triggerSource"];
+    effectiveSlot: string | null;
+  }) {
+    const { userId, repo, pat, model, autoCommit, triggerSource, effectiveSlot } = opts;
+    if (!autoCommit || !effectiveSlot) {
+      return executeRepoPipeline({
+        userId,
+        repo,
+        pat,
+        model,
+        autoCommit,
+        triggerSource,
+        dueSlot: effectiveSlot,
+      });
+    }
+
+    if (repo.lastAutoSlot === effectiveSlot) {
+      return { updated: null, pushedCount: 0, hadError: false, alreadyClaimed: true };
+    }
+
+    const lockKey = `${userId}::${repo.id}::${effectiveSlot}`;
+    if (inFlightSlotKeys.has(lockKey)) {
+      return { updated: null, pushedCount: 0, hadError: false, alreadyClaimed: true };
+    }
+    const attempts = (slotAttemptTracker.get(lockKey) || 0) + 1;
+    if (attempts > 3) {
+      await repoStore.claimAutoSlot(userId, repo.id, effectiveSlot);
+      return { updated: null, pushedCount: 0, hadError: false, alreadyClaimed: true };
+    }
+
+    inFlightSlotKeys.add(lockKey);
+    if (slotAttemptTracker.size > 4000) slotAttemptTracker.clear();
+    slotAttemptTracker.set(lockKey, attempts);
+
+    try {
+      const out = await executeRepoPipeline({
+        userId,
+        repo,
+        pat,
+        model,
+        autoCommit: true,
+        triggerSource,
+        dueSlot: effectiveSlot,
+      });
+      // Claim DB slot permanently only when commit succeeded, credentials are missing, or max 3 attempts reached
+      if (out.pushedCount > 0 || !pat || attempts >= 3) {
+        await repoStore.claimAutoSlot(userId, repo.id, effectiveSlot);
+      }
+      return { ...out, alreadyClaimed: false };
+    } finally {
+      inFlightSlotKeys.delete(lockKey);
+    }
+  }
 
   app.post("/repos/cron-tick", async (req, reply) => {
     if (req.headers["x-internal-secret"] !== GITHUB_CONFIG.internalSecret) {
@@ -961,21 +1071,19 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
     let totalCommitsTriggered = 0;
 
     for (const { meta, dueSlot } of dueEntries) {
-      const claimed = await repoStore.claimAutoSlot(meta.userId, meta.id, dueSlot);
-      if (!claimed) continue;
       const repo = await repoStore.findById(meta.userId, meta.id);
       if (!repo) continue;
       if (!patCache.has(repo.userId)) {
         patCache.set(repo.userId, await fetchUserGitHubPat(repo.userId));
       }
       const pat = patCache.get(repo.userId) ?? null;
-      const out = await executeRepoPipeline({
+      const out = await runWithSafeSlotLock({
         userId: repo.userId,
         repo,
         pat,
         autoCommit: true,
         triggerSource: "scheduled-cron",
-        dueSlot,
+        effectiveSlot: dueSlot,
       });
       totalCommitsTriggered += out.pushedCount;
     }
@@ -1038,16 +1146,8 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
         const effectiveSlot =
           (typeof slotKey === "string" && slotKey.trim()) ||
           getDueSlotForRepo(repo);
-        if (autoCommit) {
-          if (!effectiveSlot) continue;
-          const claimed = await repoStore.claimAutoSlot(
-            userId,
-            repo.id,
-            effectiveSlot
-          );
-          if (!claimed) continue;
-        }
-        const out = await executeRepoPipeline({
+        if (autoCommit && !effectiveSlot) continue;
+        const out = await runWithSafeSlotLock({
           userId,
           repo,
           pat,
@@ -1058,7 +1158,7 @@ export function buildGitHubMaintainerApp(dataFile?: string): FastifyInstance {
             : autoCommit
               ? "browser-scheduler"
               : "manual-scan",
-          dueSlot: effectiveSlot,
+          effectiveSlot,
         });
         totalCommitsTriggered += out.pushedCount;
         if (out.updated) results.push(stripInternal(out.updated));

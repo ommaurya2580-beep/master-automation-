@@ -98,22 +98,33 @@ export async function listUserGitHubRepos(pat: string): Promise<{
   }
 }
 
-export async function fetchRepoCandidateFiles(
+export async function fetchRepoCandidateFilesWithStatus(
   pat: string,
   fullName: string,
   branch: string,
   category: string,
   maxFiles = 1,
   lastFilePath?: string
-): Promise<{ filePath: string; content: string; sha: string }[]> {
-  if (!isValidGitHubSlug(fullName)) return [];
-  const limit = Math.max(1, Math.min(5, Math.floor(maxFiles)));
+): Promise<{
+  files: { filePath: string; content: string; sha: string }[];
+  authError?: string;
+}> {
+  if (!isValidGitHubSlug(fullName)) return { files: [] };
+  const limit = Math.max(1, Math.min(8, Math.floor(maxFiles)));
   try {
     const treeRes = await fetch(
       `https://api.github.com/repos/${fullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
       { headers: ghHeaders(pat) }
     );
-    if (!treeRes.ok) return [];
+    if (!treeRes.ok) {
+      if (treeRes.status === 401 || treeRes.status === 403) {
+        return {
+          files: [],
+          authError: `GitHub token expired or unauthorized (${treeRes.status}). Reconnect GitHub in Vault.`,
+        };
+      }
+      return { files: [] };
+    }
     const treeData = (await treeRes.json()) as {
       tree?: { path: string; type: string }[];
     };
@@ -132,7 +143,7 @@ export async function fetchRepoCandidateFiles(
           /\.(ts|tsx|js|jsx|py|java|cpp|c|go|md)$/.test(p)
       );
 
-    if (candidates.length === 0) return [];
+    if (candidates.length === 0) return { files: [] };
 
     // Rank candidates by category fit, rotating away from last scanned file when others exist
     const matchesCategory = (p: string) => {
@@ -148,7 +159,7 @@ export async function fetchRepoCandidateFiles(
     const ordered = [
       ...searchPool.filter(matchesCategory),
       ...searchPool.filter((p) => !matchesCategory(p)),
-    ].slice(0, Math.max(limit * 2, 6));
+    ].slice(0, Math.max(limit * 2, 8));
 
     const found: { filePath: string; content: string; sha: string }[] = [];
     for (const candidate of ordered) {
@@ -157,7 +168,15 @@ export async function fetchRepoCandidateFiles(
         `https://api.github.com/repos/${fullName}/contents/${encodeGitHubPath(candidate)}?ref=${encodeURIComponent(branch)}`,
         { headers: ghHeaders(pat) }
       );
-      if (!fileRes.ok) continue;
+      if (!fileRes.ok) {
+        if (fileRes.status === 401) {
+          return {
+            files: found,
+            authError: "GitHub token expired (401). Reconnect GitHub in Vault.",
+          };
+        }
+        continue;
+      }
       const fileData = (await fileRes.json()) as {
         content?: string;
         sha?: string;
@@ -168,10 +187,29 @@ export async function fetchRepoCandidateFiles(
         found.push({ filePath: candidate, content: decoded, sha: fileData.sha });
       }
     }
-    return found;
+    return { files: found };
   } catch {
-    return [];
+    return { files: [] };
   }
+}
+
+export async function fetchRepoCandidateFiles(
+  pat: string,
+  fullName: string,
+  branch: string,
+  category: string,
+  maxFiles = 1,
+  lastFilePath?: string
+): Promise<{ filePath: string; content: string; sha: string }[]> {
+  const res = await fetchRepoCandidateFilesWithStatus(
+    pat,
+    fullName,
+    branch,
+    category,
+    maxFiles,
+    lastFilePath
+  );
+  return res.files;
 }
 
 export async function fetchRepoCandidateFile(
@@ -323,19 +361,36 @@ export async function commitOrOpenPrOnGitHub(params: {
       }
     }
 
-    const putRes = await fetch(
-      `https://api.github.com/repos/${fullName}/contents/${encodedPath}`,
-      {
-        method: "PUT",
-        headers: { ...ghHeaders(pat), "content-type": "application/json" },
-        body: JSON.stringify({
-          message: commitMessage,
-          content: Buffer.from(updatedContent, "utf8").toString("base64"),
-          branch: targetBranch,
-          ...(currentSha ? { sha: currentSha } : {}),
-        }),
+    const sendPut = async (shaToUse?: string) =>
+      fetch(
+        `https://api.github.com/repos/${fullName}/contents/${encodedPath}`,
+        {
+          method: "PUT",
+          headers: { ...ghHeaders(pat), "content-type": "application/json" },
+          body: JSON.stringify({
+            message: commitMessage,
+            content: Buffer.from(updatedContent, "utf8").toString("base64"),
+            branch: targetBranch,
+            ...(shaToUse ? { sha: shaToUse } : {}),
+          }),
+        }
+      );
+
+    let putRes = await sendPut(currentSha);
+    // Self-heal stale file SHA 409 conflict by re-fetching latest SHA on targetBranch once
+    if (putRes.status === 409) {
+      const refreshRes = await fetch(
+        `https://api.github.com/repos/${fullName}/contents/${encodedPath}?ref=${encodeURIComponent(targetBranch)}`,
+        { headers: ghHeaders(pat) }
+      );
+      if (refreshRes.ok) {
+        const refreshMeta = (await refreshRes.json()) as { sha?: string };
+        if (refreshMeta.sha && refreshMeta.sha !== currentSha) {
+          currentSha = refreshMeta.sha;
+          putRes = await sendPut(currentSha);
+        }
       }
-    );
+    }
 
     if (!putRes.ok) {
       const errText = await putRes.text();

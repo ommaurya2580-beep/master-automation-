@@ -8,11 +8,17 @@ on:
 jobs:
   trigger-cadence-cron:
     runs-on: ubuntu-latest
-    if: ${{ secrets.CADENCE_GATEWAY_URL != '' && secrets.CRON_SECRET != '' }}
     steps:
       - name: Trigger Cadence Scheduled Scan & Auto-Commit
+        env:
+          CADENCE_GATEWAY_URL: ${{ secrets.CADENCE_GATEWAY_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          curl -fsS -X POST "${{ secrets.CADENCE_GATEWAY_URL }}/api/v1/cron/tick" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+          if [ -z "$CADENCE_GATEWAY_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "CADENCE_GATEWAY_URL or CRON_SECRET not configured; central worker handles schedule."
+            exit 0
+          fi
+          curl -fsS -X POST "${CADENCE_GATEWAY_URL%/}/api/v1/cron/tick" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
             -H "Content-Type: application/json" \
             -d '{}'
