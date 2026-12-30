@@ -166,7 +166,7 @@ async function probeService(
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
-      url.startsWith("https://") || process.env.VERCEL ? 12000 : 1500
+      url.startsWith("https://") || process.env.VERCEL ? 15_000 : 1500
     );
     const res = await fetch(url, { signal: controller.signal });
     clearTimeout(timer);
@@ -280,9 +280,15 @@ async function proxyRequest(
     headers["x-pairing-token"] = pairingHeader;
   }
 
+  const isLongRunningPath =
+    /(\/discover|\/campaign\/run-daily|\/enrich-contact|\/send-batch|\/resumes\/upload|\/scan)/.test(
+      targetPath
+    );
   const canRetryIdempotent = req.method === "GET" || req.method === "HEAD";
   const maxAttempts = canRetryIdempotent ? 2 : 1;
-  const timeoutMs = Number(process.env.GATEWAY_PROXY_TIMEOUT_MS || 25_000);
+  const timeoutMs = isLongRunningPath
+    ? Number(process.env.GATEWAY_LONG_PROXY_TIMEOUT_MS || 120_000)
+    : Number(process.env.GATEWAY_PROXY_TIMEOUT_MS || 25_000);
 
   let lastRes: Response | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {

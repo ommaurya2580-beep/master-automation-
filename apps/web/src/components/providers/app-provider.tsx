@@ -2626,6 +2626,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [envMode, pushToast, refreshCampaignStatus, session]
   );
 
+  // Poll background Daily 10 Campaign status every 3s while running
+  const prevCampaignRunningRef = useRef(false);
+  useEffect(() => {
+    const running = Boolean(campaignStatus?.isRunning);
+    if (prevCampaignRunningRef.current && !running && envMode === "gateway" && session?.accessToken) {
+      void fetchOpportunitiesApi(session.accessToken).then((res) => {
+        if (res.ok && Array.isArray(res.data?.opportunities)) {
+          setInternships(res.data.opportunities);
+        }
+      });
+      void refreshMailRuns();
+      const sentNow = campaignStatus?.sentToday ?? 0;
+      const targetNow = campaignStatus?.targetCount ?? 10;
+      pushToast({
+        title: `Daily Campaign Finished (${sentNow}/${targetNow})`,
+        detail:
+          campaignStatus?.campaign?.summaryLog?.slice(-1)[0] ||
+          "Check Campaign Execution Logs below.",
+        tone: sentNow >= targetNow ? "success" : "info",
+      });
+    }
+    prevCampaignRunningRef.current = running;
+    if (!running || envMode !== "gateway" || !session?.accessToken) return;
+    const timer = setInterval(() => {
+      void refreshCampaignStatus();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [campaignStatus, envMode, pushToast, refreshCampaignStatus, refreshMailRuns, session]);
+
   const runDailyCampaign = useCallback(
     async (dailyTarget = 10) => {
       if (envMode !== "gateway" || !session?.accessToken) {
@@ -2640,6 +2669,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (res.ok && res.data) {
         if (Array.isArray(res.data.opportunities)) {
           setInternships(res.data.opportunities);
+        }
+        if (res.data.started) {
+          setCampaignStatus((prev) => ({
+            sentToday: res.data?.sentToday ?? prev?.sentToday ?? 0,
+            targetCount: res.data?.targetCount ?? prev?.targetCount ?? dailyTarget,
+            remaining: Math.max(
+              0,
+              (res.data?.targetCount ?? dailyTarget) - (res.data?.sentToday ?? 0)
+            ),
+            readyToEmailCount: prev?.readyToEmailCount ?? 0,
+            applyLinkCount: prev?.applyLinkCount ?? 0,
+            campaign: res.data?.campaign || prev?.campaign || {
+              id: `camp-${new Date().toISOString().slice(0, 10)}`,
+              userId: hydratedUidRef.current || "",
+              campaignDate: new Date().toISOString().slice(0, 10),
+              targetCount: dailyTarget,
+              sentCount: res.data?.sentToday ?? 0,
+              failedCount: 0,
+              verifiedLeadsFound: 0,
+              companiesResearched: 0,
+              status: "running",
+              summaryLog: ["Campaign started in background..."],
+              lastError: "",
+              startedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              completedAt: null,
+            },
+            isRunning: true,
+          }));
+          pushToast({
+            title: res.data.alreadyRunning ? "Campaign Already Running" : "Daily 10 Campaign Started",
+            detail: "Running in background without blocking — live progress updates below every 3s.",
+            tone: "info",
+          });
+          return;
         }
         void refreshMailRuns();
         void refreshCampaignStatus();

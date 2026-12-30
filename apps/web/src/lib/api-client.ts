@@ -712,6 +712,9 @@ export function fetchCampaignStatusApi(token: string) {
 
 export function runDailyCampaignApi(token: string, dailyTarget = 10) {
   return gatewayRequest<{
+    started?: boolean;
+    alreadyRunning?: boolean;
+    isRunning?: boolean;
     completed?: boolean;
     paused?: boolean;
     reason?: string;
@@ -723,7 +726,7 @@ export function runDailyCampaignApi(token: string, dailyTarget = 10) {
   }>("/api/v1/mail/campaign/run-daily", {
     method: "POST",
     token,
-    body: JSON.stringify({ dailyTarget, triggerSource: "manual-batch" }),
+    body: JSON.stringify({ dailyTarget, triggerSource: "manual-batch", async: true }),
   });
 }
 
