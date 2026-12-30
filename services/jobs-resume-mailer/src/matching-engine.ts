@@ -69,11 +69,21 @@ function checkEligibilityHardGate(
 
   // 0. Non-Engineering / Support Desk Hard Exclusion (unless user explicitly created a support/sales role)
   const NON_ENG_RE =
-    /\b(customer service|customer support|service desk|help ?desk|call center|voice process|telecaller|business development|sales representative|account executive|bdr|sdr|data annotation contributor)\b/i;
+    /\b(customer service|customer support|service desk|help ?desk|call center|voice process|telecaller|business development|sales representative|account executive|customer success|solutions architect|field engineer|bdr|sdr|data annotation contributor)\b/i;
   if (NON_ENG_RE.test(titleLower) && !NON_ENG_RE.test(role.roleName)) {
     return {
       eligible: false,
       reason: `Rejected: non-engineering support/sales title "${job.title}".`,
+    };
+  }
+  if (
+    /\bsupport engineer\b/i.test(titleLower) &&
+    !/\bsupport\b/i.test(role.roleName) &&
+    /\b(amer|emea|weekends|timezone|ticketing|zendesk|tier [12])\b/i.test(`${job.title} ${job.location} ${job.jdSummary}`)
+  ) {
+    return {
+      eligible: false,
+      reason: `Rejected: regional support-shift title "${job.title}" excluded for developer/AI role.`,
     };
   }
 

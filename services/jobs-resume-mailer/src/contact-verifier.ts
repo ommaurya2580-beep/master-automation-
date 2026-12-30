@@ -67,7 +67,57 @@ const RISKY_LOCAL_PREFIXES = [
   "safety",
   "bugbounty",
   "vuln",
+  "accommodations",
+  "candidate-accommodations",
+  "accessibility",
+  "disability",
+  "eeo",
+  "diversity",
+  "inclusion",
+  "candidate-privacy",
+  "talent-privacy",
+  "payroll",
+  "invoice",
+  "hris",
+  "unsubscribe",
 ];
+const RISKY_LOCAL_SUBSTRINGS = [
+  "accommodation",
+  "accessibility",
+  "disabilit",
+  "privacy",
+  "compliance",
+  "legal",
+  "security",
+  "bugbounty",
+  "noreply",
+  "no-reply",
+  "donotreply",
+  "do-not-reply",
+  "mailer-daemon",
+  "postmaster",
+  "bounce",
+  "unsubscribe",
+  "billing",
+  "invoice",
+  "payroll",
+  "support",
+  "helpdesk",
+  "feedback",
+];
+const NON_RECRUITING_CONTEXT_RE =
+  /\b(accommodations?|disabilit(?:y|ies)|reasonable accommodation|equal opportunity|eeo|accessibility|privacy policy|privacy notice|data subject|gdpr|ccpa|opt[- ]?out|unsubscribe|bug bounty|security vulnerability|customer support)\b/i;
+
+export function isRiskyOutreachAddress(email: string, contextText = ""): boolean {
+  const clean = email.trim().toLowerCase();
+  if (!clean || !clean.includes("@")) return true;
+  const [localPart, domainPart] = clean.split("@");
+  if (!localPart || !domainPart) return true;
+  if (RISKY_LOCAL_PREFIXES.some((p) => localPart.startsWith(p))) return true;
+  if (RISKY_LOCAL_SUBSTRINGS.some((sub) => localPart.includes(sub))) return true;
+  if (contextText && NON_RECRUITING_CONTEXT_RE.test(contextText)) return true;
+  return false;
+}
 const DISPOSABLE_OR_PLACEHOLDER_DOMAINS = new Set([
   "example.com",
   "example.org",
@@ -143,6 +193,7 @@ export function extractPublicContactsFromHtmlOrText(params: {
     }
     EMAIL_RE.lastIndex = 0;
     const anchorText = (m[2] || "").replace(/\s+/g, " ").trim();
+    if (isRiskyOutreachAddress(email, anchorText)) continue;
     const emailDomain = normalizeDomain(email.split("@")[1] || "");
     const { recruiterName, designation } = inferRoleMetadataFromSnippet(anchorText);
     if (!found.has(email)) {
@@ -173,6 +224,7 @@ export function extractPublicContactsFromHtmlOrText(params: {
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
+      if (isRiskyOutreachAddress(email, context)) continue;
       const emailDomain = normalizeDomain(domainPart);
       const { recruiterName, designation } = inferRoleMetadataFromSnippet(context);
       if (!found.has(email)) {
@@ -271,7 +323,7 @@ export async function verifyContactEmail(params: {
   }
 
   if (
-    RISKY_LOCAL_PREFIXES.some((p) => localPart.startsWith(p)) ||
+    isRiskyOutreachAddress(email) ||
     DISPOSABLE_OR_PLACEHOLDER_DOMAINS.has(domainPart) ||
     DISPOSABLE_OR_PLACEHOLDER_DOMAINS.has(normDomain)
   ) {

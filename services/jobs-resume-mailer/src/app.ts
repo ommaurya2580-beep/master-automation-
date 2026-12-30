@@ -7,7 +7,10 @@ import {
   matchBestRoleProfile,
   runAutonomousDiscoveryPipeline,
 } from "./crawler.js";
-import { verifyContactEmail } from "./contact-verifier.js";
+import {
+  verifyContactEmail,
+  isRiskyOutreachAddress,
+} from "./contact-verifier.js";
 import { normalizeCompanyName, normalizeDomain } from "./dedup.js";
 import { enrichCompanyWebsiteAndHrContacts } from "./search-discovery.js";
 import {
@@ -1662,120 +1665,140 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { opportunity: updated ? stripOpp(updated) : null };
   });
 
+  const inFlightOpportunitySends = new Set<string>();
+
   const handleSendSingle = async (
     userId: string,
     jobId: string,
     triggerSource: MailRunRecord["triggerSource"] = "manual-send",
     sendOpts?: { strictVerifiedOnly?: boolean; enforceCooldown?: boolean }
   ) => {
-    const opp = await repo.findOpportunity(userId, jobId);
-    if (!opp) return null;
+    const lockKey = `${userId}:${jobId}`;
+    if (inFlightOpportunitySends.has(lockKey)) {
+      throw new Error(`Send already in progress for opportunity ${jobId}.`);
+    }
+    inFlightOpportunitySends.add(lockKey);
+    try {
+      const opp = await repo.findOpportunity(userId, jobId);
+      if (!opp) return null;
 
-    if (opp.mailStatus === "sent") {
-      throw new Error(`Application already sent to ${opp.company} (${opp.recipientEmail}).`);
-    }
+      if (opp.mailStatus === "sent") {
+        throw new Error(`Application already sent to ${opp.company} (${opp.recipientEmail}).`);
+      }
 
-    if (!opp.recipientEmail || !opp.recipientEmail.includes("@")) {
-      throw new Error(
-        `No public recruiter email published for ${opp.company}. Apply directly via ${opp.applyUrl || opp.sourceUrl}.`
-      );
-    }
-    if (
-      opp.verificationStatus === "invalid_or_bounced" ||
-      opp.verificationStatus === "risky_contact" ||
-      opp.verificationStatus === "no_public_contact"
-    ) {
-      throw new Error(
-        `Blocked sending to ${opp.recipientEmail}: contact status is "${opp.verificationStatus}".`
-      );
-    }
-    if (
-      sendOpts?.strictVerifiedOnly &&
-      opp.verificationStatus !== "verified_public" &&
-      opp.verificationStatus !== "mx_verified" &&
-      opp.verificationStatus !== "verified"
-    ) {
-      throw new Error(
-        `Blocked autonomous sending to ${opp.recipientEmail}: verification status is "${opp.verificationStatus || "unverified"}".`
-      );
-    }
-
-    if (sendOpts?.enforceCooldown) {
-      const recentlySent = await repo.hasRecentCompanyOutreach(
-        userId,
-        opp.company,
-        opp.recipientEmail,
-        14
-      );
-      if (recentlySent) {
+      if (!opp.recipientEmail || !opp.recipientEmail.includes("@")) {
         throw new Error(
-          `Skipped duplicate outreach to ${opp.company} (${opp.recipientEmail}) — already contacted within 14 days.`
+          `No public recruiter email published for ${opp.company}. Apply directly via ${opp.applyUrl || opp.sourceUrl}.`
         );
       }
-    }
+      if (isRiskyOutreachAddress(opp.recipientEmail)) {
+        await repo.updateOpportunity(userId, opp.id, {
+          verificationStatus: "risky_contact",
+          mailStatus: "skipped",
+        });
+        throw new Error(
+          `Blocked sending to ${opp.recipientEmail}: non-recruiting, accommodation, or group address.`
+        );
+      }
+      if (
+        opp.verificationStatus === "invalid_or_bounced" ||
+        opp.verificationStatus === "risky_contact" ||
+        opp.verificationStatus === "no_public_contact"
+      ) {
+        throw new Error(
+          `Blocked sending to ${opp.recipientEmail}: contact status is "${opp.verificationStatus}".`
+        );
+      }
+      if (
+        sendOpts?.strictVerifiedOnly &&
+        opp.verificationStatus !== "verified_public" &&
+        opp.verificationStatus !== "mx_verified" &&
+        opp.verificationStatus !== "verified"
+      ) {
+        throw new Error(
+          `Blocked autonomous sending to ${opp.recipientEmail}: verification status is "${opp.verificationStatus || "unverified"}".`
+        );
+      }
 
-    const suppressions = await repo.listSuppressions(userId);
-    const recipLower = opp.recipientEmail.trim().toLowerCase();
-    const recipDomain = normalizeDomain(recipLower.split("@")[1] || "");
-    if (
-      suppressions.some(
-        (s) => s.email === recipLower || (s.domain && s.domain === recipDomain)
-      )
-    ) {
-      throw new Error(
-        `Blocked sending to ${opp.recipientEmail}: recipient is in suppression/opt-out list.`
+      if (sendOpts?.enforceCooldown) {
+        const recentlySent = await repo.hasRecentCompanyOutreach(
+          userId,
+          opp.company,
+          opp.recipientEmail,
+          14
+        );
+        if (recentlySent) {
+          throw new Error(
+            `Skipped duplicate outreach to ${opp.company} (${opp.recipientEmail}) — already contacted within 14 days.`
+          );
+        }
+      }
+
+      const suppressions = await repo.listSuppressions(userId);
+      const recipLower = opp.recipientEmail.trim().toLowerCase();
+      const recipDomain = normalizeDomain(recipLower.split("@")[1] || "");
+      if (
+        suppressions.some(
+          (s) => s.email === recipLower || (s.domain && s.domain === recipDomain)
+        )
+      ) {
+        throw new Error(
+          `Blocked sending to ${opp.recipientEmail}: recipient is in suppression/opt-out list.`
+        );
+      }
+
+      const roleProfile = (await repo.listRoles(userId)).find(
+        (r) => r.id === opp.matchedRoleId
       );
-    }
 
-    const roleProfile = (await repo.listRoles(userId)).find(
-      (r) => r.id === opp.matchedRoleId
-    );
-
-    try {
-      const delivery = await dispatchOpportunityMail({
-        userId,
-        opportunity: opp,
-        roleProfile,
-        outboxDir: repo.outboxDir,
-        repo,
-      });
-      const updated = await repo.updateOpportunity(userId, jobId, {
-        mailStatus: "sent",
-      });
-      await repo.insertMailRun({
-        id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-        userId,
-        opportunityId: opp.id,
-        roleId: roleProfile?.id || opp.matchedRoleId,
-        roleName: roleProfile?.roleName || opp.role,
-        company: opp.company,
-        recipientEmail: opp.recipientEmail,
-        attachedResume: delivery.attachedFile,
-        triggerSource,
-        status: "sent",
-        deliveryMode: delivery.deliveryMode,
-        messageId: delivery.messageId || "",
-        gmailThreadId: delivery.threadId || "",
-        errorMessage: "",
-      });
-      return { delivery, opportunity: updated ? stripOpp(updated) : null };
-    } catch (err) {
-      await repo.insertMailRun({
-        id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-        userId,
-        opportunityId: opp.id,
-        roleId: roleProfile?.id || opp.matchedRoleId,
-        roleName: roleProfile?.roleName || opp.role,
-        company: opp.company,
-        recipientEmail: opp.recipientEmail,
-        attachedResume: opp.attachedResumeName,
-        triggerSource,
-        status: "error",
-        deliveryMode: "",
-        messageId: "",
-        errorMessage: err instanceof Error ? err.message : "Failed to dispatch email",
-      });
-      throw err;
+      try {
+        const delivery = await dispatchOpportunityMail({
+          userId,
+          opportunity: opp,
+          roleProfile,
+          outboxDir: repo.outboxDir,
+          repo,
+        });
+        const updated = await repo.updateOpportunity(userId, jobId, {
+          mailStatus: "sent",
+        });
+        await repo.insertMailRun({
+          id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+          userId,
+          opportunityId: opp.id,
+          roleId: roleProfile?.id || opp.matchedRoleId,
+          roleName: roleProfile?.roleName || opp.role,
+          company: opp.company,
+          recipientEmail: opp.recipientEmail,
+          attachedResume: delivery.attachedFile,
+          triggerSource,
+          status: "sent",
+          deliveryMode: delivery.deliveryMode,
+          messageId: delivery.messageId || "",
+          gmailThreadId: delivery.threadId || "",
+          errorMessage: "",
+        });
+        return { delivery, opportunity: updated ? stripOpp(updated) : null };
+      } catch (err) {
+        await repo.insertMailRun({
+          id: `mrun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+          userId,
+          opportunityId: opp.id,
+          roleId: roleProfile?.id || opp.matchedRoleId,
+          roleName: roleProfile?.roleName || opp.role,
+          company: opp.company,
+          recipientEmail: opp.recipientEmail,
+          attachedResume: opp.attachedResumeName,
+          triggerSource,
+          status: "error",
+          deliveryMode: "",
+          messageId: "",
+          errorMessage: err instanceof Error ? err.message : "Failed to dispatch email",
+        });
+        throw err;
+      }
+    } finally {
+      inFlightOpportunitySends.delete(lockKey);
     }
   };
 
@@ -1894,15 +1917,32 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const remaining = Math.max(0, cap - sentToday);
 
     const all = await repo.listOpportunities(userId);
-    const unsent = all.filter((o) => o.mailStatus !== "sent");
-    const withEmail = unsent.filter((o) => Boolean(o.recipientEmail && o.recipientEmail.includes("@")));
+    const unsent = all.filter((o) => o.mailStatus !== "sent" && o.mailStatus !== "skipped");
+    const withEmail = unsent.filter(
+      (o) =>
+        Boolean(o.recipientEmail && o.recipientEmail.includes("@")) &&
+        !isRiskyOutreachAddress(o.recipientEmail) &&
+        o.verificationStatus !== "invalid_or_bounced" &&
+        o.verificationStatus !== "risky_contact" &&
+        o.verificationStatus !== "no_public_contact"
+    );
     const noEmailCount = unsent.length - withEmail.length;
-    const queued = withEmail.slice(0, remaining);
+    const seenBatchCompanies = new Set<string>();
+    const uniqueCompanyQueue = withEmail.filter((o) => {
+      const ck = normalizeCompanyName(o.company) || o.company.toLowerCase();
+      if (seenBatchCompanies.has(ck)) return false;
+      seenBatchCompanies.add(ck);
+      return true;
+    });
+    const queued = uniqueCompanyQueue.slice(0, remaining);
     const dispatched = [];
     const errors: string[] = [];
     for (const opp of queued) {
       try {
-        const res = await handleSendSingle(userId, opp.id, "manual-batch");
+        const res = await handleSendSingle(userId, opp.id, "manual-batch", {
+          strictVerifiedOnly: false,
+          enforceCooldown: true,
+        });
         if (res) dispatched.push(res.delivery);
       } catch (err) {
         errors.push(err instanceof Error ? err.message : `Failed for ${opp.company}`);
@@ -2041,7 +2081,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const readyToEmailCount = allOpps.filter(
       (o) =>
         o.mailStatus !== "sent" &&
+        o.mailStatus !== "skipped" &&
         Boolean(o.recipientEmail && o.recipientEmail.includes("@")) &&
+        !isRiskyOutreachAddress(o.recipientEmail) &&
         o.verificationStatus !== "invalid_or_bounced" &&
         o.verificationStatus !== "risky_contact" &&
         o.verificationStatus !== "no_public_contact"

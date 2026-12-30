@@ -198,6 +198,86 @@ export async function fetchPermittedJobFeeds(): Promise<{
   if (remoteOkRes.status === "fulfilled") jobs.push(...remoteOkRes.value);
   else errors.push(`RemoteOK: ${remoteOkRes.reason instanceof Error ? remoteOkRes.reason.message : "unavailable"}`);
 
+  // Official public JSON API: Hacker News "Ask HN: Who is hiring?" (explicit company hiring threads with real recruiter/founder emails)
+  try {
+    const hnSearchRes = await safePublicFetch(
+      "https://hn.algolia.com/api/v1/search?query=Who%20is%20hiring&tags=ask_hn&hitsPerPage=3",
+      { timeoutMs: 3600 }
+    );
+    if (hnSearchRes.ok) {
+      const searchJson = (await hnSearchRes.json()) as {
+        hits?: { objectID?: string; title?: string; created_at?: string }[];
+      };
+      const threadHit = (searchJson.hits || []).find(
+        (h) => h.objectID && /who\s+is\s+hiring/i.test(h.title || "")
+      );
+      if (threadHit?.objectID) {
+        const itemRes = await safePublicFetch(
+          `https://hn.algolia.com/api/v1/items/${threadHit.objectID}`,
+          { timeoutMs: 4200 }
+        );
+        if (itemRes.ok) {
+          const itemJson = (await itemRes.json()) as {
+            children?: { id?: number; text?: string; created_at?: string }[];
+          };
+          const comments = (itemJson.children || []).slice(0, 65);
+          for (const ch of comments) {
+            const rawHtml = ch.text || "";
+            const plain = stripHtml(decodeHtmlEntities(rawHtml));
+            if (!plain || !TECH_JOB_FILTER.test(plain)) continue;
+            const firstLine = plain.split(/\n|\r/)[0]?.trim() || "";
+            const parts = firstLine.split("|").map((p) => p.trim()).filter(Boolean);
+            const company = (parts[0] || "").slice(0, 60).trim();
+            if (!company || company.length < 2 || company.split(/\s+/).length > 6) continue;
+            const rawRolePart = parts.find((p) => TECH_JOB_FILTER.test(p)) || parts[1] || "Software Engineer / Intern";
+            const cleanedRolePart = rawRolePart.replace(/https?:\/\/\S+/gi, "").replace(/^[:\-|\s]+/, "").trim() || "Software / Full-Stack Engineer";
+            const locPart = parts.find((p) => /remote|india|worldwide|bangalore|bengaluru|delhi|noida|hyderabad|pune/i.test(p)) || (/\bremote\b/i.test(plain) ? "Remote" : "Global");
+            if (!/\b(remote|india|worldwide|anywhere|apac)\b/i.test(`${locPart} ${plain.slice(0, 300)}`)) continue;
+            const threadUrl = `https://news.ycombinator.com/item?id=${ch.id || threadHit.objectID}`;
+            const contacts = extractPublicContactsFromHtmlOrText({
+              content: rawHtml.includes("@") ? rawHtml : plain,
+              sourceUrl: threadUrl,
+              method: "job_description",
+            });
+            const urlMatch = plain.match(/https?:\/\/[^\s<>"')]+/i);
+            const inferredDomain = urlMatch?.[0] && !isJobPortalOrAtsDomain(normalizeDomain(urlMatch[0]))
+              ? normalizeDomain(urlMatch[0])
+              : contacts[0]?.email
+                ? normalizeDomain(contacts[0].email.split("@")[1] || "")
+                : "";
+            jobs.push({
+              role: cleanedRolePart.slice(0, 90),
+              company,
+              companyDomain: inferredDomain,
+              location: locPart.slice(0, 60),
+              workMode: /\bremote\b/i.test(plain) ? "remote" : "any",
+              stipend: "As listed",
+              opportunityType: detectOpportunityType(cleanedRolePart, plain),
+              source: "Startup Career",
+              sourceUrl: canonicalizeJobUrl(threadUrl),
+              applyUrl: urlMatch?.[0] || threadUrl,
+              atsProvider: "",
+              atsJobId: String(ch.id || ""),
+              techStack: extractTechStackFromText(plain),
+              jdSummary: plain.slice(0, 500),
+              jdRawText: plain.slice(0, 4000),
+              publishedAt: ch.created_at || "",
+              sourceConfidence: 80,
+              discoveredContacts: contacts.map((c) => ({
+                ...c,
+                isOfficialDomain: Boolean(
+                  inferredDomain && normalizeDomain(c.email.split("@")[1] || "") === inferredDomain
+                ),
+              })),
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`HN Hiring: ${err instanceof Error ? err.message : "unavailable"}`);
+  }
+
   return { jobs, errors };
 }
 
@@ -247,6 +327,8 @@ export function isJobPortalOrAtsDomain(rawHost: string): boolean {
 
 function decodeHtmlEntities(raw: string): string {
   return raw
+    .replace(/&#x2F;/gi, "/")
+    .replace(/&#x27;/gi, "'")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -451,6 +533,49 @@ export async function fetchPublicStartupAtsTargets(
   return targets;
 }
 
+function doesDomainMatchCompany(companyName: string, domain: string): boolean {
+  const cleanDom = normalizeDomain(domain);
+  if (!cleanDom) return false;
+  const hostRoot = cleanDom.split(".")[0].replace(/[^a-z0-9]/g, "");
+  const genericWords = new Set([
+    "inc",
+    "llc",
+    "ltd",
+    "pvt",
+    "corp",
+    "co",
+    "ai",
+    "io",
+    "labs",
+    "lab",
+    "tech",
+    "technologies",
+    "technology",
+    "software",
+    "systems",
+    "solutions",
+    "group",
+    "global",
+    "india",
+    "hq",
+    "app",
+    "the",
+  ]);
+  const rawTokens = companyName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  const distinct = rawTokens.filter((t) => !genericWords.has(t));
+  const checkTokens = distinct.length > 0 ? distinct : rawTokens;
+  if (checkTokens.length === 0) return false;
+  const joined = checkTokens.join("");
+  if (joined.length >= 3 && (hostRoot.includes(joined) || joined.includes(hostRoot))) {
+    return true;
+  }
+  return checkTokens.some((t) => t.length >= 3 && hostRoot.includes(t));
+}
+
 export async function enrichCompanyWebsiteAndHrContacts(params: {
   companyName: string;
   companyDomain?: string;
@@ -467,30 +592,33 @@ export async function enrichCompanyWebsiteAndHrContacts(params: {
   let officialDomain = normalizeDomain(params.companyDomain || "");
   if (!officialDomain || isJobPortalOrAtsDomain(officialDomain)) {
     const fromApply = normalizeDomain(params.applyUrl || "");
-    officialDomain = !isJobPortalOrAtsDomain(fromApply) ? fromApply : "";
+    officialDomain =
+      !isJobPortalOrAtsDomain(fromApply) && doesDomainMatchCompany(params.companyName, fromApply)
+        ? fromApply
+        : "";
   }
 
   let discoveredSearchEmails: ExtractedPublicContact[] = [];
 
-  // Search public web when real domain is missing (never guessing or fabricating!)
+  // Search public web when real domain is missing (strictly enforce company-domain affinity; never attach third-party sites like bobvila.com!)
   if (!officialDomain && params.companyName.trim()) {
     const hits = await queryPublicWebSearch(
-      `"${params.companyName.trim()}" official website careers contact`,
+      `"${params.companyName.trim()}" official website careers`,
       6
     );
     for (const hit of hits) {
       const candDom = normalizeDomain(hit.url);
-      if (!isJobPortalOrAtsDomain(candDom)) {
+      if (!isJobPortalOrAtsDomain(candDom) && doesDomainMatchCompany(params.companyName, candDom)) {
         officialDomain = candDom;
+        const inlineContacts = extractPublicContactsFromHtmlOrText({
+          content: `${hit.title} ${hit.snippet}`,
+          sourceUrl: hit.url,
+          companyDomain: officialDomain,
+          method: "job_description",
+        }).filter((c) => c.isOfficialDomain);
+        discoveredSearchEmails.push(...inlineContacts);
         break;
       }
-      const inlineContacts = extractPublicContactsFromHtmlOrText({
-        content: `${hit.title} ${hit.snippet}`,
-        sourceUrl: hit.url,
-        companyDomain: officialDomain,
-        method: "job_description",
-      });
-      discoveredSearchEmails.push(...inlineContacts);
     }
   }
 

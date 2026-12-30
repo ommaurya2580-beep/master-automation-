@@ -10,8 +10,58 @@ import { buildJobsMailerApp } from "../services/jobs-resume-mailer/dist/app.js";
 import { JOBS_CONFIG } from "../services/jobs-resume-mailer/dist/config.js";
 import { evaluateJobAgainstRoles } from "../services/jobs-resume-mailer/dist/matching-engine.js";
 import { enrichCompanyWebsiteAndHrContacts } from "../services/jobs-resume-mailer/dist/search-discovery.js";
+import {
+  extractPublicContactsFromHtmlOrText,
+  verifyContactEmail,
+} from "../services/jobs-resume-mailer/dist/contact-verifier.js";
 
 test("Daily 10 Campaign: Geo Filter, HR Enrichment, Cooldown & Verified Send Enforcement", async (t) => {
+  // 0. Non-recruiting accommodation/compliance emails & support-shift noise are strictly blocked
+  const adaExtracted = extractPublicContactsFromHtmlOrText({
+    content: `<p>If you need an accommodation due to a disability, contact <a href="mailto:candidate-accommodations@scale.com">candidate-accommodations@scale.com</a> or <a href="mailto:careers@realai.io">Careers</a>.</p>`,
+    sourceUrl: "https://realai.io/careers",
+    companyDomain: "realai.io",
+    method: "job_description",
+  });
+  assert.equal(adaExtracted.some((c) => c.email.includes("accommodations")), false);
+  assert.equal(adaExtracted[0]?.email, "careers@realai.io");
+
+  const riskyVerify = await verifyContactEmail({
+    email: "candidate-accommodations@scale.com",
+    isPublishedPublicly: true,
+    isOfficialDomain: true,
+  });
+  assert.equal(riskyVerify.status, "risky_contact");
+
+  const supportShiftCheck = evaluateJobAgainstRoles(
+    {
+      title: "Support Engineer (AMER - Weekends)",
+      jdSummary: "Customer support engineer handling AMER tickets",
+      techStack: ["TypeScript", "PostgreSQL"],
+      location: "Remote",
+      opportunityType: "fulltime",
+      workMode: "remote",
+    },
+    [
+      {
+        id: "r-fs",
+        userId: "usr_camp_test",
+        roleName: "fullstack developer",
+        keywords: ["TypeScript", "Node.js", "PostgreSQL"],
+        resumeFileName: "Om.pdf",
+        resumeSizeKb: 90,
+        resumeUpdatedAt: "v1",
+        resumePath: "",
+        enabled: true,
+        opportunityType: "both",
+        preferredExperience: "Fresher / 0-2 yrs",
+        locationPref: "Any / Remote",
+        workMode: "any",
+      },
+    ]
+  );
+  assert.equal(supportShiftCheck.breakdown.eligible, false);
+
   // 1. Geo hard gate rejects EU/Germany (m/w/d) & EEA-only listings for India/Remote roles
   const sampleRole = {
     id: "role-1",
