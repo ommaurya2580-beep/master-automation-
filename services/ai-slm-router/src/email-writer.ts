@@ -17,6 +17,8 @@ export interface EmailDraftRequest {
   githubUrl?: string;
   linkedinUrl?: string;
   portfolioUrl?: string;
+  companySummary?: string;
+  industry?: string;
 }
 
 let groqEmailCursor = 0;
@@ -111,8 +113,8 @@ export async function generateTailoredOutreachEmail(
 STRICT FACTS ONLY (NEVER invent skills, metrics, projects, or recruiter names):
 - Candidate: ${req.candidateName || "Om Maurya"}
 - Target Track: ${req.targetRoleName || req.roleName} (${req.opportunityType === "fulltime" ? "Full-Time" : "Internship"})
-- Company: ${req.company}
-- Job Title: ${req.roleName}
+- Company: ${req.company}${req.industry ? ` (${req.industry})` : ""}
+${req.companySummary ? `- Company Context: ${sanitizeExternal(req.companySummary, 220)}\n` : ""}- Job Title: ${req.roleName}
 - Location: ${req.location || "Remote / India"}
 - JD Context: ${sanitizeExternal(req.jdSummary || "")}
 - Verified Skills: ${(req.verifiedSkills || []).slice(0, 8).join(", ") || "Software Engineering"}

@@ -3,6 +3,7 @@ import {
   ContactEntry,
   CopilotApplication,
   DiscoveryRunSummary,
+  EmailCampaignStatusResponse,
   GmailConnectionStatus,
   InternshipOpportunity,
   MailAutomationSettings,
@@ -699,6 +700,43 @@ export function updateMailSettingsApi(
 
 export function fetchMailRunsApi(token: string) {
   return gatewayRequest<{ runs: MailRun[] }>("/api/v1/mail/mail/runs", {
+    token,
+  });
+}
+
+export function fetchCampaignStatusApi(token: string) {
+  return gatewayRequest<EmailCampaignStatusResponse>("/api/v1/mail/campaign/status", {
+    token,
+  });
+}
+
+export function runDailyCampaignApi(token: string, dailyTarget = 10) {
+  return gatewayRequest<{
+    completed?: boolean;
+    paused?: boolean;
+    reason?: string;
+    sentToday?: number;
+    targetCount?: number;
+    dispatchedNow?: number;
+    campaign?: EmailCampaignStatusResponse["campaign"];
+    opportunities?: InternshipOpportunity[];
+  }>("/api/v1/mail/campaign/run-daily", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ dailyTarget, triggerSource: "manual-batch" }),
+  });
+}
+
+export function enrichOpportunityContactApi(token: string, jobId: string) {
+  return gatewayRequest<{
+    found: boolean;
+    email?: string;
+    verificationStatus?: string;
+    sourceUrl?: string;
+    message?: string;
+    opportunity: InternshipOpportunity;
+  }>(`/api/v1/jobs/opportunities/${encodeURIComponent(jobId)}/enrich-contact`, {
+    method: "POST",
     token,
   });
 }

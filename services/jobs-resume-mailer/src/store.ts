@@ -250,6 +250,23 @@ export interface AuditLogRecord {
   createdAt: string;
 }
 
+export interface EmailCampaignRecord {
+  id: string;
+  userId: string;
+  campaignDate: string;
+  targetCount: number;
+  sentCount: number;
+  failedCount: number;
+  verifiedLeadsFound: number;
+  companiesResearched: number;
+  status: "idle" | "running" | "completed" | "partial_shortage" | "paused" | "error";
+  summaryLog: string[];
+  lastError: string;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
 interface JobsDb {
   roles: RoleResumeRecord[];
   resumes?: ResumeRecord[];
@@ -266,6 +283,7 @@ interface JobsDb {
   gmailAccounts?: GmailAccountRecord[];
   oauthTokens?: OAuthTokenMetaRecord[];
   auditLogs?: AuditLogRecord[];
+  emailCampaigns?: EmailCampaignRecord[];
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -1085,5 +1103,60 @@ export class JobsMailStore {
         r.triggerSource !== "test-self" &&
         Date.parse(r.createdAt) >= utcDayStartMs
     ).length;
+  }
+
+  hasRecentCompanyOutreach(
+    userId: string,
+    companyName: string,
+    recipientEmail: string,
+    cooldownDays = 14
+  ): boolean {
+    const cutoff = Date.now() - cooldownDays * 86_400_000;
+    const normComp = companyName.trim().toLowerCase();
+    const cleanEmail = recipientEmail.trim().toLowerCase();
+    const recDomain = cleanEmail.split("@")[1] || "";
+    return (this.read().mailRuns || []).some((r) => {
+      if (r.userId !== userId || r.status !== "sent" || r.triggerSource === "test-self") {
+        return false;
+      }
+      if (Date.parse(r.createdAt) < cutoff) return false;
+      if (r.recipientEmail.trim().toLowerCase() === cleanEmail) return true;
+      if (normComp && r.company.trim().toLowerCase() === normComp) return true;
+      if (recDomain && r.recipientEmail.toLowerCase().endsWith(`@${recDomain}`)) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  upsertEmailCampaign(campaign: EmailCampaignRecord): EmailCampaignRecord {
+    const db = this.read();
+    const list = db.emailCampaigns || [];
+    const idx = list.findIndex(
+      (c) => c.userId === campaign.userId && c.campaignDate === campaign.campaignDate
+    );
+    const saved: EmailCampaignRecord = {
+      ...campaign,
+      updatedAt: new Date().toISOString(),
+    };
+    if (idx >= 0) {
+      list[idx] = saved;
+    } else {
+      list.unshift(saved);
+    }
+    db.emailCampaigns = list.slice(0, 60);
+    this.write(db);
+    return saved;
+  }
+
+  getTodayEmailCampaign(
+    userId: string,
+    campaignDate: string
+  ): EmailCampaignRecord | null {
+    return (
+      (this.read().emailCampaigns || []).find(
+        (c) => c.userId === userId && c.campaignDate === campaignDate
+      ) || null
+    );
   }
 }

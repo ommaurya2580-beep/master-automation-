@@ -69,7 +69,7 @@ function createPgPool(url: string): pg.Pool | null {
         : { rejectUnauthorized: false },
     max: 2,
     idleTimeoutMillis: 15_000,
-    connectionTimeoutMillis: 8_000,
+    connectionTimeoutMillis: 15_000,
   });
 }
 
@@ -112,10 +112,13 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
   let tickTimer: NodeJS.Timeout | null = null;
   const firedRepoSlots = new Map<string, number>();
   const slotRetryCounts = new Map<string, number>();
+  const firedMailSlots = new Map<string, number>();
+  const mailRetryCounts = new Map<string, number>();
   let lastSyncAt: string | null = null;
   let lastTickAt: string | null = null;
   let lastError: string | null = null;
   let lastEmptyRecoveryMs = 0;
+  let lastEmptyMailRecoveryMs = 0;
   let totalGithubEnqueued = 0;
   let totalMailEnqueued = 0;
 
@@ -130,6 +133,20 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
         const attempts = slotRetryCounts.get(key) || 1;
         if (attempts < 3) {
           const cached = cachedRepos.find((r) => r.userId === uid && r.id === rid);
+          if (cached && cached.lastAutoSlot === slot) {
+            cached.lastAutoSlot = "";
+          }
+        }
+      }
+    } else if (entry.queue === "email-outreach") {
+      const uid = String(entry.payload.userId || "");
+      const slot = String(entry.payload.slotKey || "");
+      if (uid && slot) {
+        const key = `${uid}::${slot}`;
+        firedMailSlots.delete(key);
+        const attempts = mailRetryCounts.get(key) || 1;
+        if (attempts < 2) {
+          const cached = cachedMailUsers.find((u) => u.userId === uid);
           if (cached && cached.lastAutoSlot === slot) {
             cached.lastAutoSlot = "";
           }
@@ -157,6 +174,18 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
       cachedMailUsers = res.rows
         .filter((r: Record<string, unknown>) => String(r.approval_mode || "auto") !== "pause")
         .map((r: Record<string, unknown>) => {
+          const userId = String(r.user_id);
+          const dbLastSlot = typeof r.last_auto_slot === "string" ? r.last_auto_slot : "";
+          for (const [k, ts] of firedMailSlots) {
+            if (k.startsWith(`${userId}::`)) {
+              const slotPart = k.slice(`${userId}::`.length);
+              if (dbLastSlot !== slotPart && Date.now() - ts > 600_000) {
+                if ((mailRetryCounts.get(k) || 0) < 2) {
+                  firedMailSlots.delete(k);
+                }
+              }
+            }
+          }
           const globalTimes = Array.isArray(r.global_schedule_times)
             ? r.global_schedule_times.map(String)
             : ["09:30"];
@@ -169,11 +198,11 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
               ? Array.from(new Set([...roleTimes, ...globalTimes]))
               : globalTimes;
           return {
-            userId: String(r.user_id),
+            userId,
             scheduleTimes: combinedTimes.length > 0 ? combinedTimes : ["09:30"],
             scheduleTzOffset:
               typeof r.schedule_tz_offset === "number" ? r.schedule_tz_offset : -330,
-            lastAutoSlot: typeof r.last_auto_slot === "string" ? r.last_auto_slot : "",
+            lastAutoSlot: dbLastSlot,
             dailyCap: Number(r.daily_cap || 15),
           };
         });
@@ -238,7 +267,12 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
     if (ghPool && cachedRepos.length === 0 && Date.now() - lastEmptyRecoveryMs > 120_000) {
       lastEmptyRecoveryMs = Date.now();
       await refreshSchedules();
-    } else {
+    } else if (
+      jobsPool &&
+      cachedMailUsers.length === 0 &&
+      Date.now() - lastEmptyMailRecoveryMs > 120_000
+    ) {
+      lastEmptyMailRecoveryMs = Date.now();
       await refreshMailSettingsOnly();
     }
 
@@ -284,17 +318,25 @@ export function createCentralScheduler(qm: QueueManager): CentralScheduler {
     for (const u of cachedMailUsers) {
       const slotKey = getDueSlot(u);
       if (!slotKey) continue;
+      const mailMemKey = `${u.userId}::${slotKey}`;
+      if (firedMailSlots.has(mailMemKey)) continue;
+      const attemptNum = (mailRetryCounts.get(mailMemKey) || 0) + 1;
+      if (attemptNum > 2) continue;
       try {
         await qm.enqueue({
           queue: "email-outreach",
           name: "scheduled-auto-batch",
-          jobId: `mail_${u.userId}_${slotKey.replace(/[:\s]+/g, "_")}`,
+          jobId: `mail_${u.userId}_${slotKey.replace(/[:\s]+/g, "_")}_a${attemptNum}`,
           data: {
             userId: u.userId,
             slotKey,
             dailyCap: u.dailyCap,
           },
         });
+        if (firedMailSlots.size > 2000) firedMailSlots.clear();
+        if (mailRetryCounts.size > 2000) mailRetryCounts.clear();
+        firedMailSlots.set(mailMemKey, Date.now());
+        mailRetryCounts.set(mailMemKey, attemptNum);
         u.lastAutoSlot = slotKey;
         mailEnqueued += 1;
         totalMailEnqueued += 1;

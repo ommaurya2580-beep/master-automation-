@@ -69,11 +69,37 @@ function checkEligibilityHardGate(
 
   // 0. Non-Engineering / Support Desk Hard Exclusion (unless user explicitly created a support/sales role)
   const NON_ENG_RE =
-    /\b(customer service|customer support|service desk|help ?desk|call center|voice process|telecaller|business development|sales representative|account executive|bdr|sdr)\b/i;
+    /\b(customer service|customer support|service desk|help ?desk|call center|voice process|telecaller|business development|sales representative|account executive|bdr|sdr|data annotation contributor)\b/i;
   if (NON_ENG_RE.test(titleLower) && !NON_ENG_RE.test(role.roleName)) {
     return {
       eligible: false,
       reason: `Rejected: non-engineering support/sales title "${job.title}".`,
+    };
+  }
+
+  // 0b. Geo-Restricted / Region-Locked Onsite Exclusion (e.g. Germany m/w/d, EEA-only, US-only clearance)
+  const prefLoc = (role.locationPref || "Any / Remote").toLowerCase();
+  const wantsEurope = /\b(germany|berlin|munich|bonn|europe|eea|eu\b)\b/i.test(prefLoc);
+  const jobLocLower = (job.location || "").toLowerCase();
+  if (
+    !wantsEurope &&
+    (/\(\s*[mwdxf]\s*\/\s*[mwdxf]\s*\/\s*[mwdxf]\s*\)/i.test(job.title) ||
+      /\beea based\b|\bhomeoffice\b/i.test(`${job.title} ${job.location}`) ||
+      (/\b(germany|munich|berlin|bonn|hamburg|frankfurt|zurich|amsterdam)\b/i.test(jobLocLower) &&
+        !/\b(remote|worldwide|anywhere|global|india)\b/i.test(jobLocLower)))
+  ) {
+    return {
+      eligible: false,
+      reason: `Rejected: EU/EEA region-specific listing "${job.title}" (${job.location}).`,
+    };
+  }
+  if (
+    /\b(us citizen|security clearance|ts\/sci|only in the us|must reside in the us)\b/i.test(jobHay) &&
+    !/\b(us|usa|united states)\b/i.test(prefLoc)
+  ) {
+    return {
+      eligible: false,
+      reason: `Rejected: US work-authorization restricted listing.`,
     };
   }
 

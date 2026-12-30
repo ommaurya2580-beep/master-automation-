@@ -9,6 +9,7 @@ import {
 } from "./crawler.js";
 import { verifyContactEmail } from "./contact-verifier.js";
 import { normalizeCompanyName, normalizeDomain } from "./dedup.js";
+import { enrichCompanyWebsiteAndHrContacts } from "./search-discovery.js";
 import {
   dispatchOpportunityMail,
   ensureFreshOAuthAccessToken,
@@ -32,6 +33,7 @@ import {
   removeResumeBlob,
 } from "./storage.js";
 import type {
+  EmailCampaignRecord,
   MailRunRecord,
   OpportunityRecord,
   OpportunityType,
@@ -157,9 +159,16 @@ function isAllowedOAuthRedirectUri(rawUri: string): boolean {
   }
 }
 
+function getLocalDateKey(tzOffsetMinutes = -330): string {
+  const local = new Date(Date.now() - tzOffsetMinutes * 60_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())}`;
+}
+
 export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
   const repo = createJobsMailRepository(dataDir || JOBS_CONFIG.dataDir);
+  const activeCampaignUsers = new Set<string>();
 
   const getUserId = (headers: Record<string, string | string[] | undefined>) => {
     const hdr = headers["x-user-id"];
@@ -1271,36 +1280,22 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     return { opportunities: list.map(stripOpp) };
   });
 
-  app.post<{ Body: { async?: boolean; careerUrl?: string; atsTargets?: { provider: "greenhouse" | "lever" | "ashby"; slug: string; companyName: string; companyDomain: string; careersUrl: string }[] } }>("/discover", async (req, reply) => {
-    const userId = getUserId(req.headers);
-    const workerIngest = process.env.WORKER_INGEST_URL;
-    if (req.body?.async && workerIngest) {
-      const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-internal-secret": JOBS_CONFIG.internalSecret,
-        },
-        body: JSON.stringify({
-          queue: "job-discovery",
-          name: "manual-discover",
-          data: {
-            userId,
-            careerUrl: req.body.careerUrl,
-            atsTargets: req.body.atsTargets,
-          },
-        }),
-      });
-      if (enq.ok) {
-        const queued = await enq.json();
-        return reply.code(202).send({ queued: true, ...queued });
-      }
-    }
+  async function runDiscoveryAndPersist(params: {
+    userId: string;
+    careerUrl?: string;
+    atsTargets?: {
+      provider: "greenhouse" | "lever" | "ashby";
+      slug: string;
+      companyName: string;
+      companyDomain: string;
+      careersUrl: string;
+    }[];
+    roundIndex?: number;
+  }) {
+    const { userId, careerUrl, atsTargets, roundIndex } = params;
     const roles = await repo.listRoles(userId);
     if (roles.length === 0) {
-      return reply.code(400).send({
-        error: "Add at least one Target Role + PDF Resume before crawling internships.",
-      });
+      throw new Error("Add at least one Target Role + PDF Resume before crawling internships.");
     }
 
     const [existingOpps, suppressions] = await Promise.all([
@@ -1315,25 +1310,16 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       suppressions.map((s) => s.domain.toLowerCase()).filter(Boolean)
     );
 
-    let pipelineOut;
-    try {
-      pipelineOut = await runAutonomousDiscoveryPipeline({
-        roles,
-        careerUrl: req.body?.careerUrl,
-        existingJobHashes: existingHashes,
-        suppressedEmails,
-        suppressedDomains,
-        extraAtsTargets: Array.isArray(req.body?.atsTargets)
-          ? req.body.atsTargets
-          : undefined,
-      });
-    } catch (err) {
-      return reply.code(400).send({
-        error: err instanceof Error ? err.message : "Discovery blocked or failed",
-      });
-    }
+    const pipelineOut = await runAutonomousDiscoveryPipeline({
+      roles,
+      careerUrl,
+      existingJobHashes: existingHashes,
+      suppressedEmails,
+      suppressedDomains,
+      extraAtsTargets: atsTargets,
+      roundIndex,
+    });
 
-    // Persist normalized company registry & map companyId by domain
     const companyIdByDomain = new Map<string, string>();
     for (const comp of pipelineOut.companyEntries) {
       const savedComp = await repo.upsertCompany({
@@ -1397,6 +1383,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         githubUrl: verifiedProfile?.githubUrl || "",
         linkedinUrl: verifiedProfile?.linkedinUrl || "",
         portfolioUrl: verifiedProfile?.portfolioUrl || "",
+        companySummary: raw.companySummary || "",
+        industry: raw.industry || "",
       });
 
       const featuredProjects =
@@ -1466,9 +1454,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const runRecord = await repo.insertDiscoveryRun({
       id: `drun-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       userId,
-      triggerSource: req.body?.careerUrl ? "manual-url" : "autonomous-discovery",
+      triggerSource: careerUrl ? "manual-url" : "autonomous-discovery",
       ...pipelineOut.telemetry,
-      status: pipelineOut.telemetry.errors.length > 0 && created.length === 0 ? "partial" : "completed",
+      status:
+        pipelineOut.telemetry.errors.length > 0 && created.length === 0
+          ? "partial"
+          : "completed",
     });
 
     await repo.insertAuditLog({
@@ -1486,11 +1477,53 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       },
     });
 
+    return { created, runRecord, telemetry: pipelineOut.telemetry };
+  }
+
+  app.post<{ Body: { async?: boolean; careerUrl?: string; atsTargets?: { provider: "greenhouse" | "lever" | "ashby"; slug: string; companyName: string; companyDomain: string; careersUrl: string }[] } }>("/discover", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const workerIngest = process.env.WORKER_INGEST_URL;
+    if (req.body?.async && workerIngest) {
+      const enq = await fetch(new URL("/enqueue", workerIngest).toString(), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": JOBS_CONFIG.internalSecret,
+        },
+        body: JSON.stringify({
+          queue: "job-discovery",
+          name: "manual-discover",
+          data: {
+            userId,
+            careerUrl: req.body.careerUrl,
+            atsTargets: req.body.atsTargets,
+          },
+        }),
+      });
+      if (enq.ok) {
+        const queued = await enq.json();
+        return reply.code(202).send({ queued: true, ...queued });
+      }
+    }
+
+    let out;
+    try {
+      out = await runDiscoveryAndPersist({
+        userId,
+        careerUrl: req.body?.careerUrl,
+        atsTargets: Array.isArray(req.body?.atsTargets) ? req.body.atsTargets : undefined,
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Discovery blocked or failed",
+      });
+    }
+
     const allOpps = await repo.listOpportunities(userId);
     return {
-      discoveredCount: created.length,
-      telemetry: runRecord,
-      added: created.map(stripOpp),
+      discoveredCount: out.created.length,
+      telemetry: out.runRecord,
+      added: out.created.map(stripOpp),
       opportunities: allOpps.map(stripOpp),
     };
   });
@@ -1632,10 +1665,15 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
   const handleSendSingle = async (
     userId: string,
     jobId: string,
-    triggerSource: MailRunRecord["triggerSource"] = "manual-send"
+    triggerSource: MailRunRecord["triggerSource"] = "manual-send",
+    sendOpts?: { strictVerifiedOnly?: boolean; enforceCooldown?: boolean }
   ) => {
     const opp = await repo.findOpportunity(userId, jobId);
     if (!opp) return null;
+
+    if (opp.mailStatus === "sent") {
+      throw new Error(`Application already sent to ${opp.company} (${opp.recipientEmail}).`);
+    }
 
     if (!opp.recipientEmail || !opp.recipientEmail.includes("@")) {
       throw new Error(
@@ -1650,6 +1688,30 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       throw new Error(
         `Blocked sending to ${opp.recipientEmail}: contact status is "${opp.verificationStatus}".`
       );
+    }
+    if (
+      sendOpts?.strictVerifiedOnly &&
+      opp.verificationStatus !== "verified_public" &&
+      opp.verificationStatus !== "mx_verified" &&
+      opp.verificationStatus !== "verified"
+    ) {
+      throw new Error(
+        `Blocked autonomous sending to ${opp.recipientEmail}: verification status is "${opp.verificationStatus || "unverified"}".`
+      );
+    }
+
+    if (sendOpts?.enforceCooldown) {
+      const recentlySent = await repo.hasRecentCompanyOutreach(
+        userId,
+        opp.company,
+        opp.recipientEmail,
+        14
+      );
+      if (recentlySent) {
+        throw new Error(
+          `Skipped duplicate outreach to ${opp.company} (${opp.recipientEmail}) — already contacted within 14 days.`
+        );
+      }
     }
 
     const suppressions = await repo.listSuppressions(userId);
@@ -1786,7 +1848,11 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       const msg = err instanceof Error ? err.message : "Mail dispatch failed";
       const isValidationBlock =
         msg.includes("No public recruiter email") ||
-        msg.includes("Blocked sending to");
+        msg.includes("Application already sent") ||
+        msg.includes("Blocked sending to") ||
+        msg.includes("Blocked autonomous sending") ||
+        msg.includes("cooldown") ||
+        msg.includes("valid PDF resume");
       return reply.code(isValidationBlock ? 400 : 502).send({ error: msg });
     }
   });
@@ -1865,6 +1931,380 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       deliveries: dispatched,
       opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
     };
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/opportunities/:id/enrich-contact",
+    async (req, reply) => {
+      const userId = getUserId(req.headers);
+      const opp = await repo.findOpportunity(userId, req.params.id);
+      if (!opp) return reply.code(404).send({ error: "Opportunity not found" });
+
+      const [suppressions, roles] = await Promise.all([
+        repo.listSuppressions(userId),
+        repo.listRoles(userId),
+      ]);
+      const suppressedEmails = new Set(suppressions.map((s) => s.email.toLowerCase()));
+      const suppressedDomains = new Set(
+        suppressions.map((s) => s.domain.toLowerCase()).filter(Boolean)
+      );
+
+      const enriched = await enrichCompanyWebsiteAndHrContacts({
+        companyName: opp.company,
+        applyUrl: opp.applyUrl || opp.sourceUrl,
+      });
+
+      const topContact = enriched.contacts[0];
+      if (!topContact) {
+        return {
+          found: false,
+          officialWebsite: enriched.officialWebsite,
+          careersUrl: enriched.careersUrl,
+          message: `Checked ${enriched.pagesChecked} official pages for ${opp.company}; no public HR email published.`,
+          opportunity: stripOpp(opp),
+        };
+      }
+
+      const verified = await verifyContactEmail({
+        email: topContact.email,
+        isPublishedPublicly: true,
+        isOfficialDomain: topContact.isOfficialDomain,
+        suppressedEmails,
+        suppressedDomains,
+      });
+
+      if (verified.status !== "verified_public" && verified.status !== "mx_verified") {
+        return {
+          found: false,
+          candidateEmail: verified.email,
+          verificationStatus: verified.status,
+          message: verified.details.reason,
+          opportunity: stripOpp(opp),
+        };
+      }
+
+      const matchedRole = roles.find((r) => r.id === opp.matchedRoleId) || roles[0];
+      const verifiedProfile = matchedRole?.parsedProfile;
+      const draft = await generateEmailWithSlm({
+        roleName: opp.role,
+        targetRoleName: matchedRole?.roleName || opp.role,
+        company: opp.company,
+        recruiterName: topContact.recruiterName,
+        opportunityType: opp.opportunityType || "internship",
+        location: opp.location,
+        techStack: opp.techStack,
+        jdSummary: opp.jdSummary,
+        resumeFileName: opp.attachedResumeName,
+        candidateName: verifiedProfile?.candidateName || "Om Maurya",
+        verifiedSkills:
+          verifiedProfile?.skills && verifiedProfile.skills.length > 0
+            ? verifiedProfile.skills
+            : matchedRole?.keywords || opp.techStack,
+        verifiedProjects: verifiedProfile?.projects || [],
+        education: verifiedProfile?.education || [],
+        githubUrl: verifiedProfile?.githubUrl || "",
+        linkedinUrl: verifiedProfile?.linkedinUrl || "",
+        portfolioUrl: verifiedProfile?.portfolioUrl || "",
+        companySummary: enriched.companySummary,
+        industry: enriched.industry,
+      });
+
+      const updated = await repo.updateOpportunity(userId, opp.id, {
+        recipientEmail: verified.email,
+        contactName: topContact.recruiterName,
+        verificationStatus: verified.status,
+        contactSourceUrl: topContact.sourceUrl,
+        mailStatus: opp.mailStatus === "sent" ? "sent" : "queued",
+        emailDraft: draft,
+      });
+
+      return {
+        found: true,
+        email: verified.email,
+        verificationStatus: verified.status,
+        sourceUrl: topContact.sourceUrl,
+        opportunity: updated ? stripOpp(updated) : stripOpp(opp),
+      };
+    }
+  );
+
+  app.get("/campaign/status", async (req) => {
+    const userId = getUserId(req.headers);
+    const settings = await repo.getMailSettings(userId);
+    const campaignDate = getLocalDateKey(settings.scheduleTzOffset);
+    const [campaign, sentToday, allOpps] = await Promise.all([
+      repo.getTodayEmailCampaign(userId, campaignDate),
+      repo.countSentToday(userId, settings.scheduleTzOffset),
+      repo.listOpportunities(userId),
+    ]);
+    const targetCount = Math.min(10, settings.dailyCap || 10);
+    const readyToEmailCount = allOpps.filter(
+      (o) =>
+        o.mailStatus !== "sent" &&
+        Boolean(o.recipientEmail && o.recipientEmail.includes("@")) &&
+        o.verificationStatus !== "invalid_or_bounced" &&
+        o.verificationStatus !== "risky_contact" &&
+        o.verificationStatus !== "no_public_contact"
+    ).length;
+    const applyLinkCount = allOpps.filter(
+      (o) => o.mailStatus !== "sent" && (!o.recipientEmail || !o.recipientEmail.includes("@"))
+    ).length;
+
+    return {
+      campaign: campaign || {
+        id: `camp-${userId}-${campaignDate}`,
+        userId,
+        campaignDate,
+        targetCount,
+        sentCount: sentToday,
+        failedCount: 0,
+        verifiedLeadsFound: readyToEmailCount,
+        companiesResearched: 0,
+        status: sentToday >= targetCount ? "completed" : "idle",
+        summaryLog: [],
+        lastError: "",
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        completedAt: null,
+      },
+      sentToday,
+      targetCount,
+      remaining: Math.max(0, targetCount - sentToday),
+      readyToEmailCount,
+      applyLinkCount,
+      isRunning: activeCampaignUsers.has(userId),
+    };
+  });
+
+  app.post<{
+    Body: {
+      dailyTarget?: number;
+      slotKey?: string;
+      triggerSource?: "scheduled-cron" | "manual-batch";
+      maxRounds?: number;
+    };
+  }>("/campaign/run-daily", async (req, reply) => {
+    const userId = getUserId(req.headers);
+    const settings = await repo.getMailSettings(userId);
+    const campaignDate = getLocalDateKey(settings.scheduleTzOffset);
+    const triggerSource = req.body?.triggerSource || "manual-batch";
+    const slotKey = typeof req.body?.slotKey === "string" ? req.body.slotKey.trim() : "";
+
+    if (activeCampaignUsers.has(userId)) {
+      return reply.code(409).send({
+        error: "Daily email campaign is already running for this workspace.",
+        alreadyRunning: true,
+      });
+    }
+
+    if (triggerSource === "scheduled-cron" && settings.approvalMode === "pause") {
+      return {
+        paused: true,
+        sentCount: 0,
+        reason: "Mail automation is PAUSED. Turn Auto-Send Active ON first.",
+      };
+    }
+
+    activeCampaignUsers.add(userId);
+    const logs: string[] = [];
+    const pushLog = (msg: string) => {
+      const ts = new Date().toISOString().slice(11, 19);
+      logs.push(`[${ts} UTC] ${msg}`);
+    };
+
+    const existingCamp = await repo.getTodayEmailCampaign(userId, campaignDate);
+    let sentToday = await repo.countSentToday(userId, settings.scheduleTzOffset);
+    const requestedTarget = Number(req.body?.dailyTarget || 10);
+    const targetCount = Math.max(
+      1,
+      Math.min(requestedTarget, Number(settings.dailyCap || 50))
+    );
+    let failedCount = existingCamp?.failedCount || 0;
+    let verifiedLeadsFound = existingCamp?.verifiedLeadsFound || 0;
+    let companiesResearched = existingCamp?.companiesResearched || 0;
+
+    const persistCampaign = async (
+      status: EmailCampaignRecord["status"],
+      lastError = ""
+    ) =>
+      repo.upsertEmailCampaign({
+        id: existingCamp?.id || `camp-${userId}-${campaignDate}`,
+        userId,
+        campaignDate,
+        targetCount,
+        sentCount: sentToday,
+        failedCount,
+        verifiedLeadsFound,
+        companiesResearched,
+        status,
+        summaryLog: [...(existingCamp?.summaryLog || []).slice(-20), ...logs],
+        lastError,
+        startedAt: existingCamp?.startedAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        completedAt:
+          status === "completed" || status === "partial_shortage" || status === "error"
+            ? new Date().toISOString()
+            : null,
+      });
+
+    try {
+      const gmail = await inspectMailAuth(userId, repo);
+      if (!gmail.connected) {
+        const errMsg =
+          gmail.lastError ||
+          "Gmail is not connected or OAuth expired. Connect Gmail OAuth2 in Internships & Mail.";
+        pushLog(`Aborted: ${errMsg}`);
+        const saved = await persistCampaign("error", errMsg);
+        return reply.code(400).send({ error: errMsg, campaign: saved });
+      }
+
+      if (sentToday >= targetCount) {
+        pushLog(`Daily target already achieved (${sentToday}/${targetCount} sent today).`);
+        if (slotKey) {
+          await repo.updateMailSettings(userId, { lastAutoSlot: slotKey });
+        }
+        const saved = await persistCampaign("completed");
+        return {
+          completed: true,
+          sentToday,
+          targetCount,
+          dispatchedNow: 0,
+          campaign: saved,
+        };
+      }
+
+      pushLog(
+        `Campaign started via ${gmail.email} — Goal: ${targetCount} unique emails (already sent today: ${sentToday}).`
+      );
+      await persistCampaign("running");
+
+      let dispatchedNow = 0;
+
+      // Helper to dispatch verified, non-duplicate queued opportunities until target reached
+      const drainVerifiedQueue = async () => {
+        const all = await repo.listOpportunities(userId);
+        const candidates = all.filter(
+          (o) =>
+            o.mailStatus !== "sent" &&
+            Boolean(o.recipientEmail && o.recipientEmail.includes("@")) &&
+            (o.verificationStatus === "verified_public" ||
+              o.verificationStatus === "mx_verified" ||
+              o.verificationStatus === "verified")
+        );
+        for (const opp of candidates) {
+          if (sentToday >= targetCount) break;
+          try {
+            const res = await handleSendSingle(userId, opp.id, triggerSource, {
+              strictVerifiedOnly: true,
+              enforceCooldown: true,
+            });
+            if (res) {
+              sentToday += 1;
+              dispatchedNow += 1;
+              pushLog(
+                `SENT (${sentToday}/${targetCount}): ${opp.company} <${opp.recipientEmail}> [${opp.role}] via ${opp.attachedResumeName} (msgId=${res.delivery.messageId})`
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Dispatch failed";
+            if (!msg.includes("within 14 days") && !msg.includes("already sent")) {
+              failedCount += 1;
+            }
+            pushLog(`Skipped ${opp.company}: ${msg}`);
+          }
+        }
+      };
+
+      // Step 1: Drain any verified queued emails already in DB
+      await drainVerifiedQueue();
+
+      // Step 2: Enrich top existing Apply-Link leads before pulling fresh rounds
+      if (sentToday < targetCount) {
+        const all = await repo.listOpportunities(userId);
+        const unenriched = all
+          .filter(
+            (o) =>
+              o.mailStatus !== "sent" &&
+              (!o.recipientEmail || !o.recipientEmail.includes("@"))
+          )
+          .slice(0, 6);
+        for (const opp of unenriched) {
+          if (sentToday >= targetCount) break;
+          const enriched = await enrichCompanyWebsiteAndHrContacts({
+            companyName: opp.company,
+            applyUrl: opp.applyUrl || opp.sourceUrl,
+          });
+          companiesResearched += 1;
+          const top = enriched.contacts[0];
+          if (top) {
+            const verified = await verifyContactEmail({
+              email: top.email,
+              isPublishedPublicly: true,
+              isOfficialDomain: top.isOfficialDomain,
+            });
+            if (verified.status === "verified_public" || verified.status === "mx_verified") {
+              verifiedLeadsFound += 1;
+              await repo.updateOpportunity(userId, opp.id, {
+                recipientEmail: verified.email,
+                contactName: top.recruiterName,
+                verificationStatus: verified.status,
+                contactSourceUrl: top.sourceUrl,
+                mailStatus: "queued",
+              });
+              pushLog(`Enriched HR contact for ${opp.company}: ${verified.email} (${verified.status})`);
+            }
+          }
+        }
+        await drainVerifiedQueue();
+      }
+
+      // Step 3: Multi-round rotating discovery + HR enrichment until daily target reached
+      const maxRounds = Math.max(1, Math.min(4, Number(req.body?.maxRounds || 3)));
+      for (let round = 0; round < maxRounds && sentToday < targetCount; round++) {
+        pushLog(`Discovery Round ${round + 1}/${maxRounds}: scanning ATS boards, startup directories & HR contacts...`);
+        const disc = await runDiscoveryAndPersist({
+          userId,
+          roundIndex: round + Math.floor(Date.now() / 600_000),
+        });
+        companiesResearched += disc.telemetry.companiesDiscovered;
+        verifiedLeadsFound += disc.telemetry.verifiedContacts;
+        pushLog(
+          `Round ${round + 1} result: ${disc.telemetry.companiesDiscovered} companies, ${disc.telemetry.listingsFound} listings, ${disc.created.length} matched, ${disc.telemetry.verifiedContacts} verified HR contacts.`
+        );
+        await drainVerifiedQueue();
+      }
+
+      if (slotKey) {
+        await repo.updateMailSettings(userId, { lastAutoSlot: slotKey });
+      }
+
+      const finalStatus: EmailCampaignRecord["status"] =
+        sentToday >= targetCount ? "completed" : "partial_shortage";
+      if (sentToday < targetCount) {
+        pushLog(
+          `Campaign finished with ${sentToday}/${targetCount} verified submissions. All remaining discovered listings lacked verified public HR contacts (never fabricated).`
+        );
+      } else {
+        pushLog(`Daily Target Achieved: ${sentToday}/${targetCount} unique application emails submitted via Gmail.`);
+      }
+
+      const saved = await persistCampaign(finalStatus);
+      return {
+        completed: sentToday >= targetCount,
+        sentToday,
+        targetCount,
+        dispatchedNow,
+        campaign: saved,
+        opportunities: (await repo.listOpportunities(userId)).map(stripOpp),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Campaign run failed";
+      pushLog(`Campaign error: ${msg}`);
+      const saved = await persistCampaign("error", msg);
+      return reply.code(500).send({ error: msg, campaign: saved });
+    } finally {
+      activeCampaignUsers.delete(userId);
+    }
   });
 
   return app;

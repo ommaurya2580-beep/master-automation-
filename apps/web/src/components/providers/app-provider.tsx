@@ -25,6 +25,8 @@ import {
   discoverOpportunitiesApi,
   downloadResumeBlobApi,
   enableAllGitHubRepos,
+  enrichOpportunityContactApi,
+  fetchCampaignStatusApi,
   fetchContactsApi,
   fetchCopilotApplicationsApi,
   fetchDiscoveryRunsApi,
@@ -51,6 +53,7 @@ import {
   removeSuppressionApi,
   resumeCopilotAppApi,
   runCopilotBatchApi,
+  runDailyCampaignApi,
   saveVaultCredential,
   scanGitHubRepos,
   sendBatchMailApi,
@@ -96,6 +99,7 @@ import {
   ContactEntry,
   CopilotApplication,
   DiscoveryRunSummary,
+  EmailCampaignStatusResponse,
   EnvironmentMode,
   GmailConnectionStatus,
   InternshipOpportunity,
@@ -265,6 +269,10 @@ interface AppContextValue {
   updateEmailDraft: (jobId: string, subject: string, body: string) => void;
   sendTailoredMail: (jobId: string) => void;
   sendAllQueuedMails: () => void;
+  campaignStatus: EmailCampaignStatusResponse | null;
+  refreshCampaignStatus: () => Promise<void>;
+  runDailyCampaign: (dailyTarget?: number) => Promise<void>;
+  enrichOpportunityContact: (jobId: string) => Promise<boolean>;
   autoSendDailyMail: boolean;
   setAutoSendDailyMail: (val: boolean) => void;
   dailyMailCap: number;
@@ -373,6 +381,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     updatedAt: "",
   });
   const [mailRuns, setMailRuns] = useState<MailRun[]>([]);
+  const [campaignStatus, setCampaignStatus] = useState<EmailCampaignStatusResponse | null>(null);
   const [autoSendDailyMail, setAutoSendDailyMailState] = useState(false);
   const [dailyMailCap, setDailyMailCapState] = useState(15);
   const [copilotQueue, setCopilotQueue] = useState<CopilotApplication[]>([]);
@@ -688,6 +697,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setMailRuns([]);
         }
       });
+      const campaignTask = fetchCampaignStatusApi(token).then((csRes) => {
+        if (csRes.ok && csRes.data) {
+          setCampaignStatus(csRes.data);
+        }
+      });
       const copTask = fetchCopilotApplicationsApi(token).then((copRes) => {
         if (copRes.ok && Array.isArray(copRes.data?.applications)) {
           setCopilotQueue(copRes.data.applications);
@@ -717,6 +731,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           contactsTask,
           suppressTask,
           mailRunsTask,
+          campaignTask,
           copTask,
         ]);
       }, 250);
@@ -2569,6 +2584,96 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [appendActivity, dailyMailCap, envMode, internships, pushToast, refreshMailRuns, session]);
 
+  const refreshCampaignStatus = useCallback(async () => {
+    if (envMode !== "gateway" || !session?.accessToken) return;
+    const res = await fetchCampaignStatusApi(session.accessToken);
+    if (res.ok && res.data) {
+      setCampaignStatus(res.data);
+    }
+  }, [envMode, session]);
+
+  const enrichOpportunityContact = useCallback(
+    async (jobId: string): Promise<boolean> => {
+      if (envMode !== "gateway" || !session?.accessToken) return false;
+      const res = await enrichOpportunityContactApi(session.accessToken, jobId);
+      if (res.ok && res.data?.opportunity) {
+        setInternships((prev) =>
+          prev.map((j) => (j.id === jobId ? res.data!.opportunity : j))
+        );
+        if (res.data.found) {
+          pushToast({
+            title: "Verified HR Contact Found",
+            detail: `${res.data.email} (${res.data.verificationStatus})`,
+            tone: "success",
+          });
+          void refreshCampaignStatus();
+          return true;
+        }
+        pushToast({
+          title: "No Public HR Email Found",
+          detail: res.data.message || "Apply directly via official career page link.",
+          tone: "warning",
+        });
+        return false;
+      }
+      pushToast({
+        title: "HR Enrichment Failed",
+        detail: res.error || "Unable to inspect company website right now.",
+        tone: "warning",
+      });
+      return false;
+    },
+    [envMode, pushToast, refreshCampaignStatus, session]
+  );
+
+  const runDailyCampaign = useCallback(
+    async (dailyTarget = 10) => {
+      if (envMode !== "gateway" || !session?.accessToken) {
+        pushToast({
+          title: "Sign in to Gateway Mode",
+          detail: "Live Daily 10 Email Campaign requires an active authenticated session.",
+          tone: "warning",
+        });
+        return;
+      }
+      const res = await runDailyCampaignApi(session.accessToken, dailyTarget);
+      if (res.ok && res.data) {
+        if (Array.isArray(res.data.opportunities)) {
+          setInternships(res.data.opportunities);
+        }
+        void refreshMailRuns();
+        void refreshCampaignStatus();
+        const sentCount = res.data.sentToday ?? 0;
+        const targetCount = res.data.targetCount ?? dailyTarget;
+        const dispatchedNow = res.data.dispatchedNow ?? 0;
+        appendActivity({
+          module: "mail",
+          message: `Daily 10 Campaign: ${sentCount}/${targetCount} submitted (${dispatchedNow} new)`,
+          detail: res.data.campaign?.summaryLog?.slice(-1)[0] || "Gmail verified outreach",
+          status: dispatchedNow > 0 ? "success" : "info",
+        });
+        pushToast({
+          title: res.data.completed
+            ? `Daily Target Achieved (${sentCount}/${targetCount})`
+            : `Campaign Update: ${sentCount}/${targetCount} Sent`,
+          detail:
+            dispatchedNow > 0
+              ? `Dispatched ${dispatchedNow} personalized application email(s) via Gmail.`
+              : res.data.reason || "Check Campaign Execution Logs for verified contact coverage.",
+          tone: dispatchedNow > 0 || res.data.completed ? "success" : "warning",
+        });
+        return;
+      }
+      void refreshCampaignStatus();
+      pushToast({
+        title: "Campaign Blocked / Failed",
+        detail: res.error || "Unable to run daily email campaign.",
+        tone: "warning",
+      });
+    },
+    [appendActivity, envMode, pushToast, refreshCampaignStatus, refreshMailRuns, session]
+  );
+
   const runCopilotBatch = useCallback(async () => {
     if (envMode === "gateway" && session?.accessToken) {
       const res = await runCopilotBatchApi(session.accessToken, 2);
@@ -2873,6 +2978,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updateEmailDraft,
       sendTailoredMail,
       sendAllQueuedMails,
+      campaignStatus,
+      refreshCampaignStatus,
+      runDailyCampaign,
+      enrichOpportunityContact,
       autoSendDailyMail,
       setAutoSendDailyMail,
       dailyMailCap,
@@ -2962,6 +3071,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updateEmailDraft,
       sendTailoredMail,
       sendAllQueuedMails,
+      campaignStatus,
+      refreshCampaignStatus,
+      runDailyCampaign,
+      enrichOpportunityContact,
       autoSendDailyMail,
       setAutoSendDailyMail,
       dailyMailCap,

@@ -22,6 +22,8 @@ export async function generateEmailWithSlm(params: {
   githubUrl?: string;
   linkedinUrl?: string;
   portfolioUrl?: string;
+  companySummary?: string;
+  industry?: string;
 }): Promise<{ subject: string; body: string }> {
   try {
     const slmBase = JOBS_CONFIG.slmRouterUrl.endsWith("/")
@@ -614,16 +616,23 @@ export async function dispatchOpportunityMail(params: {
     pdfBuffer = fs.readFileSync(roleProfile.resumePath);
   }
   const pdfBytes = pdfBuffer ? pdfBuffer.length : 0;
+  if (
+    !pdfBuffer ||
+    pdfBytes < 100 ||
+    !pdfBuffer.subarray(0, 5).toString("latin1").startsWith("%PDF-")
+  ) {
+    throw new Error(
+      `Cannot dispatch application to ${opportunity.company}: attached PDF resume (${attachedFilename || "missing"}) is unavailable or corrupted (${pdfBytes} bytes).`
+    );
+  }
 
-  const attachments = pdfBuffer
-    ? [
-        {
-          filename: attachedFilename,
-          content: pdfBuffer,
-          contentType: "application/pdf",
-        },
-      ]
-    : [];
+  const attachments = [
+    {
+      filename: attachedFilename,
+      content: pdfBuffer,
+      contentType: "application/pdf",
+    },
+  ];
 
   const authCfg = await fetchMailAuth(userId);
   if (authCfg?.kind === "oauth2") {

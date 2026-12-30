@@ -7,6 +7,7 @@ import {
   type ContactRecord,
   type ContactSourceRecord,
   type DiscoveryRunRecord,
+  type EmailCampaignRecord,
   type GmailAccountRecord,
   JobsMailStore,
   type MailAutomationSettingsRecord,
@@ -156,6 +157,17 @@ export interface IJobsMailRepo {
   insertDiscoveryRun(run: Omit<DiscoveryRunRecord, "createdAt">): Promise<DiscoveryRunRecord>;
   listDiscoveryRuns(userId: string, limit?: number): Promise<DiscoveryRunRecord[]>;
   countSentToday(userId: string, tzOffsetMinutes?: number): Promise<number>;
+  hasRecentCompanyOutreach(
+    userId: string,
+    companyName: string,
+    recipientEmail: string,
+    cooldownDays?: number
+  ): Promise<boolean>;
+  upsertEmailCampaign(campaign: EmailCampaignRecord): Promise<EmailCampaignRecord>;
+  getTodayEmailCampaign(
+    userId: string,
+    campaignDate: string
+  ): Promise<EmailCampaignRecord | null>;
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -393,6 +405,20 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       async countSentToday(userId, tzOffsetMinutes) {
         return jsonStore.countSentToday(userId, tzOffsetMinutes);
       },
+      async hasRecentCompanyOutreach(userId, companyName, recipientEmail, cooldownDays) {
+        return jsonStore.hasRecentCompanyOutreach(
+          userId,
+          companyName,
+          recipientEmail,
+          cooldownDays
+        );
+      },
+      async upsertEmailCampaign(campaign) {
+        return jsonStore.upsertEmailCampaign(campaign);
+      },
+      async getTodayEmailCampaign(userId, campaignDate) {
+        return jsonStore.getTodayEmailCampaign(userId, campaignDate);
+      },
     };
   }
 
@@ -431,7 +457,7 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         : { rejectUnauthorized: false },
     max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 1 : 3)),
     idleTimeoutMillis: 10_000,
-    connectionTimeoutMillis: 8_000,
+    connectionTimeoutMillis: 15_000,
   });
   pool.on("error", () => {});
 
@@ -698,6 +724,23 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_discovery_runs_user_created ON discovery_runs (user_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS email_campaigns (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        campaign_date TEXT NOT NULL,
+        target_count INTEGER NOT NULL DEFAULT 10,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        verified_leads_found INTEGER NOT NULL DEFAULT 0,
+        companies_researched INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'idle',
+        summary_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+        last_error TEXT NOT NULL DEFAULT '',
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ,
+        UNIQUE (user_id, campaign_date)
+      );
       CREATE INDEX IF NOT EXISTS idx_oauth_tokens_account ON oauth_tokens (user_id, gmail_account_id);
       ALTER TABLE mail_automation_settings ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'manual';
       ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending';
@@ -2133,6 +2176,141 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         [userId, utcDayStart]
       );
       return Number(res.rows[0]?.cnt || 0);
+    },
+    async hasRecentCompanyOutreach(
+      userId,
+      companyName,
+      recipientEmail,
+      cooldownDays = 14
+    ) {
+      await ensureSchema();
+      const cutoff = new Date(Date.now() - cooldownDays * 86_400_000);
+      const cleanEmail = recipientEmail.trim().toLowerCase();
+      const recDomain = cleanEmail.split("@")[1] || "";
+      const normComp = companyName.trim().toLowerCase();
+      const res = await pool.query(
+        `SELECT 1 FROM mail_runs
+         WHERE user_id = $1
+           AND status = 'sent'
+           AND trigger_source <> 'test-self'
+           AND created_at >= $2
+           AND (
+             LOWER(recipient_email) = $3
+             OR ($4 <> '' AND LOWER(company) = $4)
+             OR ($5 <> '' AND LOWER(recipient_email) LIKE ('%@' || $5))
+           )
+         LIMIT 1`,
+        [userId, cutoff, cleanEmail, normComp, recDomain]
+      );
+      return (res.rowCount || 0) > 0;
+    },
+    async upsertEmailCampaign(campaign) {
+      await ensureSchema();
+      await ensureUserRow(campaign.userId);
+      const ensureTableSql = `
+        CREATE TABLE IF NOT EXISTS email_campaigns (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          campaign_date TEXT NOT NULL,
+          target_count INTEGER NOT NULL DEFAULT 10,
+          sent_count INTEGER NOT NULL DEFAULT 0,
+          failed_count INTEGER NOT NULL DEFAULT 0,
+          verified_leads_found INTEGER NOT NULL DEFAULT 0,
+          companies_researched INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'idle',
+          summary_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+          last_error TEXT NOT NULL DEFAULT '',
+          started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          completed_at TIMESTAMPTZ,
+          UNIQUE (user_id, campaign_date)
+        )
+      `;
+      await pool.query(ensureTableSql).catch(() => undefined);
+      const res = await pool.query(
+        `INSERT INTO email_campaigns (
+          id, user_id, campaign_date, target_count, sent_count, failed_count,
+          verified_leads_found, companies_researched, status, summary_log, last_error,
+          started_at, updated_at, completed_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,NOW(),$13)
+        ON CONFLICT (user_id, campaign_date) DO UPDATE SET
+          target_count = EXCLUDED.target_count,
+          sent_count = EXCLUDED.sent_count,
+          failed_count = EXCLUDED.failed_count,
+          verified_leads_found = EXCLUDED.verified_leads_found,
+          companies_researched = EXCLUDED.companies_researched,
+          status = EXCLUDED.status,
+          summary_log = EXCLUDED.summary_log,
+          last_error = EXCLUDED.last_error,
+          updated_at = NOW(),
+          completed_at = EXCLUDED.completed_at
+        RETURNING *`,
+        [
+          campaign.id,
+          campaign.userId,
+          campaign.campaignDate,
+          campaign.targetCount,
+          campaign.sentCount,
+          campaign.failedCount,
+          campaign.verifiedLeadsFound,
+          campaign.companiesResearched,
+          campaign.status,
+          JSON.stringify((campaign.summaryLog || []).slice(-60)),
+          campaign.lastError || "",
+          campaign.startedAt || new Date().toISOString(),
+          campaign.completedAt || null,
+        ]
+      );
+      const row = res.rows[0] as Record<string, unknown>;
+      return {
+        id: String(row.id),
+        userId: String(row.user_id),
+        campaignDate: String(row.campaign_date),
+        targetCount: Number(row.target_count || 10),
+        sentCount: Number(row.sent_count || 0),
+        failedCount: Number(row.failed_count || 0),
+        verifiedLeadsFound: Number(row.verified_leads_found || 0),
+        companiesResearched: Number(row.companies_researched || 0),
+        status: String(row.status || "idle") as EmailCampaignRecord["status"],
+        summaryLog: Array.isArray(row.summary_log) ? row.summary_log.map(String) : [],
+        lastError: String(row.last_error || ""),
+        startedAt: new Date(row.started_at as string | Date).toISOString(),
+        updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+        completedAt: row.completed_at
+          ? new Date(row.completed_at as string | Date).toISOString()
+          : null,
+      };
+    },
+    async getTodayEmailCampaign(userId, campaignDate) {
+      await ensureSchema();
+      try {
+        const res = await pool.query(
+          `SELECT * FROM email_campaigns WHERE user_id = $1 AND campaign_date = $2 LIMIT 1`,
+          [userId, campaignDate]
+        );
+        const row = res.rows[0] as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return {
+          id: String(row.id),
+          userId: String(row.user_id),
+          campaignDate: String(row.campaign_date),
+          targetCount: Number(row.target_count || 10),
+          sentCount: Number(row.sent_count || 0),
+          failedCount: Number(row.failed_count || 0),
+          verifiedLeadsFound: Number(row.verified_leads_found || 0),
+          companiesResearched: Number(row.companies_researched || 0),
+          status: String(row.status || "idle") as EmailCampaignRecord["status"],
+          summaryLog: Array.isArray(row.summary_log) ? row.summary_log.map(String) : [],
+          lastError: String(row.last_error || ""),
+          startedAt: new Date(row.started_at as string | Date).toISOString(),
+          updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+          completedAt: row.completed_at
+            ? new Date(row.completed_at as string | Date).toISOString()
+            : null,
+        };
+      } catch {
+        return null;
+      }
     },
   };
 }

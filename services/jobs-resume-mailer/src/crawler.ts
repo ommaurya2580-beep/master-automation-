@@ -19,7 +19,9 @@ import {
 import { evaluateJobAgainstRoles, type MatchBreakdown } from "./matching-engine.js";
 import {
   crawlOfficialCareerDomain,
+  enrichCompanyWebsiteAndHrContacts,
   fetchPermittedJobFeeds,
+  fetchPublicStartupAtsTargets,
   searchSerperAtsBoards,
 } from "./search-discovery.js";
 import { validatePublicHttpUrl } from "./security-net.js";
@@ -55,6 +57,8 @@ export interface RawDiscoveredRole {
   jdRawText: string;
   publishedAt: string;
   sourceConfidence: number;
+  companySummary?: string;
+  industry?: string;
   jobHash: string;
   normalizedTitle: string;
   sourceReferences: { source: string; url: string; discoveredAt: string }[];
@@ -128,6 +132,8 @@ export function matchBestRoleProfile(
  * 4. Scores & filters using weighted 35/25/15/10/5/10 matching + eligibility hard gate (reject < 55)
  * 5. Extracts ONLY publicly published contacts & runs honest DNS MX / risk / suppression checks
  */
+let rotatingCursor = 0;
+
 export async function runAutonomousDiscoveryPipeline(params: {
   roles: RoleResumeRecord[];
   careerUrl?: string;
@@ -135,6 +141,7 @@ export async function runAutonomousDiscoveryPipeline(params: {
   suppressedEmails?: Set<string>;
   suppressedDomains?: Set<string>;
   extraAtsTargets?: DiscoveredAtsTarget[];
+  roundIndex?: number;
 }): Promise<{
   candidates: RawDiscoveredRole[];
   companyEntries: {
@@ -184,28 +191,47 @@ export async function runAutonomousDiscoveryPipeline(params: {
       atsSlug: crawled.atsTargetsDetected[0]?.slug || "",
     });
   } else {
-    // 2. Zero-manual-URL autonomous fan-out across ATS APIs, Permitted Feeds & Search
+    // 2. Zero-manual-URL autonomous rotating fan-out across ATS APIs, Startup Directories, Feeds & Search
+    const effectiveRound =
+      typeof params.roundIndex === "number" ? params.roundIndex : rotatingCursor++;
     const roleNames = rolePool.map((r) => r.roleName);
-    const [feedResult, serperTargets] = await Promise.all([
+    const [feedResult, serperTargets, startupTargets] = await Promise.all([
       fetchPermittedJobFeeds(),
-      searchSerperAtsBoards(roleNames),
+      searchSerperAtsBoards(roleNames, effectiveRound),
+      fetchPublicStartupAtsTargets(effectiveRound),
     ]);
     errors.push(...feedResult.errors);
     rawCandidates.push(...feedResult.jobs);
 
-    const combinedAtsTargets: DiscoveredAtsTarget[] = [
-      ...(params.extraAtsTargets || []),
-      ...serperTargets,
-      ...PUBLIC_ATS_SEEDS,
-    ];
-    // Deduplicate ATS targets & bound per-run count for serverless latency safety
-    const uniqueTargets = new Map<string, DiscoveredAtsTarget>();
-    for (const t of combinedAtsTargets) {
+    // Ensure explicitly requested ATS targets are ALWAYS scanned first; rotate background pool cleanly
+    const forcedTargets = new Map<string, DiscoveredAtsTarget>();
+    for (const t of params.extraAtsTargets || []) {
       const k = `${t.provider}:${t.slug}`;
-      if (!uniqueTargets.has(k)) uniqueTargets.set(k, t);
+      if (!forcedTargets.has(k)) forcedTargets.set(k, t);
     }
 
-    const atsSlice = Array.from(uniqueTargets.values()).slice(0, 8);
+    const poolCandidates: DiscoveredAtsTarget[] = [
+      ...serperTargets,
+      ...startupTargets,
+      ...PUBLIC_ATS_SEEDS,
+    ];
+    const uniquePool = new Map<string, DiscoveredAtsTarget>();
+    for (const t of poolCandidates) {
+      const k = `${t.provider}:${t.slug}`;
+      if (!forcedTargets.has(k) && !uniquePool.has(k)) uniquePool.set(k, t);
+    }
+
+    const allPoolList = Array.from(uniquePool.values());
+    const sliceCount = 12;
+    const startIdx =
+      allPoolList.length > sliceCount
+        ? (effectiveRound * 6) % allPoolList.length
+        : 0;
+    const atsSlice: DiscoveredAtsTarget[] = [...forcedTargets.values()];
+    const remainingSlots = Math.max(0, sliceCount - atsSlice.length);
+    for (let i = 0; i < Math.min(remainingSlots, allPoolList.length); i++) {
+      atsSlice.push(allPoolList[(startIdx + i) % allPoolList.length]);
+    }
     const atsResults = await Promise.allSettled(
       atsSlice.map(async (target) => {
         const jobs = await fetchJobsFromAtsTarget(target);
@@ -263,6 +289,20 @@ export async function runAutonomousDiscoveryPipeline(params: {
   let verifiedContacts = 0;
   const nowIso = new Date().toISOString();
 
+  const enrichmentCache = new Map<
+    string,
+    Awaited<ReturnType<typeof enrichCompanyWebsiteAndHrContacts>>
+  >();
+
+  // Pre-filter eligible matches first, then enrich companies & discover HR contacts
+  const matchedPool: {
+    cand: DiscoveredJobCandidate;
+    evaluated: ReturnType<typeof evaluateJobAgainstRoles>;
+    cleanUrl: string;
+    jobHash: string;
+    normTitle: string;
+  }[] = [];
+
   for (const cand of rawCandidates) {
     if (cand.opportunityType === "internship") activeInternships += 1;
 
@@ -280,8 +320,77 @@ export async function runAutonomousDiscoveryPipeline(params: {
       continue;
     }
 
-    // Near-duplicate check within same company (JD trigram similarity >= 0.85)
-    const compKey = normalizeCompanyName(cand.company) || domainOrName.toLowerCase();
+    const evaluated = evaluateJobAgainstRoles(
+      {
+        title: cand.role,
+        jdSummary: cand.jdSummary,
+        techStack: cand.techStack,
+        location: cand.location,
+        opportunityType: cand.opportunityType,
+        workMode: cand.workMode,
+      },
+      rolePool
+    );
+
+    if (!evaluated.breakdown.eligible || !evaluated.roleProfile) {
+      continue;
+    }
+
+    seenUrls.add(cleanUrl);
+    seenHashes.add(jobHash);
+    matchedPool.push({ cand, evaluated, cleanUrl, jobHash, normTitle });
+  }
+
+  // Prefer internships & items that don't yet have contacts enriched; cap batch for serverless speed
+  matchedPool.sort((a, b) => {
+    const aIntern = a.cand.opportunityType === "internship" ? 1 : 0;
+    const bIntern = b.cand.opportunityType === "internship" ? 1 : 0;
+    if (aIntern !== bIntern) return bIntern - aIntern;
+    return b.evaluated.matchScore - a.evaluated.matchScore;
+  });
+
+  const shortlisted = matchedPool.slice(0, 24);
+  // Pre-enrich unique companies missing JD contacts concurrently (batches of 4 for fast execution)
+  const domainsToEnrich: { compKey: string; company: string; companyDomain: string; applyUrl: string }[] = [];
+  const seenEnrichKeys = new Set<string>();
+  for (const item of shortlisted) {
+    if (item.cand.discoveredContacts.length > 0 || params.careerUrl) continue;
+    const compKey = normalizeCompanyName(item.cand.company) || (item.cand.companyDomain || item.cand.company).toLowerCase();
+    if (!seenEnrichKeys.has(compKey)) {
+      seenEnrichKeys.add(compKey);
+      domainsToEnrich.push({
+        compKey,
+        company: item.cand.company,
+        companyDomain: item.cand.companyDomain,
+        applyUrl: item.cand.applyUrl || item.cleanUrl,
+      });
+    }
+    if (domainsToEnrich.length >= 12) break;
+  }
+
+  for (let i = 0; i < domainsToEnrich.length; i += 4) {
+    const batch = domainsToEnrich.slice(i, i + 4);
+    const settled = await Promise.allSettled(
+      batch.map(async (b) => ({
+        compKey: b.compKey,
+        out: await enrichCompanyWebsiteAndHrContacts({
+          companyName: b.company,
+          companyDomain: b.companyDomain,
+          applyUrl: b.applyUrl,
+        }),
+      }))
+    );
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        enrichmentCache.set(s.value.compKey, s.value.out);
+        careerPagesChecked += s.value.out.pagesChecked;
+      }
+    }
+  }
+
+  for (const item of shortlisted) {
+    const { cand, evaluated, cleanUrl, jobHash, normTitle } = item;
+    const compKey = normalizeCompanyName(cand.company) || (cand.companyDomain || cand.company).toLowerCase();
     const existingForComp = acceptedByCompany.get(compKey) || [];
     const nearDup = existingForComp.find(
       (prev) =>
@@ -297,25 +406,34 @@ export async function runAutonomousDiscoveryPipeline(params: {
       continue;
     }
 
-    // Evaluate with Weighted 35/25/15/10/5/10 Formula + Hard Eligibility Gate
-    const evaluated = evaluateJobAgainstRoles(
-      {
-        title: cand.role,
-        jdSummary: cand.jdSummary,
-        techStack: cand.techStack,
-        location: cand.location,
-        opportunityType: cand.opportunityType,
-        workMode: cand.workMode,
-      },
-      rolePool
-    );
+    let companyDomainResolved = normalizeDomain(cand.companyDomain || cand.sourceUrl);
+    let companySummary = "";
+    let industry = "";
+    let topContact = cand.discoveredContacts[0];
 
-    if (!evaluated.breakdown.eligible || !evaluated.roleProfile) {
-      continue; // Hard gate or < 55 reject
+    if (!topContact && !params.careerUrl) {
+      const enriched = enrichmentCache.get(compKey);
+      if (enriched) {
+        if (enriched.officialDomain) {
+          companyDomainResolved = enriched.officialDomain;
+          companyMap.set(enriched.officialDomain, {
+            normalizedName: normalizeCompanyName(cand.company) || compKey,
+            normalizedDomain: enriched.officialDomain,
+            officialWebsite: enriched.officialWebsite,
+            careersUrl: enriched.careersUrl || cleanUrl,
+            atsProvider: cand.atsProvider,
+            atsSlug: "",
+          });
+        }
+        companySummary = enriched.companySummary;
+        industry = enriched.industry;
+        if (enriched.contacts.length > 0) {
+          topContact = enriched.contacts[0];
+        }
+      }
     }
 
     // 4. Honest Public HR Contact Extraction & 6-State DNS MX Verification (NEVER guess email!)
-    const topContact = cand.discoveredContacts[0];
     const verified = await verifyContactEmail({
       email: topContact?.email || "",
       isPublishedPublicly: Boolean(topContact),
@@ -328,13 +446,10 @@ export async function runAutonomousDiscoveryPipeline(params: {
       verifiedContacts += 1;
     }
 
-    seenUrls.add(cleanUrl);
-    seenHashes.add(jobHash);
-
     const record: RawDiscoveredRole = {
       role: cand.role,
       company: cand.company,
-      companyDomain: normalizeDomain(cand.companyDomain || cand.sourceUrl),
+      companyDomain: companyDomainResolved,
       location: cand.location,
       workMode: cand.workMode,
       stipend: cand.stipend,
@@ -357,17 +472,18 @@ export async function runAutonomousDiscoveryPipeline(params: {
       jdRawText: cand.jdRawText,
       publishedAt: cand.publishedAt,
       sourceConfidence: cand.sourceConfidence,
+      companySummary,
+      industry,
       jobHash,
       normalizedTitle: normTitle,
       sourceReferences: [{ source: cand.source, url: cleanUrl, discoveredAt: nowIso }],
-      matchedRole: evaluated.roleProfile,
+      matchedRole: evaluated.roleProfile!,
       matchScore: evaluated.matchScore,
       matchBreakdown: evaluated.breakdown,
     };
 
     results.push(record);
     acceptedByCompany.set(compKey, [...existingForComp, record]);
-    if (results.length >= 20) break;
   }
 
   return {

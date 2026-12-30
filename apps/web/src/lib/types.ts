@@ -200,6 +200,31 @@ export interface MatchBreakdown {
   eligibilityReason: string;
 }
 
+export interface EmailCampaignStatusResponse {
+  campaign: {
+    id: string;
+    userId: string;
+    campaignDate: string;
+    targetCount: number;
+    sentCount: number;
+    failedCount: number;
+    verifiedLeadsFound: number;
+    companiesResearched: number;
+    status: "idle" | "running" | "completed" | "partial_shortage" | "paused" | "error";
+    summaryLog: string[];
+    lastError: string;
+    startedAt: string;
+    updatedAt: string;
+    completedAt: string | null;
+  };
+  sentToday: number;
+  targetCount: number;
+  remaining: number;
+  readyToEmailCount: number;
+  applyLinkCount: number;
+  isRunning: boolean;
+}
+
 export interface DiscoveryRunSummary {
   id: string;
   triggerSource: string;

@@ -13,7 +13,8 @@ async function callInternalService(
   subPath: string,
   userId: string,
   body?: Record<string, unknown>,
-  method = "POST"
+  method = "POST",
+  timeoutMs = 90_000
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
   const res = await fetch(joinUrl(baseUrl, subPath), {
     method,
@@ -23,7 +24,7 @@ async function callInternalService(
       "x-internal-secret": WORKER_CONFIG.internalSecret,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(90_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -153,21 +154,33 @@ export async function processQueueJob(
         return res.data;
       }
 
-      // Step 1 on scheduled batch: run zero-manual-URL discovery first so fresh matched opportunities & verified contacts exist
+      // Scheduled campaign: run autonomous multi-round Daily 10 Campaign Engine
       if (job.name === "scheduled-auto-batch") {
-        await callInternalService(
+        const res = await callInternalService(
           WORKER_CONFIG.jobsMailUrl,
-          "/discover",
+          "/campaign/run-daily",
           userId,
-          {}
-        ).catch(() => undefined);
+          {
+            dailyTarget: Math.min(10, Math.max(1, Number(data.dailyCap || 10))),
+            slotKey: typeof data.slotKey === "string" ? data.slotKey : "",
+            triggerSource: "scheduled-cron",
+          },
+          "POST",
+          180_000
+        );
+        if (!res.ok) {
+          throw new Error(String(res.data.error || `Daily campaign HTTP ${res.status}`));
+        }
+        return res.data;
       }
 
       const res = await callInternalService(
         WORKER_CONFIG.jobsMailUrl,
         "/send-batch",
         userId,
-        { dailyCap: Number(data.dailyCap || 15) }
+        { dailyCap: Number(data.dailyCap || 10) },
+        "POST",
+        120_000
       );
       if (!res.ok) {
         throw new Error(String(res.data.error || `Batch email HTTP ${res.status}`));

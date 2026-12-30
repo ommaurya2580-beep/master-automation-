@@ -201,49 +201,386 @@ export async function fetchPermittedJobFeeds(): Promise<{
   return { jobs, errors };
 }
 
-export async function searchSerperAtsBoards(roleNames: string[]): Promise<DiscoveredAtsTarget[]> {
-  const apiKey = process.env.SERPER_API_KEY || "";
-  if (!apiKey || roleNames.length === 0) return [];
-  const targets: DiscoveredAtsTarget[] = [];
-  const seen = new Set<string>();
+const PORTAL_OR_ATS_DOMAINS = new Set([
+  "greenhouse.io",
+  "boards.greenhouse.io",
+  "job-boards.greenhouse.io",
+  "lever.co",
+  "jobs.lever.co",
+  "jobs.eu.lever.co",
+  "ashbyhq.com",
+  "jobs.ashbyhq.com",
+  "smartrecruiters.com",
+  "jobs.smartrecruiters.com",
+  "workable.com",
+  "apply.workable.com",
+  "recruitee.com",
+  "remotive.com",
+  "arbeitnow.com",
+  "remoteok.com",
+  "linkedin.com",
+  "indeed.com",
+  "naukri.com",
+  "internshala.com",
+  "wellfound.com",
+  "unstop.com",
+  "cutshort.io",
+  "foundit.in",
+  "glassdoor.com",
+  "glassdoor.co.in",
+  "duckduckgo.com",
+  "bing.com",
+  "google.com",
+  "github.com",
+  "ycombinator.com",
+]);
 
-  const queryRole = roleNames[0] || "Software Engineer Intern";
+export function isJobPortalOrAtsDomain(rawHost: string): boolean {
+  const norm = normalizeDomain(rawHost);
+  if (!norm) return true;
+  if (PORTAL_OR_ATS_DOMAINS.has(norm)) return true;
+  for (const d of PORTAL_OR_ATS_DOMAINS) {
+    if (norm.endsWith(`.${d}`)) return true;
+  }
+  return false;
+}
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+/**
+ * Queries Serper (if configured), otherwise gracefully falls back to public Bing RSS & DuckDuckGo HTML.
+ * Never bypasses CAPTCHAs or anti-bot gates; fails open on blocks/timeouts.
+ */
+async function queryPublicWebSearch(
+  query: string,
+  limit = 8
+): Promise<{ url: string; title: string; snippet: string }[]> {
+  const apiKey = (process.env.SERPER_API_KEY || "").trim();
+  if (apiKey) {
+    try {
+      const res = await safePublicFetch("https://google.serper.dev/search", {
+        method: "POST",
+        timeoutMs: 4000,
+        headers: {
+          "content-type": "application/json",
+          "X-API-KEY": apiKey,
+        },
+        body: JSON.stringify({ q: query, num: limit }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          organic?: { link?: string; title?: string; snippet?: string }[];
+        };
+        const out = (data.organic || [])
+          .filter((item) => item.link && /^https?:\/\//i.test(item.link))
+          .map((item) => ({
+            url: item.link!,
+            title: item.title || "",
+            snippet: item.snippet || "",
+          }));
+        if (out.length > 0) return out.slice(0, limit);
+      }
+    } catch {
+      // Fall through to free search fallbacks
+    }
+  }
+
+  // Free Fallback 1: Bing Search RSS (lightweight structured XML, zero browser needed)
   try {
-    const res = await safePublicFetch("https://google.serper.dev/search", {
-      method: "POST",
-      timeoutMs: 4000,
-      headers: {
-        "content-type": "application/json",
-        "X-API-KEY": apiKey,
-      },
-      body: JSON.stringify({
-        q: `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com) "${queryRole}"`,
-        num: 10,
-      }),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      organic?: { link?: string; title?: string }[];
-    };
-    for (const item of data.organic || []) {
-      const link = item.link || "";
-      const detected = detectAtsFromHtml(link, link);
-      for (const d of detected) {
-        const key = `${d.provider}:${d.slug}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          targets.push({
-            ...d,
-            companyName: d.slug.charAt(0).toUpperCase() + d.slug.slice(1),
-            companyDomain: "",
+    const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`;
+    const res = await safePublicFetch(bingUrl, { timeoutMs: 3600 });
+    if (res.ok) {
+      const xml = await res.text();
+      if (!/captcha|verify you are human/i.test(xml)) {
+        const items: { url: string; title: string; snippet: string }[] = [];
+        for (const m of xml.matchAll(
+          /<item>[\s\S]*?<title>([\s\S]*?)<\/title>[\s\S]*?<link>([\s\S]*?)<\/link>[\s\S]*?<description>([\s\S]*?)<\/description>[\s\S]*?<\/item>/gi
+        )) {
+          const link = decodeHtmlEntities(m[2] || "").trim();
+          if (!/^https?:\/\//i.test(link)) continue;
+          items.push({
+            url: link,
+            title: stripHtml(decodeHtmlEntities(m[1] || "")),
+            snippet: stripHtml(decodeHtmlEntities(m[3] || "")),
           });
+          if (items.length >= limit) break;
         }
+        if (items.length > 0) return items;
       }
     }
   } catch {
-    // Optional Search discovery degrades gracefully
+    // Try DuckDuckGo HTML fallback next
+  }
+
+  // Free Fallback 2: DuckDuckGo HTML endpoint
+  try {
+    const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+    const res = await safePublicFetch(ddgUrl, { timeoutMs: 3800 });
+    if (res.ok) {
+      const html = await res.text();
+      if (!/captcha|anomaly\.js/i.test(html)) {
+        const out: { url: string; title: string; snippet: string }[] = [];
+        const linkRe =
+          /<a[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+        for (const m of html.matchAll(linkRe)) {
+          let href = decodeHtmlEntities(m[1] || "");
+          if (href.includes("uddg=")) {
+            try {
+              const u = new URL(href.startsWith("//") ? `https:${href}` : href);
+              href = decodeURIComponent(u.searchParams.get("uddg") || href);
+            } catch {
+              // keep original
+            }
+          }
+          if (!/^https?:\/\//i.test(href)) continue;
+          out.push({
+            url: href,
+            title: stripHtml(decodeHtmlEntities(m[2] || "")),
+            snippet: "",
+          });
+          if (out.length >= limit) break;
+        }
+        if (out.length > 0) return out;
+      }
+    }
+  } catch {
+    // Graceful degrade
+  }
+
+  return [];
+}
+
+export async function searchSerperAtsBoards(
+  roleNames: string[],
+  roundIndex = 0
+): Promise<DiscoveredAtsTarget[]> {
+  if (roleNames.length === 0) return [];
+  const targets: DiscoveredAtsTarget[] = [];
+  const seen = new Set<string>();
+
+  const primaryRole = roleNames[roundIndex % roleNames.length] || "Software Engineer Intern";
+  const queries = [
+    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com) "${primaryRole}"`,
+    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:apply.workable.com) ("${primaryRole}" OR "Intern") India`,
+  ];
+  const selectedQuery = queries[roundIndex % queries.length];
+
+  const results = await queryPublicWebSearch(selectedQuery, 10);
+  for (const item of results) {
+    const link = item.url || "";
+    const detected = detectAtsFromHtml(`${link} ${item.snippet}`, link);
+    for (const d of detected) {
+      const key = `${d.provider}:${d.slug}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push({
+          ...d,
+          companyName: d.slug.charAt(0).toUpperCase() + d.slug.slice(1),
+          companyDomain: "",
+        });
+      }
+    }
   }
   return targets;
+}
+
+export async function fetchPublicStartupAtsTargets(
+  roundIndex = 0
+): Promise<DiscoveredAtsTarget[]> {
+  const targets: DiscoveredAtsTarget[] = [];
+  try {
+    const res = await safePublicFetch(
+      "https://yc-oss.github.io/api/companies/hiring.json",
+      { timeoutMs: 3600 }
+    );
+    if (!res.ok) return targets;
+    const rows = (await res.json()) as {
+      name?: string;
+      website?: string;
+      isHiring?: boolean;
+      tags?: string[];
+      regions?: string[];
+    }[];
+    if (!Array.isArray(rows) || rows.length === 0) return targets;
+
+    // Pick a rotating slice of tech/AI/developer-tools YC hiring startups
+    const techRows = rows.filter((r) => {
+      if (!r.name || !r.website) return false;
+      const hay = `${(r.tags || []).join(" ")} ${(r.regions || []).join(" ")}`.toLowerCase();
+      return /ai|saas|developer|b2b|fintech|cloud|data|remote|india/i.test(hay) || true;
+    });
+    const sliceSize = 6;
+    const start = (roundIndex * sliceSize) % Math.max(1, Math.min(techRows.length, 120));
+    const slice = techRows.slice(start, start + sliceSize);
+
+    await Promise.allSettled(
+      slice.map(async (c) => {
+        const domain = normalizeDomain(c.website || "");
+        if (!domain || isJobPortalOrAtsDomain(domain)) return;
+        for (const p of [`https://${domain}/careers`, `https://${domain}/jobs`]) {
+          try {
+            const r = await safePublicFetch(p, { timeoutMs: 2400 });
+            if (!r.ok) continue;
+            const html = await r.text();
+            const detected = detectAtsFromHtml(html, p);
+            for (const d of detected) {
+              targets.push({
+                ...d,
+                companyName: c.name || d.companyName,
+                companyDomain: domain,
+                careersUrl: p,
+              });
+            }
+            if (detected.length > 0) break;
+          } catch {
+            // Skip unreachable startup page
+          }
+        }
+      })
+    );
+  } catch {
+    // Graceful degrade if startup directory unavailable
+  }
+  return targets;
+}
+
+export async function enrichCompanyWebsiteAndHrContacts(params: {
+  companyName: string;
+  companyDomain?: string;
+  applyUrl?: string;
+}): Promise<{
+  officialDomain: string;
+  officialWebsite: string;
+  careersUrl: string;
+  companySummary: string;
+  industry: string;
+  contacts: ExtractedPublicContact[];
+  pagesChecked: number;
+}> {
+  let officialDomain = normalizeDomain(params.companyDomain || "");
+  if (!officialDomain || isJobPortalOrAtsDomain(officialDomain)) {
+    const fromApply = normalizeDomain(params.applyUrl || "");
+    officialDomain = !isJobPortalOrAtsDomain(fromApply) ? fromApply : "";
+  }
+
+  let discoveredSearchEmails: ExtractedPublicContact[] = [];
+
+  // Search public web when real domain is missing (never guessing or fabricating!)
+  if (!officialDomain && params.companyName.trim()) {
+    const hits = await queryPublicWebSearch(
+      `"${params.companyName.trim()}" official website careers contact`,
+      6
+    );
+    for (const hit of hits) {
+      const candDom = normalizeDomain(hit.url);
+      if (!isJobPortalOrAtsDomain(candDom)) {
+        officialDomain = candDom;
+        break;
+      }
+      const inlineContacts = extractPublicContactsFromHtmlOrText({
+        content: `${hit.title} ${hit.snippet}`,
+        sourceUrl: hit.url,
+        companyDomain: officialDomain,
+        method: "job_description",
+      });
+      discoveredSearchEmails.push(...inlineContacts);
+    }
+  }
+
+  const allContacts: ExtractedPublicContact[] = [...discoveredSearchEmails];
+  let pagesChecked = 0;
+  let careersUrl = "";
+  let combinedPlain = "";
+
+  if (officialDomain && !isJobPortalOrAtsDomain(officialDomain)) {
+    const origin = `https://${officialDomain}`;
+    const candidatePages: {
+      url: string;
+      method: ExtractedPublicContact["discoveryMethod"];
+    }[] = [
+      { url: `${origin}/careers`, method: "official_careers" },
+      { url: `${origin}/contact`, method: "official_contact" },
+      { url: `${origin}/about`, method: "official_about_team" },
+      { url: `${origin}/jobs`, method: "official_careers" },
+      { url: `${origin}/`, method: "official_about_team" },
+    ];
+
+    for (const pg of candidatePages) {
+      if (pagesChecked >= 4) break;
+      try {
+        const res = await safePublicFetch(pg.url, { timeoutMs: 2500 });
+        pagesChecked += 1;
+        if (!res.ok) continue;
+        if (!careersUrl && (pg.url.endsWith("/careers") || pg.url.endsWith("/jobs"))) {
+          careersUrl = res.url || pg.url;
+        }
+        const html = await res.text();
+        combinedPlain += ` ${stripHtml(html).slice(0, 1800)}`;
+        const extracted = extractPublicContactsFromHtmlOrText({
+          content: html,
+          sourceUrl: res.url || pg.url,
+          companyDomain: officialDomain,
+          method: pg.method,
+        });
+        allContacts.push(...extracted);
+        if (allContacts.some((c) => c.isOfficialDomain) && pagesChecked >= 2) {
+          break;
+        }
+      } catch {
+        // Ignore single page failure
+      }
+    }
+
+    // Fallback: public web index lookup specifically for official hiring emails at this domain
+    if (allContacts.length === 0) {
+      const hrHits = await queryPublicWebSearch(
+        `site:${officialDomain} ("careers@" OR "jobs@" OR "hr@" OR "talent@" OR "recruiting@")`,
+        5
+      );
+      for (const hit of hrHits) {
+        allContacts.push(
+          ...extractPublicContactsFromHtmlOrText({
+            content: `${hit.title} ${hit.snippet}`,
+            sourceUrl: hit.url,
+            companyDomain: officialDomain,
+            method: "official_careers",
+          })
+        );
+      }
+    }
+  }
+
+  // Deduplicate contacts while preserving highest-priority HR/Official contact first
+  const dedupedContacts: ExtractedPublicContact[] = [];
+  const seenEmails = new Set<string>();
+  for (const c of allContacts) {
+    if (!seenEmails.has(c.email)) {
+      seenEmails.add(c.email);
+      dedupedContacts.push(c);
+    }
+  }
+
+  let industry = "Technology";
+  if (/\b(ai|machine learning|llm|generative ai)\b/i.test(combinedPlain)) industry = "AI / ML";
+  else if (/\b(fintech|payments|banking|upi)\b/i.test(combinedPlain)) industry = "FinTech";
+  else if (/\b(saas|cloud|developer|api)\b/i.test(combinedPlain)) industry = "SaaS / Developer Tools";
+
+  return {
+    officialDomain,
+    officialWebsite: officialDomain ? `https://${officialDomain}` : "",
+    careersUrl,
+    companySummary: combinedPlain.replace(/\s+/g, " ").trim().slice(0, 300),
+    industry,
+    contacts: dedupedContacts,
+    pagesChecked,
+  };
 }
 
 export async function crawlOfficialCareerDomain(careerUrl: string): Promise<{

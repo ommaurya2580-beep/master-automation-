@@ -119,6 +119,10 @@ export default function InternshipsStudioPage() {
     updateEmailDraft,
     sendTailoredMail,
     sendAllQueuedMails,
+    campaignStatus,
+    refreshCampaignStatus,
+    runDailyCampaign,
+    enrichOpportunityContact,
     autoSendDailyMail,
     setAutoSendDailyMail,
     dailyMailCap,
@@ -138,6 +142,9 @@ export default function InternshipsStudioPage() {
 
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"All" | JobSource>("All");
+  const [mailFilterTab, setMailFilterTab] = useState<"all" | "ready" | "sent" | "apply-link">("all");
+  const [runningCampaign, setRunningCampaign] = useState(false);
+  const [enrichingId, setEnrichingId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string>(internships[0]?.id ?? "");
   const [activeTab, setActiveTab] = useState<"email" | "resume" | "jd">("email");
 
@@ -210,17 +217,48 @@ export default function InternshipsStudioPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return internships.filter((j) => {
+    const list = internships.filter((j) => {
       const matchesSource = sourceFilter === "All" || j.source === sourceFilter;
+      const hasEmailableContact =
+        j.mailStatus !== "sent" &&
+        Boolean(j.recipientEmail && j.recipientEmail.includes("@")) &&
+        j.verificationStatus !== "risky_contact" &&
+        j.verificationStatus !== "invalid_or_bounced" &&
+        j.verificationStatus !== "no_public_contact";
+      const matchesTab =
+        mailFilterTab === "all"
+          ? true
+          : mailFilterTab === "ready"
+            ? hasEmailableContact
+            : mailFilterTab === "sent"
+              ? j.mailStatus === "sent"
+              : j.mailStatus !== "sent" && !hasEmailableContact;
       const matchesQuery =
         !q ||
         j.role.toLowerCase().includes(q) ||
         j.company.toLowerCase().includes(q) ||
         j.attachedResumeName.toLowerCase().includes(q) ||
         j.techStack.some((t) => t.toLowerCase().includes(q));
-      return matchesSource && matchesQuery;
+      return matchesSource && matchesTab && matchesQuery;
     });
-  }, [internships, query, sourceFilter]);
+    // Float Ready-to-Email verified HR opportunities first before Apply-Link items
+    return [...list].sort((a, b) => {
+      const rank = (x: typeof a) => {
+        if (
+          x.mailStatus !== "sent" &&
+          x.recipientEmail &&
+          (x.verificationStatus === "verified_public" ||
+            x.verificationStatus === "mx_verified" ||
+            x.verificationStatus === "verified")
+        ) {
+          return 0;
+        }
+        if (x.mailStatus === "sent") return 2;
+        return 1;
+      };
+      return rank(a) - rank(b);
+    });
+  }, [internships, mailFilterTab, query, sourceFilter]);
 
   const activeJob = useMemo(
     () => internships.find((j) => j.id === selectedId) ?? filtered[0] ?? internships[0],
@@ -435,11 +473,33 @@ export default function InternshipsStudioPage() {
                 : "Run Auto-Discovery (Zero Manual URL)"}
             </button>
             <button
+              type="button"
+              disabled={runningCampaign}
+              onClick={async () => {
+                setRunningCampaign(true);
+                try {
+                  await runDailyCampaign(Math.min(10, dailyMailCap || 10));
+                } finally {
+                  setRunningCampaign(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {runningCampaign ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {runningCampaign
+                ? "Running Daily 10 Engine..."
+                : `Run Daily 10 Campaign (${campaignStatus?.sentToday ?? sentCount}/10)`}
+            </button>
+            <button
               onClick={sendAllQueuedMails}
               className="inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] font-medium text-canvas hover:opacity-90"
             >
               <Send className="h-3.5 w-3.5" />
-              Send Daily Batch ({queuedCount})
+              Send Ready Queue ({queuedCount})
             </button>
           </>
         }
@@ -1611,6 +1671,100 @@ export default function InternshipsStudioPage() {
         )}
       </Panel>
 
+      {/* Daily 10 Autonomous Email Campaign Progress & Execution Logs */}
+      <Panel className="no-print p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-emerald-500" />
+            <h2 className="text-[14px] font-semibold text-ink">
+              Daily 10 Application Campaign Status
+            </h2>
+            <StatusBadge
+              label={
+                runningCampaign || campaignStatus?.isRunning
+                  ? "Running Discovery + Gmail Loop"
+                  : campaignStatus?.campaign.status === "completed"
+                    ? "Daily Target Achieved (10/10)"
+                    : campaignStatus?.campaign.status === "partial_shortage"
+                      ? "Partial · Needs More Verified HR"
+                      : campaignStatus?.campaign.status === "error"
+                        ? "Blocked / Error"
+                        : "Ready"
+              }
+              tone={
+                campaignStatus?.campaign.status === "completed"
+                  ? "success"
+                  : campaignStatus?.campaign.status === "error"
+                    ? "danger"
+                    : campaignStatus?.isRunning || runningCampaign
+                      ? "info"
+                      : "neutral"
+              }
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshCampaignStatus()}
+            className="inline-flex items-center gap-1 rounded border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-muted hover:text-ink"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Refresh Status
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Daily Target</div>
+            <div className="font-mono text-[13px] font-semibold text-ink">
+              {campaignStatus?.targetCount ?? 10}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Sent Today (Gmail)</div>
+            <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+              {campaignStatus?.sentToday ?? sentCount}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Remaining</div>
+            <div className="font-mono text-[13px] font-semibold text-ink">
+              {campaignStatus?.remaining ?? Math.max(0, 10 - sentCount)}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Verified HR Ready</div>
+            <div className="font-mono text-[13px] font-semibold text-sky-600 dark:text-sky-400">
+              {campaignStatus?.readyToEmailCount ?? queuedCount}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Apply-Link Leads</div>
+            <div className="font-mono text-[13px] font-semibold text-amber-600 dark:text-amber-400">
+              {campaignStatus?.applyLinkCount ?? Math.max(0, internships.length - sentCount - queuedCount)}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+            <div className="text-[10px] text-muted">Failed Today</div>
+            <div className="font-mono text-[13px] font-semibold text-rose-500">
+              {campaignStatus?.campaign.failedCount ?? 0}
+            </div>
+          </div>
+        </div>
+
+        {(campaignStatus?.campaign.summaryLog?.length || 0) > 0 && (
+          <div className="rounded border border-line bg-canvas p-2.5 max-h-36 overflow-y-auto space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted">
+              Campaign Execution Logs
+            </div>
+            {campaignStatus!.campaign.summaryLog.slice(-10).map((line, idx) => (
+              <div key={idx} className="font-mono text-[10px] text-muted leading-snug">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
+      </Panel>
+
       {/* Step 3: Daily Discovered List + Role Mail Workbench */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left List */}
@@ -1638,6 +1792,33 @@ export default function InternshipsStudioPage() {
               <option value="Unstop">Unstop</option>
               <option value="Direct HR">Direct HR</option>
             </select>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ["all", `All (${internships.length})`],
+                ["ready", `Ready to Email (${queuedCount})`],
+                ["sent", `Sent (${sentCount})`],
+                [
+                  "apply-link",
+                  `Apply Link (${Math.max(0, internships.length - sentCount - queuedCount)})`,
+                ],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setMailFilterTab(id)}
+                className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  mailFilterTab === id
+                    ? "border-ink bg-ink text-canvas"
+                    : "border-line bg-surface text-muted hover:text-ink"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           <Panel className="divide-y divide-line overflow-hidden">
@@ -1820,6 +2001,28 @@ export default function InternshipsStudioPage() {
                           );
                           return <StatusBadge label={meta.label} tone={meta.tone} />;
                         })()}
+                        {!activeJob.recipientEmail && (
+                          <button
+                            type="button"
+                            disabled={enrichingId === activeJob.id}
+                            onClick={async () => {
+                              setEnrichingId(activeJob.id);
+                              try {
+                                await enrichOpportunityContact(activeJob.id);
+                              } finally {
+                                setEnrichingId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                          >
+                            {enrichingId === activeJob.id ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <Search className="h-2.5 w-2.5" />
+                            )}
+                            {enrichingId === activeJob.id ? "Searching HR..." : "Find HR Email"}
+                          </button>
+                        )}
                         {activeJob.recipientEmail && (
                           <button
                             type="button"
