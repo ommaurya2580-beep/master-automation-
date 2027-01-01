@@ -38,6 +38,8 @@ export interface DiscoveredJobCandidate {
   jdSummary: string;
   jdRawText: string;
   publishedAt: string;
+  expiresAt?: string;
+  feedSourceKey?: string;
   sourceConfidence: number;
   discoveredContacts: ExtractedPublicContact[];
 }

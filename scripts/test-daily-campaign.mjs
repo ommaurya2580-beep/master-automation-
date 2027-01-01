@@ -8,7 +8,12 @@ import path from "node:path";
 
 import { buildJobsMailerApp } from "../services/jobs-resume-mailer/dist/app.js";
 import { JOBS_CONFIG } from "../services/jobs-resume-mailer/dist/config.js";
-import { evaluateJobAgainstRoles } from "../services/jobs-resume-mailer/dist/matching-engine.js";
+import {
+  cleanAtomicSkills,
+  evaluateFreshnessAndExpiry,
+  evaluateJobAgainstRoles,
+} from "../services/jobs-resume-mailer/dist/matching-engine.js";
+import { runAutonomousDiscoveryPipeline } from "../services/jobs-resume-mailer/dist/crawler.js";
 import { enrichCompanyWebsiteAndHrContacts } from "../services/jobs-resume-mailer/dist/search-discovery.js";
 import {
   extractPublicContactsFromHtmlOrText,
@@ -32,6 +37,76 @@ test("Daily 10 Campaign: Geo Filter, HR Enrichment, Cooldown & Verified Send Enf
     isOfficialDomain: true,
   });
   assert.equal(riskyVerify.status, "risky_contact");
+
+  // 0b. Concatenated PDF skill tokens are split into atomic keywords & MX-only without public source is NOT verified_public
+  const cleanedTokens = cleanAtomicSkills([
+    "Programming Languages: Python",
+    "C++ Machine Learning: Scikit-learn",
+    "PyTorch / TensorFlow",
+  ]);
+  assert.ok(cleanedTokens.includes("python"));
+  assert.ok(cleanedTokens.includes("c++"));
+  assert.ok(cleanedTokens.includes("scikit-learn"));
+  assert.ok(cleanedTokens.includes("pytorch"));
+
+  // 0c. Freshness (7d vs 30d vs >30d/expired), Experience (>= 2 yrs rejected), and ML Python+ML JD-strict check
+  const freshNow = new Date(Date.now() - 3 * 24 * 3600_000).toISOString();
+  const stale45d = new Date(Date.now() - 45 * 24 * 3600_000).toISOString();
+  assert.equal(evaluateFreshnessAndExpiry({ publishedAt: freshNow, maxAgeDays: 30 }).bucket, "fresh_7d");
+  assert.equal(evaluateFreshnessAndExpiry({ publishedAt: stale45d, maxAgeDays: 30 }).fresh, false);
+  assert.equal(
+    evaluateFreshnessAndExpiry({
+      title: "Backend Intern (Closed)",
+      jdSummary: "Applications are closed",
+      publishedAt: freshNow,
+      maxAgeDays: 30,
+    }).fresh,
+    false
+  );
+
+  const mlRole = {
+    id: "role-ml",
+    userId: "usr_camp_test",
+    roleName: "Machine Learning Engineer",
+    keywords: ["Programming Languages: Python", "C++ Machine Learning: Scikit-learn", "PyTorch"],
+    resumeFileName: "Om_ML.pdf",
+    resumeSizeKb: 90,
+    resumeUpdatedAt: "v1",
+    resumePath: "",
+    enabled: true,
+    opportunityType: "both",
+    preferredExperience: "Fresher / 0-2 yrs",
+    locationPref: "Any / Remote",
+    workMode: "any",
+  };
+  const mlNoPythonCheck = evaluateJobAgainstRoles(
+    {
+      title: "AI Engineer",
+      jdSummary: "Looking for Java ERP enterprise specialist with 3+ years of experience in Noida",
+      techStack: ["Java", "SAP"],
+      location: "Noida, India",
+      opportunityType: "internship",
+      workMode: "onsite",
+      publishedAt: freshNow,
+    },
+    [mlRole]
+  );
+  assert.equal(mlNoPythonCheck.breakdown.eligible, false);
+
+  const mlValidCheck = evaluateJobAgainstRoles(
+    {
+      title: "Machine Learning Intern",
+      jdSummary: "Build Python PyTorch computer vision and deep learning NLP pipelines for India remote team.",
+      techStack: ["Python", "PyTorch"],
+      location: "Remote, India",
+      opportunityType: "internship",
+      workMode: "remote",
+      publishedAt: freshNow,
+    },
+    [mlRole]
+  );
+  assert.equal(mlValidCheck.breakdown.eligible, true);
+  assert.equal(mlValidCheck.breakdown.freshnessBucket, "fresh_7d");
 
   const supportShiftCheck = evaluateJobAgainstRoles(
     {
@@ -207,6 +282,87 @@ test("Daily 10 Campaign: Geo Filter, HR Enrichment, Cooldown & Verified Send Enf
   });
   assert.equal(enriched.officialDomain, "novastack.example");
   assert.equal(enriched.contacts[0]?.email, "talent@novastack.example");
+  assert.ok(enriched.checkedAt);
+
+  // Ensure MX-only (even when MX resolves) without public source page is NOT marked verified_public/mx_verified
+  const mxOnlyNoPublic = await verifyContactEmail({
+    email: "careers@realai.io",
+    isPublishedPublicly: false,
+    isOfficialDomain: true,
+  });
+  assert.equal(mxOnlyNoPublic.status, "domain_valid");
+
+  // Check pipeline enforces: 1x website crawl per unique company, max-1-email-per-company across multiple roles, and throttled sources skipped
+  let crawlCount = 0;
+  const prevMockFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("greenhouse.io") && url.includes("novacompany")) {
+      return new Response(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 101,
+              title: "Backend Developer Intern",
+              location: { name: "Remote, India" },
+              absolute_url: "https://boards.greenhouse.io/novacompany/jobs/101",
+              updated_at: new Date().toISOString(),
+              content: "<p>Hiring Backend Developer Intern using Node.js TypeScript PostgreSQL REST APIs in India.</p>",
+            },
+            {
+              id: 102,
+              title: "Full Stack Developer Intern",
+              location: { name: "Bengaluru, India" },
+              absolute_url: "https://boards.greenhouse.io/novacompany/jobs/102",
+              updated_at: new Date().toISOString(),
+              content: "<p>Hiring Full Stack Intern with React Node.js TypeScript PostgreSQL in India.</p>",
+            },
+            {
+              id: 103,
+              title: "Backend Developer Intern (Expired)",
+              location: { name: "Remote, India" },
+              absolute_url: "https://boards.greenhouse.io/novacompany/jobs/103",
+              updated_at: new Date(Date.now() - 45 * 24 * 3600_000).toISOString(),
+              content: "<p>Node.js internship expired 45 days ago.</p>",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (url.includes("novacompany.example/careers")) {
+      crawlCount += 1;
+      return new Response(
+        `<html><body><a href="mailto:careers@novacompany.example">careers@novacompany.example</a></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } }
+      );
+    }
+    return prevMockFetch(input, init);
+  };
+  try {
+    const pipeRes = await runAutonomousDiscoveryPipeline({
+      roles: [sampleRole],
+      extraAtsTargets: [
+        {
+          provider: "greenhouse",
+          slug: "novacompany",
+          companyName: "NovaCompany",
+          companyDomain: "novacompany.example",
+          careersUrl: "https://novacompany.example/careers",
+        },
+      ],
+      throttledSources: ["remotive"],
+      roundIndex: 1,
+    });
+    assert.equal(crawlCount, 1, "Company website should be crawled only ONCE across multiple roles");
+    assert.ok(pipeRes.telemetry.expiredSkipped >= 1, "Expired >30d job should be skipped");
+    const emailableNova = pipeRes.candidates.filter((c) => c.recipientEmail);
+    assert.equal(emailableNova.length, 1, "Max 1 outreach email should be queued per company");
+    const remotiveEntry = pipeRes.telemetry.sourceBreakdown.find((s) => s.source === "remotive");
+    assert.equal(remotiveEntry?.status, "skipped_throttled");
+  } finally {
+    globalThis.fetch = prevMockFetch;
+  }
 
   // Run Daily 10 Campaign for seeded user (only 1 verified/emailable seeded job, 2nd has same company/no email -> should report honest partial_shortage and send ONLY verified non-duplicate)
   const campRes = await app.inject({

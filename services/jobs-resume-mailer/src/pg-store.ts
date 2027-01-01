@@ -19,6 +19,8 @@ import {
   type ResumeRecord,
   type RoleResumeMappingRecord,
   type RoleResumeRecord,
+  type SourceBreakdownEntry,
+  type SourceCursorRecord,
   type SuppressionRecord,
   type WorkMode,
 } from "./store.js";
@@ -168,6 +170,8 @@ export interface IJobsMailRepo {
     userId: string,
     campaignDate: string
   ): Promise<EmailCampaignRecord | null>;
+  getSourceCursors(userId: string): Promise<SourceCursorRecord[]>;
+  upsertSourceCursor(cursor: SourceCursorRecord): Promise<SourceCursorRecord>;
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -418,6 +422,12 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       },
       async getTodayEmailCampaign(userId, campaignDate) {
         return jsonStore.getTodayEmailCampaign(userId, campaignDate);
+      },
+      async getSourceCursors(userId) {
+        return jsonStore.getSourceCursors(userId);
+      },
+      async upsertSourceCursor(cursor) {
+        return jsonStore.upsertSourceCursor(cursor);
       },
     };
   }
@@ -744,7 +754,25 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       CREATE INDEX IF NOT EXISTS idx_oauth_tokens_account ON oauth_tokens (user_id, gmail_account_id);
       ALTER TABLE mail_automation_settings ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'manual';
       ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS contact_checked_at TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS contact_evidence_snippet TEXT NOT NULL DEFAULT '';
+      ALTER TABLE internship_opportunities ADD COLUMN IF NOT EXISTS freshness_days INTEGER;
+      ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS fresh_listings INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS expired_skipped INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS websites_checked INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS source_breakdown JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE mail_runs ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT '';
+      CREATE TABLE IF NOT EXISTS source_cursors (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        source_key TEXT NOT NULL,
+        cursor_value TEXT NOT NULL DEFAULT '0',
+        last_scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_listings INTEGER NOT NULL DEFAULT 0,
+        last_matches INTEGER NOT NULL DEFAULT 0,
+        last_verified_emails INTEGER NOT NULL DEFAULT 0,
+        consecutive_empty_runs INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, source_key)
+      );
       CREATE TABLE IF NOT EXISTS mail_batches (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -914,6 +942,9 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       expiresAt: String(row.expires_at || ""),
       applyUrl: String(row.apply_url || row.source_url || ""),
       contactSourceUrl: String(row.contact_source_url || ""),
+      contactCheckedAt: String(row.contact_checked_at || ""),
+      contactEvidenceSnippet: String(row.contact_evidence_snippet || ""),
+      freshnessDays: typeof row.freshness_days === "number" ? row.freshness_days : null,
       sourceConfidence: Number(row.source_confidence ?? 70),
       eligibilityNotes: String(row.eligibility_notes || ""),
       tailoredResume: row.tailored_resume as OpportunityRecord["tailoredResume"],
@@ -1471,12 +1502,13 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
             company_id, ats_provider, ats_job_id, canonical_url, job_hash,
             normalized_title, work_mode, source_references, match_breakdown,
             opportunity_status, published_at, expires_at, apply_url,
-            contact_source_url, source_confidence, eligibility_notes,
+            contact_source_url, contact_checked_at, contact_evidence_snippet, freshness_days,
+            source_confidence, eligibility_notes,
             tailored_resume, email_draft
           ) VALUES (
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,
             $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28::jsonb,$29::jsonb,
-            $30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38::jsonb
+            $30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb,$41::jsonb
           )
           ON CONFLICT DO NOTHING`,
           [
@@ -1514,6 +1546,9 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
             o.expiresAt || "",
             o.applyUrl || o.sourceUrl,
             o.contactSourceUrl || "",
+            o.contactCheckedAt || "",
+            o.contactEvidenceSnippet || "",
+            o.freshnessDays ?? null,
             o.sourceConfidence ?? 70,
             o.eligibilityNotes || "",
             JSON.stringify(o.tailoredResume),
@@ -1540,7 +1575,13 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           matched_role_id = $3,
           attached_resume_name = $4,
           mail_status = $5,
-          email_draft = $6::jsonb
+          email_draft = $6::jsonb,
+          recipient_email = $7,
+          contact_name = $8,
+          verification_status = $9,
+          contact_source_url = $10,
+          contact_checked_at = $11,
+          contact_evidence_snippet = $12
          WHERE user_id = $1 AND id = $2`,
         [
           userId,
@@ -1549,6 +1590,12 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           merged.attachedResumeName,
           merged.mailStatus,
           JSON.stringify(merged.emailDraft),
+          merged.recipientEmail,
+          merged.contactName || "",
+          merged.verificationStatus || "unverified",
+          merged.contactSourceUrl || "",
+          merged.contactCheckedAt || "",
+          merged.contactEvidenceSnippet || "",
         ]
       );
       return merged;
@@ -2112,9 +2159,10 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       const res = await pool.query(
         `INSERT INTO discovery_runs (
           id, user_id, trigger_source, companies_discovered, career_pages_checked,
-          listings_found, active_internships, relevant_matches, duplicates_removed,
-          verified_contacts, status, errors
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
+          listings_found, fresh_listings, expired_skipped, websites_checked,
+          active_internships, relevant_matches, duplicates_removed,
+          verified_contacts, source_breakdown, status, errors
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16::jsonb)
         RETURNING created_at`,
         [
           run.id,
@@ -2123,10 +2171,14 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
           run.companiesDiscovered,
           run.careerPagesChecked,
           run.listingsFound,
+          run.freshListings ?? 0,
+          run.expiredSkipped ?? 0,
+          run.websitesChecked ?? run.careerPagesChecked,
           run.activeInternships,
           run.relevantMatches,
           run.duplicatesRemoved,
           run.verifiedContacts,
+          JSON.stringify(run.sourceBreakdown || []),
           run.status,
           JSON.stringify(run.errors || []),
         ]
@@ -2151,10 +2203,16 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
         companiesDiscovered: Number(r.companies_discovered || 0),
         careerPagesChecked: Number(r.career_pages_checked || 0),
         listingsFound: Number(r.listings_found || 0),
+        freshListings: Number(r.fresh_listings || 0),
+        expiredSkipped: Number(r.expired_skipped || 0),
+        websitesChecked: Number(r.websites_checked || r.career_pages_checked || 0),
         activeInternships: Number(r.active_internships || 0),
         relevantMatches: Number(r.relevant_matches || 0),
         duplicatesRemoved: Number(r.duplicates_removed || 0),
         verifiedContacts: Number(r.verified_contacts || 0),
+        sourceBreakdown: Array.isArray(r.source_breakdown)
+          ? (r.source_breakdown as SourceBreakdownEntry[])
+          : [],
         status: String(r.status || "completed"),
         errors: Array.isArray(r.errors) ? (r.errors as string[]) : [],
         createdAt: new Date(r.created_at as string | Date).toISOString(),
@@ -2311,6 +2369,82 @@ export function createJobsMailRepository(dataDir: string): IJobsMailRepo {
       } catch {
         return null;
       }
+    },
+    async getSourceCursors(userId) {
+      await ensureSchema();
+      try {
+        const res = await pool.query(
+          `SELECT * FROM source_cursors WHERE user_id = $1`,
+          [userId]
+        );
+        return res.rows.map((r) => ({
+          userId: String(r.user_id),
+          sourceKey: String(r.source_key),
+          cursorValue: String(r.cursor_value || "0"),
+          lastScannedAt: r.last_scanned_at
+            ? new Date(r.last_scanned_at as string | Date).toISOString()
+            : new Date().toISOString(),
+          lastListings: Number(r.last_listings || 0),
+          lastMatches: Number(r.last_matches || 0),
+          lastVerifiedEmails: Number(r.last_verified_emails || 0),
+          consecutiveEmptyRuns: Number(r.consecutive_empty_runs || 0),
+        }));
+      } catch {
+        return [];
+      }
+    },
+    async upsertSourceCursor(cursor) {
+      await ensureSchema();
+      await ensureUserRow(cursor.userId);
+      await pool.query(
+        `CREATE TABLE IF NOT EXISTS source_cursors (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          source_key TEXT NOT NULL,
+          cursor_value TEXT NOT NULL DEFAULT '0',
+          last_scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          last_listings INTEGER NOT NULL DEFAULT 0,
+          last_matches INTEGER NOT NULL DEFAULT 0,
+          last_verified_emails INTEGER NOT NULL DEFAULT 0,
+          consecutive_empty_runs INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (user_id, source_key)
+        )`
+      ).catch(() => undefined);
+      const res = await pool.query(
+        `INSERT INTO source_cursors (
+          user_id, source_key, cursor_value, last_scanned_at,
+          last_listings, last_matches, last_verified_emails, consecutive_empty_runs
+        ) VALUES ($1,$2,$3,NOW(),$4,$5,$6,$7)
+        ON CONFLICT (user_id, source_key) DO UPDATE SET
+          cursor_value = EXCLUDED.cursor_value,
+          last_scanned_at = NOW(),
+          last_listings = EXCLUDED.last_listings,
+          last_matches = EXCLUDED.last_matches,
+          last_verified_emails = EXCLUDED.last_verified_emails,
+          consecutive_empty_runs = EXCLUDED.consecutive_empty_runs
+        RETURNING *`,
+        [
+          cursor.userId,
+          cursor.sourceKey,
+          cursor.cursorValue,
+          cursor.lastListings,
+          cursor.lastMatches,
+          cursor.lastVerifiedEmails,
+          cursor.consecutiveEmptyRuns,
+        ]
+      );
+      const r = res.rows[0] as Record<string, unknown>;
+      return {
+        userId: String(r.user_id),
+        sourceKey: String(r.source_key),
+        cursorValue: String(r.cursor_value || "0"),
+        lastScannedAt: r.last_scanned_at
+          ? new Date(r.last_scanned_at as string | Date).toISOString()
+          : new Date().toISOString(),
+        lastListings: Number(r.last_listings || 0),
+        lastMatches: Number(r.last_matches || 0),
+        lastVerifiedEmails: Number(r.last_verified_emails || 0),
+        consecutiveEmptyRuns: Number(r.consecutive_empty_runs || 0),
+      };
     },
   };
 }

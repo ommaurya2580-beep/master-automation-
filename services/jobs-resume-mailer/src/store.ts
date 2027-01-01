@@ -108,6 +108,9 @@ export interface OpportunityRecord {
   expiresAt?: string;
   applyUrl?: string;
   contactSourceUrl?: string;
+  contactCheckedAt?: string;
+  contactEvidenceSnippet?: string;
+  freshnessDays?: number | null;
   sourceConfidence?: number;
   eligibilityNotes?: string;
   approvalStatus?: "pending" | "approved" | "rejected";
@@ -172,6 +175,31 @@ export interface SuppressionRecord {
   createdAt: string;
 }
 
+export interface SourceBreakdownEntry {
+  source: string;
+  listingsFound: number;
+  freshListings: number;
+  expiredSkipped: number;
+  relevantMatches: number;
+  uniqueCompanies: number;
+  verifiedContacts: number;
+  duplicatesSkipped: number;
+  throttled?: boolean;
+  status?: "checked" | "failed" | "skipped_throttled";
+  nextCursor?: number;
+}
+
+export interface SourceCursorRecord {
+  userId: string;
+  sourceKey: string;
+  cursorValue: string;
+  lastScannedAt: string;
+  lastListings: number;
+  lastMatches: number;
+  lastVerifiedEmails: number;
+  consecutiveEmptyRuns: number;
+}
+
 export interface DiscoveryRunRecord {
   id: string;
   userId: string;
@@ -179,10 +207,14 @@ export interface DiscoveryRunRecord {
   companiesDiscovered: number;
   careerPagesChecked: number;
   listingsFound: number;
+  freshListings?: number;
+  expiredSkipped?: number;
+  websitesChecked?: number;
   activeInternships: number;
   relevantMatches: number;
   duplicatesRemoved: number;
   verifiedContacts: number;
+  sourceBreakdown?: SourceBreakdownEntry[];
   status: string;
   errors: string[];
   createdAt: string;
@@ -284,6 +316,7 @@ interface JobsDb {
   oauthTokens?: OAuthTokenMetaRecord[];
   auditLogs?: AuditLogRecord[];
   emailCampaigns?: EmailCampaignRecord[];
+  sourceCursors?: SourceCursorRecord[];
 }
 
 function buildMinimalPdfBuffer(title: string): Buffer {
@@ -1158,5 +1191,26 @@ export class JobsMailStore {
         (c) => c.userId === userId && c.campaignDate === campaignDate
       ) || null
     );
+  }
+
+  getSourceCursors(userId: string): SourceCursorRecord[] {
+    return (this.read().sourceCursors || []).filter((c) => c.userId === userId);
+  }
+
+  upsertSourceCursor(cursor: SourceCursorRecord): SourceCursorRecord {
+    const db = this.read();
+    const list = db.sourceCursors || [];
+    const idx = list.findIndex(
+      (c) => c.userId === cursor.userId && c.sourceKey === cursor.sourceKey
+    );
+    const saved: SourceCursorRecord = {
+      ...cursor,
+      lastScannedAt: cursor.lastScannedAt || new Date().toISOString(),
+    };
+    if (idx >= 0) list[idx] = saved;
+    else list.push(saved);
+    db.sourceCursors = list.slice(-200);
+    this.write(db);
+    return saved;
   }
 }

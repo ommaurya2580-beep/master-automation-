@@ -16,16 +16,26 @@ import {
   normalizeJobTitle,
   trigramSimilarity,
 } from "./dedup.js";
-import { evaluateJobAgainstRoles, type MatchBreakdown } from "./matching-engine.js";
+import {
+  evaluateJobAgainstRoles,
+  type MatchBreakdown,
+} from "./matching-engine.js";
 import {
   crawlOfficialCareerDomain,
   enrichCompanyWebsiteAndHrContacts,
   fetchPermittedJobFeeds,
-  fetchPublicStartupAtsTargets,
+  fetchPublicStartupDiscovery,
+  searchRolePortalJobs,
   searchSerperAtsBoards,
+  type SourceFetchMetric,
 } from "./search-discovery.js";
 import { validatePublicHttpUrl } from "./security-net.js";
-import type { JobSource, RoleResumeRecord, WorkMode } from "./store.js";
+import type {
+  JobSource,
+  RoleResumeRecord,
+  SourceBreakdownEntry,
+  WorkMode,
+} from "./store.js";
 
 export interface RawDiscoveredRole {
   role: string;
@@ -45,12 +55,14 @@ export interface RawDiscoveredRole {
   contactName: string;
   contactDesignation: string;
   contactSourceUrl: string;
+  contactCheckedAt: string;
   contactDiscoveryMethod:
     | "job_description"
     | "official_careers"
     | "official_contact"
     | "official_about_team";
   contactEvidenceSnippet: string;
+  freshnessDays: number | null;
   verificationStatus: ContactVerificationStatus;
   verificationDetails: Record<string, unknown>;
   jdSummary: string;
@@ -71,10 +83,15 @@ export interface DiscoveryRunTelemetry {
   companiesDiscovered: number;
   careerPagesChecked: number;
   listingsFound: number;
+  freshListings: number;
+  expiredSkipped: number;
   activeInternships: number;
   relevantMatches: number;
   duplicatesRemoved: number;
+  websitesChecked: number;
   verifiedContacts: number;
+  sourceBreakdown: SourceBreakdownEntry[];
+  nextCursors: Record<string, number>;
   errors: string[];
 }
 
@@ -142,6 +159,10 @@ export async function runAutonomousDiscoveryPipeline(params: {
   suppressedDomains?: Set<string>;
   extraAtsTargets?: DiscoveredAtsTarget[];
   roundIndex?: number;
+  sourceCursors?: Record<string, number>;
+  throttledSources?: string[];
+  recentlyCheckedCompanyDomains?: Set<string>;
+  recentOutreachCompanies?: Set<string>;
 }): Promise<{
   candidates: RawDiscoveredRole[];
   companyEntries: {
@@ -158,7 +179,29 @@ export async function runAutonomousDiscoveryPipeline(params: {
   const rolePool = activeRoles.length > 0 ? activeRoles : params.roles;
   const errors: string[] = [];
   let careerPagesChecked = 0;
+  let websitesChecked = 0;
   const rawCandidates: DiscoveredJobCandidate[] = [];
+  const nextCursors: Record<string, number> = { ...(params.sourceCursors || {}) };
+  const sourceStats = new Map<string, SourceBreakdownEntry>();
+  const ensureStat = (key: string): SourceBreakdownEntry => {
+    const existing = sourceStats.get(key);
+    if (existing) return existing;
+    const entry: SourceBreakdownEntry = {
+      source: key,
+      listingsFound: 0,
+      freshListings: 0,
+      expiredSkipped: 0,
+      relevantMatches: 0,
+      uniqueCompanies: 0,
+      verifiedContacts: 0,
+      duplicatesSkipped: 0,
+      throttled: false,
+      status: "checked",
+    };
+    sourceStats.set(key, entry);
+    return entry;
+  };
+
   const companyMap = new Map<
     string,
     {
@@ -179,7 +222,13 @@ export async function runAutonomousDiscoveryPipeline(params: {
     }
     const crawled = await crawlOfficialCareerDomain(check.url.toString());
     careerPagesChecked += crawled.pagesChecked;
-    rawCandidates.push(...crawled.jobs);
+    websitesChecked += 1;
+    for (const j of crawled.jobs) {
+      j.feedSourceKey = j.feedSourceKey || "official_url";
+      rawCandidates.push(j);
+    }
+    const st = ensureStat("official_url");
+    st.listingsFound += crawled.jobs.length;
 
     const domain = normalizeDomain(check.url.hostname);
     companyMap.set(domain, {
@@ -191,19 +240,65 @@ export async function runAutonomousDiscoveryPipeline(params: {
       atsSlug: crawled.atsTargetsDetected[0]?.slug || "",
     });
   } else {
-    // 2. Zero-manual-URL autonomous rotating fan-out across ATS APIs, Startup Directories, Feeds & Search
+    // 2. Zero-manual-URL autonomous cursor-paginated fan-out across Portals, Startup Directories, Feeds & Search
     const effectiveRound =
       typeof params.roundIndex === "number" ? params.roundIndex : rotatingCursor++;
     const roleNames = rolePool.map((r) => r.roleName);
-    const [feedResult, serperTargets, startupTargets] = await Promise.all([
-      fetchPermittedJobFeeds(),
-      searchSerperAtsBoards(roleNames, effectiveRound),
-      fetchPublicStartupAtsTargets(effectiveRound),
-    ]);
+    const throttled = new Set(params.throttledSources || []);
+
+    const [feedResult, serperTargets, portalSearchOut, startupDiscovery] =
+      await Promise.all([
+        fetchPermittedJobFeeds({
+          cursors: nextCursors,
+          throttledSources: params.throttledSources,
+          roundIndex: effectiveRound,
+        }),
+        searchSerperAtsBoards(roleNames, effectiveRound),
+        throttled.has("portal_search") && effectiveRound % 3 !== 0
+          ? Promise.resolve({ jobs: [], queriesExecuted: [] })
+          : searchRolePortalJobs(roleNames, effectiveRound),
+        fetchPublicStartupDiscovery(effectiveRound, nextCursors.yc_startups || 0),
+      ]);
+
     errors.push(...feedResult.errors);
     rawCandidates.push(...feedResult.jobs);
+    Object.assign(nextCursors, feedResult.nextCursors);
+    nextCursors.yc_startups = startupDiscovery.nextCursor;
 
-    // Ensure explicitly requested ATS targets are ALWAYS scanned first; rotate background pool cleanly
+    for (const [sKey, metric] of Object.entries<SourceFetchMetric>(feedResult.sourceMetrics)) {
+      const st = ensureStat(sKey);
+      st.status = metric.status;
+      st.throttled = metric.status === "skipped_throttled";
+      st.listingsFound += metric.found;
+      const curVal =
+        sKey === "hn_hiring"
+          ? nextCursors.hn_offset
+          : nextCursors[sKey] ?? nextCursors[`${sKey}_page`];
+      if (typeof curVal === "number") st.nextCursor = curVal;
+    }
+
+    if (portalSearchOut.jobs.length > 0 || !throttled.has("portal_search")) {
+      const pStat = ensureStat("portal_search");
+      pStat.status =
+        throttled.has("portal_search") && effectiveRound % 3 !== 0
+          ? "skipped_throttled"
+          : "checked";
+      pStat.throttled = pStat.status === "skipped_throttled";
+      pStat.listingsFound += portalSearchOut.jobs.length;
+      rawCandidates.push(...portalSearchOut.jobs);
+    }
+
+    if (startupDiscovery.directJobs.length > 0) {
+      const ycStat = ensureStat("yc_startups");
+      ycStat.listingsFound += startupDiscovery.directJobs.length;
+      ycStat.nextCursor = startupDiscovery.nextCursor;
+      rawCandidates.push(...startupDiscovery.directJobs);
+    } else if (startupDiscovery.startupsScanned > 0) {
+      const ycStat = ensureStat("yc_startups");
+      ycStat.nextCursor = startupDiscovery.nextCursor;
+    }
+
+    // Ensure explicitly requested ATS targets are ALWAYS scanned first; paginate ATS seed pool cleanly via cursor
     const forcedTargets = new Map<string, DiscoveredAtsTarget>();
     for (const t of params.extraAtsTargets || []) {
       const k = `${t.provider}:${t.slug}`;
@@ -212,7 +307,7 @@ export async function runAutonomousDiscoveryPipeline(params: {
 
     const poolCandidates: DiscoveredAtsTarget[] = [
       ...serperTargets,
-      ...startupTargets,
+      ...startupDiscovery.targets,
       ...PUBLIC_ATS_SEEDS,
     ];
     const uniquePool = new Map<string, DiscoveredAtsTarget>();
@@ -223,15 +318,22 @@ export async function runAutonomousDiscoveryPipeline(params: {
 
     const allPoolList = Array.from(uniquePool.values());
     const sliceCount = 12;
+    const atsCursor = nextCursors.ats_seeds || 0;
     const startIdx =
       allPoolList.length > sliceCount
-        ? (effectiveRound * 6) % allPoolList.length
+        ? atsCursor % allPoolList.length
         : 0;
     const atsSlice: DiscoveredAtsTarget[] = [...forcedTargets.values()];
     const remainingSlots = Math.max(0, sliceCount - atsSlice.length);
     for (let i = 0; i < Math.min(remainingSlots, allPoolList.length); i++) {
       atsSlice.push(allPoolList[(startIdx + i) % allPoolList.length]);
     }
+    nextCursors.ats_seeds =
+      allPoolList.length > 0 ? (startIdx + remainingSlots) % allPoolList.length : 0;
+
+    const atsStat = ensureStat("ats_boards");
+    atsStat.nextCursor = nextCursors.ats_seeds;
+
     const atsResults = await Promise.allSettled(
       atsSlice.map(async (target) => {
         const jobs = await fetchJobsFromAtsTarget(target);
@@ -253,7 +355,11 @@ export async function runAutonomousDiscoveryPipeline(params: {
     );
     for (const r of atsResults) {
       if (r.status === "fulfilled") {
-        rawCandidates.push(...r.value);
+        for (const j of r.value) {
+          j.feedSourceKey = j.feedSourceKey || "ats_boards";
+          rawCandidates.push(j);
+        }
+        atsStat.listingsFound += r.value.length;
       } else {
         errors.push(`ATS scan error: ${r.reason instanceof Error ? r.reason.message : "failed"}`);
       }
@@ -278,13 +384,16 @@ export async function runAutonomousDiscoveryPipeline(params: {
     }
   }
 
-  // 3. Cross-platform Deduplication + Weighted Role Matching + Hard Gate
+  // 3. Cross-platform Deduplication + Freshness Gate + JD-First Weighted Matching BEFORE Website Crawls
   const seenHashes = new Set<string>(params.existingJobHashes || []);
   const seenUrls = new Set<string>();
   const acceptedByCompany = new Map<string, RawDiscoveredRole[]>();
+  const emailedCompanies = new Set<string>(params.recentOutreachCompanies || []);
   const results: RawDiscoveredRole[] = [];
 
   let activeInternships = 0;
+  let freshListings = 0;
+  let expiredSkipped = 0;
   let duplicatesRemoved = 0;
   let verifiedContacts = 0;
   const nowIso = new Date().toISOString();
@@ -294,17 +403,20 @@ export async function runAutonomousDiscoveryPipeline(params: {
     Awaited<ReturnType<typeof enrichCompanyWebsiteAndHrContacts>>
   >();
 
-  // Pre-filter eligible matches first, then enrich companies & discover HR contacts
+  // First pass: evaluate freshness (prefer 0-7d, allow up to 30d) + JD eligibility BEFORE crawling websites
   const matchedPool: {
     cand: DiscoveredJobCandidate;
     evaluated: ReturnType<typeof evaluateJobAgainstRoles>;
     cleanUrl: string;
     jobHash: string;
     normTitle: string;
+    srcKey: string;
   }[] = [];
 
   for (const cand of rawCandidates) {
     if (cand.opportunityType === "internship") activeInternships += 1;
+    const srcKey = cand.feedSourceKey || "ats_boards";
+    const srcStat = ensureStat(srcKey);
 
     const cleanUrl = canonicalizeJobUrl(cand.sourceUrl);
     const domainOrName = cand.companyDomain || cand.company;
@@ -317,6 +429,7 @@ export async function runAutonomousDiscoveryPipeline(params: {
 
     if (seenUrls.has(cleanUrl) || seenHashes.has(jobHash)) {
       duplicatesRemoved += 1;
+      srcStat.duplicatesSkipped += 1;
       continue;
     }
 
@@ -324,13 +437,30 @@ export async function runAutonomousDiscoveryPipeline(params: {
       {
         title: cand.role,
         jdSummary: cand.jdSummary,
+        jdRawText: cand.jdRawText,
         techStack: cand.techStack,
         location: cand.location,
         opportunityType: cand.opportunityType,
         workMode: cand.workMode,
+        publishedAt: cand.publishedAt,
+        expiresAt: cand.expiresAt,
       },
-      rolePool
+      rolePool,
+      30
     );
+
+    if (evaluated.breakdown.freshnessBucket === "expired_old") {
+      expiredSkipped += 1;
+      srcStat.expiredSkipped += 1;
+      continue;
+    }
+    if (
+      evaluated.breakdown.freshnessBucket === "fresh_7d" ||
+      evaluated.breakdown.freshnessBucket === "recent_30d"
+    ) {
+      freshListings += 1;
+      srcStat.freshListings += 1;
+    }
 
     if (!evaluated.breakdown.eligible || !evaluated.roleProfile) {
       continue;
@@ -338,11 +468,22 @@ export async function runAutonomousDiscoveryPipeline(params: {
 
     seenUrls.add(cleanUrl);
     seenHashes.add(jobHash);
-    matchedPool.push({ cand, evaluated, cleanUrl, jobHash, normTitle });
+    srcStat.relevantMatches += 1;
+    matchedPool.push({ cand, evaluated, cleanUrl, jobHash, normTitle, srcKey });
   }
 
-  // Prefer internships & items that don't yet have contacts enriched; cap batch for serverless speed
+  // Prioritize fresh (<=7d) postings first, then internships, then higher score
+  const bucketRank: Record<NonNullable<MatchBreakdown["freshnessBucket"]>, number> = {
+    fresh_7d: 3,
+    unknown_date: 2,
+    recent_30d: 1,
+    expired_old: 0,
+  };
   matchedPool.sort((a, b) => {
+    const aBucket = a.evaluated.breakdown.freshnessBucket || "unknown_date";
+    const bBucket = b.evaluated.breakdown.freshnessBucket || "unknown_date";
+    const bDiff = bucketRank[bBucket] - bucketRank[aBucket];
+    if (bDiff !== 0) return bDiff;
     const aIntern = a.cand.opportunityType === "internship" ? 1 : 0;
     const bIntern = b.cand.opportunityType === "internship" ? 1 : 0;
     if (aIntern !== bIntern) return bIntern - aIntern;
@@ -350,12 +491,18 @@ export async function runAutonomousDiscoveryPipeline(params: {
   });
 
   const shortlisted = matchedPool.slice(0, 24);
-  // Pre-enrich unique companies missing JD contacts concurrently (batches of 4 for fast execution)
+  const recentCheckedDomains = params.recentlyCheckedCompanyDomains || new Set<string>();
+
+  // Enrich unique companies ONCE (skip websites already checked within 7 days or recently emailed)
   const domainsToEnrich: { compKey: string; company: string; companyDomain: string; applyUrl: string }[] = [];
   const seenEnrichKeys = new Set<string>();
   for (const item of shortlisted) {
     if (item.cand.discoveredContacts.length > 0 || params.careerUrl) continue;
     const compKey = normalizeCompanyName(item.cand.company) || (item.cand.companyDomain || item.cand.company).toLowerCase();
+    const normDom = normalizeDomain(item.cand.companyDomain);
+    if (emailedCompanies.has(compKey)) continue;
+    if (normDom && recentCheckedDomains.has(normDom)) continue;
+
     if (!seenEnrichKeys.has(compKey)) {
       seenEnrichKeys.add(compKey);
       domainsToEnrich.push({
@@ -383,15 +530,21 @@ export async function runAutonomousDiscoveryPipeline(params: {
     for (const s of settled) {
       if (s.status === "fulfilled") {
         enrichmentCache.set(s.value.compKey, s.value.out);
+        if (s.value.out.pagesChecked > 0) websitesChecked += 1;
         careerPagesChecked += s.value.out.pagesChecked;
       }
     }
   }
 
   for (const item of shortlisted) {
-    const { cand, evaluated, cleanUrl, jobHash, normTitle } = item;
+    const { cand, evaluated, cleanUrl, jobHash, normTitle, srcKey } = item;
     const compKey = normalizeCompanyName(cand.company) || (cand.companyDomain || cand.company).toLowerCase();
     const existingForComp = acceptedByCompany.get(compKey) || [];
+    if (existingForComp.length >= 2) {
+      duplicatesRemoved += 1;
+      ensureStat(srcKey).duplicatesSkipped += 1;
+      continue;
+    }
     const nearDup = existingForComp.find(
       (prev) =>
         trigramSimilarity(prev.jdRawText || prev.jdSummary, cand.jdRawText || cand.jdSummary) >= 0.85
@@ -403,6 +556,7 @@ export async function runAutonomousDiscoveryPipeline(params: {
         discoveredAt: nowIso,
       });
       duplicatesRemoved += 1;
+      ensureStat(srcKey).duplicatesSkipped += 1;
       continue;
     }
 
@@ -410,6 +564,7 @@ export async function runAutonomousDiscoveryPipeline(params: {
     let companySummary = "";
     let industry = "";
     let topContact = cand.discoveredContacts[0];
+    let contactCheckedAt = topContact ? nowIso : "";
 
     if (!topContact && !params.careerUrl) {
       const enriched = enrichmentCache.get(compKey);
@@ -427,23 +582,40 @@ export async function runAutonomousDiscoveryPipeline(params: {
         }
         companySummary = enriched.companySummary;
         industry = enriched.industry;
+        contactCheckedAt = enriched.checkedAt || nowIso;
         if (enriched.contacts.length > 0) {
           topContact = enriched.contacts[0];
         }
       }
     }
 
-    // 4. Honest Public HR Contact Extraction & 6-State DNS MX Verification (NEVER guess email!)
-    const verified = await verifyContactEmail({
-      email: topContact?.email || "",
-      isPublishedPublicly: Boolean(topContact),
-      isOfficialDomain: Boolean(topContact?.isOfficialDomain),
-      suppressedEmails: params.suppressedEmails,
-      suppressedDomains: params.suppressedDomains,
-    });
+    const companyAlreadyTargetedForEmail = emailedCompanies.has(compKey);
+    const verified = companyAlreadyTargetedForEmail
+      ? {
+          email: "",
+          status: "no_public_contact" as ContactVerificationStatus,
+          details: {
+            syntaxValid: false,
+            domainValid: false,
+            mxValid: false,
+            suppressed: false,
+            publicSource: false,
+            reason:
+              "Company already contacted within 14 days or assigned another primary role in this batch — saved for Apply Link only.",
+          },
+        }
+      : await verifyContactEmail({
+          email: topContact?.email || "",
+          isPublishedPublicly: Boolean(topContact),
+          isOfficialDomain: Boolean(topContact?.isOfficialDomain),
+          suppressedEmails: params.suppressedEmails,
+          suppressedDomains: params.suppressedDomains,
+        });
 
-    if (verified.status === "verified_public" || verified.status === "mx_verified") {
+    if (verified.status === "verified_public") {
       verifiedContacts += 1;
+      ensureStat(srcKey).verifiedContacts += 1;
+      emailedCompanies.add(compKey);
     }
 
     const record: RawDiscoveredRole = {
@@ -461,11 +633,13 @@ export async function runAutonomousDiscoveryPipeline(params: {
       atsJobId: cand.atsJobId,
       techStack: cand.techStack,
       recipientEmail: verified.email,
-      contactName: topContact?.recruiterName || "",
-      contactDesignation: topContact?.designation || "",
+      contactName: companyAlreadyTargetedForEmail ? "" : topContact?.recruiterName || "",
+      contactDesignation: companyAlreadyTargetedForEmail ? "" : topContact?.designation || "",
       contactSourceUrl: topContact?.sourceUrl || cleanUrl,
+      contactCheckedAt: contactCheckedAt || nowIso,
       contactDiscoveryMethod: topContact?.discoveryMethod || "job_description",
       contactEvidenceSnippet: topContact?.evidenceSnippet || "",
+      freshnessDays: evaluated.breakdown.freshnessDays ?? null,
       verificationStatus: verified.status,
       verificationDetails: verified.details,
       jdSummary: cand.jdSummary,
@@ -493,10 +667,15 @@ export async function runAutonomousDiscoveryPipeline(params: {
       companiesDiscovered: companyMap.size,
       careerPagesChecked,
       listingsFound: rawCandidates.length,
+      freshListings,
+      expiredSkipped,
       activeInternships,
       relevantMatches: results.length,
       duplicatesRemoved,
+      websitesChecked,
       verifiedContacts,
+      sourceBreakdown: Array.from(sourceStats.values()),
+      nextCursors,
       errors,
     },
   };

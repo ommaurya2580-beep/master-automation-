@@ -13,204 +13,539 @@ import { canonicalizeJobUrl, normalizeDomain } from "./dedup.js";
 import { safePublicFetch } from "./security-net.js";
 
 const TECH_JOB_FILTER =
-  /\b(software|developer|engineer|react|next|node|typescript|javascript|python|fastapi|java|spring|frontend|backend|full[- ]?stack|devops|cloud|intern|internship|ai|ml|data)\b/i;
+  /\b(software|developer|engineer|sde|swe|react|next|node|typescript|javascript|python|fastapi|java|spring|frontend|backend|full[- ]?stack|web\s+dev|devops|cloud|machine learning|generative ai|genai|llm|nlp|computer vision|deep learning|data\s+(?:science|scientist|engineer|analyst)|ai\s+(?:engineer|developer|intern)|ml\s+(?:engineer|intern))\b/i;
 
-export async function fetchPermittedJobFeeds(): Promise<{
+export interface SourceFetchMetric {
+  found: number;
+  status: "checked" | "failed" | "skipped_throttled";
+  error?: string;
+}
+
+export interface FetchPermittedFeedsOptions {
+  cursors?: Record<string, number>;
+  throttledSources?: string[];
+  roundIndex?: number;
+}
+
+const ROLE_QUERY_PACKS: { match: RegExp; queries: string[] }[] = [
+  {
+    match: /\b(ml|machine learning|ai|genai|llm|nlp|data|vision)\b/i,
+    queries: [
+      `"machine learning intern" OR "AI engineer intern" (India OR Remote) (Python OR PyTorch)`,
+      `"GenAI intern" OR "NLP intern" OR "LLM intern" (India OR Remote) careers`,
+    ],
+  },
+  {
+    match: /\b(full[- ]?stack|mern)\b/i,
+    queries: [
+      `"full stack intern" OR "MERN intern" OR "React Node.js intern" (India OR Bengaluru OR Noida OR Remote)`,
+      `"full stack developer intern" (startup OR careers) India`,
+    ],
+  },
+  {
+    match: /\b(backend|node|java|spring|python|api|server)\b/i,
+    queries: [
+      `"backend intern" OR "API developer intern" OR "Node.js intern" (India OR Noida OR Bengaluru OR Remote)`,
+      `"Java Spring Boot intern" OR "Python backend intern" (India OR Remote) hiring`,
+    ],
+  },
+  {
+    match: /\b(frontend|react|next|ui)\b/i,
+    queries: [
+      `"frontend intern" OR "React intern" OR "Next.js intern" (India OR Remote OR Delhi NCR)`,
+    ],
+  },
+];
+
+function isIndiaFriendlyPortalQuery(locationText: string, bodyText: string): boolean {
+  const hay = `${locationText} ${bodyText}`.toLowerCase();
+  if (/\b(india|bengaluru|bangalore|noida|gurgaon|gurugram|delhi|hyderabad|pune|mumbai|chennai|kolkata|remote india|pan india)\b/i.test(hay)) {
+    return true;
+  }
+  if (/\b(worldwide|anywhere|apac|asia|global remote)\b/i.test(hay)) return true;
+  return !locationText.trim() || /\bremote\b/i.test(locationText);
+}
+
+export async function fetchPermittedJobFeeds(
+  options: FetchPermittedFeedsOptions = {}
+): Promise<{
   jobs: DiscoveredJobCandidate[];
   errors: string[];
+  nextCursors: Record<string, number>;
+  sourceMetrics: Record<string, SourceFetchMetric>;
 }> {
   const jobs: DiscoveredJobCandidate[] = [];
   const errors: string[] = [];
+  const cursors = options.cursors || {};
+  const nextCursors: Record<string, number> = { ...cursors };
+  const throttled = new Set(options.throttledSources || []);
+  const roundIndex = options.roundIndex || 0;
+  const sourceMetrics: Record<string, SourceFetchMetric> = {};
 
-  const [remotiveRes, arbeitnowRes, remoteOkRes] = await Promise.allSettled([
-    (async () => {
-      const res = await safePublicFetch(
-        "https://remotive.com/api/remote-jobs?category=software-dev&limit=18",
-        { timeoutMs: 3800 }
-      );
-      if (!res.ok) throw new Error(`Remotive HTTP ${res.status}`);
-      const data = (await res.json()) as {
-        jobs?: {
-          id?: number;
-          title?: string;
-          company_name?: string;
-          candidate_required_location?: string;
-          url?: string;
-          tags?: string[];
-          description?: string;
-          publication_date?: string;
-          job_type?: string;
-          salary?: string;
-        }[];
-      };
-      const out: DiscoveredJobCandidate[] = [];
-      for (const j of data.jobs || []) {
-        if (!j.title || !j.company_name || !j.url) continue;
-        if (!TECH_JOB_FILTER.test(`${j.title} ${(j.tags || []).join(" ")}`)) continue;
-        const plain = stripHtml(j.description || "");
-        const contacts = extractPublicContactsFromHtmlOrText({
-          content: j.description || plain,
-          sourceUrl: j.url,
-          method: "job_description",
-        });
-        out.push({
-          role: j.title.trim(),
-          company: j.company_name.trim(),
-          companyDomain: "",
-          location: j.candidate_required_location || "Remote",
-          workMode: "remote",
-          stipend: j.salary || "Startup Competitive",
-          opportunityType: detectOpportunityType(j.title, `${j.job_type || ""} ${plain}`),
-          source: "Startup Career",
-          sourceUrl: canonicalizeJobUrl(j.url),
-          applyUrl: j.url,
-          atsProvider: "",
-          atsJobId: "",
-          techStack: Array.from(
-            new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
-          ).slice(0, 8),
-          jdSummary: plain.slice(0, 500) || `${j.title} at ${j.company_name}`,
-          jdRawText: plain.slice(0, 4000),
-          publishedAt: j.publication_date || "",
-          sourceConfidence: 75,
-          discoveredContacts: contacts,
-        });
-      }
-      return out;
-    })(),
+  const shouldRun = (key: string): boolean => {
+    if (!throttled.has(key)) return true;
+    // Throttled sources (0 matches across >=3 runs) only run every 4th round
+    return roundIndex % 4 === 0;
+  };
 
-    (async () => {
-      const res = await safePublicFetch("https://www.arbeitnow.com/api/job-board-api", {
-        timeoutMs: 3800,
-      });
-      if (!res.ok) throw new Error(`Arbeitnow HTTP ${res.status}`);
-      const data = (await res.json()) as {
-        data?: {
-          slug?: string;
-          company_name?: string;
-          title?: string;
-          description?: string;
-          remote?: boolean;
-          url?: string;
-          tags?: string[];
-          location?: string;
-          created_at?: number;
-        }[];
-      };
-      const out: DiscoveredJobCandidate[] = [];
-      for (const j of (data.data || []).slice(0, 35)) {
-        if (!j.title || !j.company_name || !j.url) continue;
-        if (!TECH_JOB_FILTER.test(`${j.title} ${(j.tags || []).join(" ")}`)) continue;
-        const plain = stripHtml(j.description || "");
-        const contacts = extractPublicContactsFromHtmlOrText({
-          content: j.description || plain,
-          sourceUrl: j.url,
-          method: "job_description",
-        });
-        out.push({
-          role: j.title.trim(),
-          company: j.company_name.trim(),
-          companyDomain: "",
-          location: j.location || (j.remote ? "Remote" : "Global"),
-          workMode: j.remote ? "remote" : detectWorkMode(`${j.location || ""} ${plain}`),
-          stipend: "As listed",
-          opportunityType: detectOpportunityType(j.title, plain),
-          source: "Startup Career",
-          sourceUrl: canonicalizeJobUrl(j.url),
-          applyUrl: j.url,
-          atsProvider: "",
-          atsJobId: "",
-          techStack: Array.from(
-            new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
-          ).slice(0, 8),
-          jdSummary: plain.slice(0, 500) || `${j.title} at ${j.company_name}`,
-          jdRawText: plain.slice(0, 4000),
-          publishedAt: j.created_at ? new Date(j.created_at * 1000).toISOString() : "",
-          sourceConfidence: 72,
-          discoveredContacts: contacts,
-        });
-      }
-      return out;
-    })(),
+  const remotiveRun = shouldRun("remotive");
+  const arbeitnowRun = shouldRun("arbeitnow");
+  const remoteOkRun = shouldRun("remoteok");
+  const jobicyRun = shouldRun("jobicy");
+  const himalayasRun = shouldRun("himalayas");
+  const unstopRun = shouldRun("unstop");
 
-    (async () => {
-      const res = await safePublicFetch("https://remoteok.com/api", {
-        timeoutMs: 3800,
-      });
-      if (!res.ok) throw new Error(`RemoteOK HTTP ${res.status}`);
-      const rows = (await res.json()) as {
-        id?: string;
-        position?: string;
-        company?: string;
-        location?: string;
-        url?: string;
-        apply_url?: string;
-        tags?: string[];
-        description?: string;
-        date?: string;
-        legal?: string;
-      }[];
-      if (!Array.isArray(rows)) return [];
-      const out: DiscoveredJobCandidate[] = [];
-      for (const j of rows.slice(1, 25)) {
-        // Index 0 contains RemoteOK legal notice; rows[1..] contain actual jobs
-        if (j.legal || !j.position || !j.company || !j.url) continue;
-        if (!TECH_JOB_FILTER.test(`${j.position} ${(j.tags || []).join(" ")}`)) continue;
-        const plain = stripHtml(j.description || "");
-        const contacts = extractPublicContactsFromHtmlOrText({
-          content: j.description || plain,
-          sourceUrl: j.url,
-          method: "job_description",
-        });
-        out.push({
-          role: j.position.trim(),
-          company: j.company.trim(),
-          companyDomain: "",
-          location: j.location || "Remote",
-          workMode: "remote",
-          stipend: "As listed",
-          opportunityType: detectOpportunityType(j.position, plain),
-          source: "Startup Career",
-          sourceUrl: canonicalizeJobUrl(j.url),
-          applyUrl: j.apply_url || j.url,
-          atsProvider: "",
-          atsJobId: "",
-          techStack: Array.from(
-            new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
-          ).slice(0, 8),
-          jdSummary: plain.slice(0, 500) || `${j.position} at ${j.company}`,
-          jdRawText: plain.slice(0, 4000),
-          publishedAt: j.date || "",
-          sourceConfidence: 70,
-          discoveredContacts: contacts,
-        });
-      }
-      return out;
-    })(),
-  ]);
+  const [remotiveRes, arbeitnowRes, remoteOkRes, jobicyRes, himalayasRes, unstopRes] =
+    await Promise.allSettled([
+      remotiveRun
+        ? (async () => {
+            const res = await safePublicFetch(
+              "https://remotive.com/api/remote-jobs?category=software-dev&limit=25",
+              { timeoutMs: 3800 }
+            );
+            if (!res.ok) throw new Error(`Remotive HTTP ${res.status}`);
+            const data = (await res.json()) as {
+              jobs?: {
+                id?: number;
+                title?: string;
+                company_name?: string;
+                candidate_required_location?: string;
+                url?: string;
+                tags?: string[];
+                description?: string;
+                publication_date?: string;
+                job_type?: string;
+                salary?: string;
+              }[];
+            };
+            const allRows = data.jobs || [];
+            const cursor = (cursors.remotive || 0) % Math.max(1, allRows.length);
+            const windowRows = [
+              ...allRows.slice(0, 8),
+              ...allRows.slice(cursor, cursor + 14),
+            ];
+            nextCursors.remotive =
+              allRows.length > 0 ? (cursor + 12) % allRows.length : 0;
 
-  if (remotiveRes.status === "fulfilled") jobs.push(...remotiveRes.value);
-  else errors.push(`Remotive: ${remotiveRes.reason instanceof Error ? remotiveRes.reason.message : "unavailable"}`);
+            const out: DiscoveredJobCandidate[] = [];
+            const seenUrl = new Set<string>();
+            for (const j of windowRows) {
+              if (!j.title || !j.company_name || !j.url || seenUrl.has(j.url)) continue;
+              seenUrl.add(j.url);
+              if (!TECH_JOB_FILTER.test(`${j.title} ${(j.tags || []).join(" ")}`)) continue;
+              const plain = stripHtml(j.description || "");
+              const contacts = extractPublicContactsFromHtmlOrText({
+                content: j.description || plain,
+                sourceUrl: j.url,
+                method: "job_description",
+              });
+              out.push({
+                role: j.title.trim(),
+                company: j.company_name.trim(),
+                companyDomain: "",
+                location: j.candidate_required_location || "Remote",
+                workMode: "remote",
+                stipend: j.salary || "Startup Competitive",
+                opportunityType: detectOpportunityType(j.title, `${j.job_type || ""} ${plain}`),
+                source: "Startup Career",
+                feedSourceKey: "remotive",
+                sourceUrl: canonicalizeJobUrl(j.url),
+                applyUrl: j.url,
+                atsProvider: "",
+                atsJobId: "",
+                techStack: Array.from(
+                  new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
+                ).slice(0, 8),
+                jdSummary: plain.slice(0, 500) || `${j.title} at ${j.company_name}`,
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.publication_date || "",
+                sourceConfidence: 75,
+                discoveredContacts: contacts,
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
 
-  if (arbeitnowRes.status === "fulfilled") jobs.push(...arbeitnowRes.value);
-  else errors.push(`Arbeitnow: ${arbeitnowRes.reason instanceof Error ? arbeitnowRes.reason.message : "unavailable"}`);
+      arbeitnowRun
+        ? (async () => {
+            const page = ((cursors.arbeitnow_page || 0) % 4) + 1;
+            const res = await safePublicFetch(
+              `https://www.arbeitnow.com/api/job-board-api?page=${page}`,
+              { timeoutMs: 3800 }
+            );
+            if (!res.ok) throw new Error(`Arbeitnow HTTP ${res.status}`);
+            const data = (await res.json()) as {
+              data?: {
+                slug?: string;
+                company_name?: string;
+                title?: string;
+                description?: string;
+                remote?: boolean;
+                url?: string;
+                tags?: string[];
+                location?: string;
+                created_at?: number;
+              }[];
+            };
+            const rows = data.data || [];
+            nextCursors.arbeitnow_page = rows.length >= 20 ? (page % 4) : 0;
+            const out: DiscoveredJobCandidate[] = [];
+            for (const j of rows.slice(0, 40)) {
+              if (!j.title || !j.company_name || !j.url) continue;
+              if (!TECH_JOB_FILTER.test(`${j.title} ${(j.tags || []).join(" ")}`)) continue;
+              const plain = stripHtml(j.description || "");
+              const contacts = extractPublicContactsFromHtmlOrText({
+                content: j.description || plain,
+                sourceUrl: j.url,
+                method: "job_description",
+              });
+              out.push({
+                role: j.title.trim(),
+                company: j.company_name.trim(),
+                companyDomain: "",
+                location: j.location || (j.remote ? "Remote" : "Global"),
+                workMode: j.remote ? "remote" : detectWorkMode(`${j.location || ""} ${plain}`),
+                stipend: "As listed",
+                opportunityType: detectOpportunityType(j.title, plain),
+                source: "Startup Career",
+                feedSourceKey: "arbeitnow",
+                sourceUrl: canonicalizeJobUrl(j.url),
+                applyUrl: j.url,
+                atsProvider: "",
+                atsJobId: "",
+                techStack: Array.from(
+                  new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
+                ).slice(0, 8),
+                jdSummary: plain.slice(0, 500) || `${j.title} at ${j.company_name}`,
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.created_at ? new Date(j.created_at * 1000).toISOString() : "",
+                sourceConfidence: 72,
+                discoveredContacts: contacts,
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
 
-  if (remoteOkRes.status === "fulfilled") jobs.push(...remoteOkRes.value);
-  else errors.push(`RemoteOK: ${remoteOkRes.reason instanceof Error ? remoteOkRes.reason.message : "unavailable"}`);
+      remoteOkRun
+        ? (async () => {
+            const res = await safePublicFetch("https://remoteok.com/api", {
+              timeoutMs: 3800,
+            });
+            if (!res.ok) throw new Error(`RemoteOK HTTP ${res.status}`);
+            const rows = (await res.json()) as {
+              id?: string;
+              position?: string;
+              company?: string;
+              location?: string;
+              url?: string;
+              apply_url?: string;
+              tags?: string[];
+              description?: string;
+              date?: string;
+              legal?: string;
+            }[];
+            if (!Array.isArray(rows)) return [];
+            const actualRows = rows.slice(1);
+            const cursor = (cursors.remoteok || 0) % Math.max(1, Math.min(actualRows.length, 90));
+            const picked = [
+              ...actualRows.slice(0, 10),
+              ...actualRows.slice(cursor, cursor + 18),
+            ];
+            nextCursors.remoteok = actualRows.length > 10 ? (cursor + 15) % Math.min(actualRows.length, 90) : 0;
 
-  // Official public JSON API: Hacker News "Ask HN: Who is hiring?" (explicit company hiring threads with real recruiter/founder emails)
+            const out: DiscoveredJobCandidate[] = [];
+            const seenUrl = new Set<string>();
+            for (const j of picked) {
+              if (j.legal || !j.position || !j.company || !j.url || seenUrl.has(j.url)) continue;
+              seenUrl.add(j.url);
+              if (!TECH_JOB_FILTER.test(`${j.position} ${(j.tags || []).join(" ")}`)) continue;
+              const plain = stripHtml(j.description || "");
+              const contacts = extractPublicContactsFromHtmlOrText({
+                content: j.description || plain,
+                sourceUrl: j.url,
+                method: "job_description",
+              });
+              out.push({
+                role: j.position.trim(),
+                company: j.company.trim(),
+                companyDomain: "",
+                location: j.location || "Remote",
+                workMode: "remote",
+                stipend: "As listed",
+                opportunityType: detectOpportunityType(j.position, plain),
+                source: "Startup Career",
+                feedSourceKey: "remoteok",
+                sourceUrl: canonicalizeJobUrl(j.url),
+                applyUrl: j.apply_url || j.url,
+                atsProvider: "",
+                atsJobId: "",
+                techStack: Array.from(
+                  new Set([...(j.tags || []).slice(0, 6), ...extractTechStackFromText(plain)])
+                ).slice(0, 8),
+                jdSummary: plain.slice(0, 500) || `${j.position} at ${j.company}`,
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.date || "",
+                sourceConfidence: 70,
+                discoveredContacts: contacts,
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
+
+      jobicyRun
+        ? (async () => {
+            const res = await safePublicFetch(
+              "https://jobicy.com/api/v2/remote-jobs?count=30&tag=dev",
+              { timeoutMs: 3600 }
+            );
+            if (!res.ok) throw new Error(`Jobicy HTTP ${res.status}`);
+            const data = (await res.json()) as {
+              jobs?: {
+                url?: string;
+                jobTitle?: string;
+                companyName?: string;
+                jobGeo?: string;
+                jobType?: string[];
+                jobExcerpt?: string;
+                jobDescription?: string;
+                pubDate?: string;
+              }[];
+            };
+            const out: DiscoveredJobCandidate[] = [];
+            for (const j of data.jobs || []) {
+              if (!j.jobTitle || !j.companyName || !j.url) continue;
+              if (!TECH_JOB_FILTER.test(`${j.jobTitle} ${j.jobExcerpt || ""}`)) continue;
+              const plain = stripHtml(j.jobDescription || j.jobExcerpt || "");
+              const contacts = extractPublicContactsFromHtmlOrText({
+                content: j.jobDescription || plain,
+                sourceUrl: j.url,
+                method: "job_description",
+              });
+              out.push({
+                role: j.jobTitle.trim(),
+                company: j.companyName.trim(),
+                companyDomain: "",
+                location: j.jobGeo || "Remote",
+                workMode: "remote",
+                stipend: "As listed",
+                opportunityType: detectOpportunityType(j.jobTitle, plain),
+                source: "Startup Career",
+                feedSourceKey: "jobicy",
+                sourceUrl: canonicalizeJobUrl(j.url),
+                applyUrl: j.url,
+                atsProvider: "",
+                atsJobId: "",
+                techStack: extractTechStackFromText(`${j.jobTitle} ${plain}`),
+                jdSummary: (j.jobExcerpt || plain).slice(0, 500),
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.pubDate || "",
+                sourceConfidence: 74,
+                discoveredContacts: contacts,
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
+
+      himalayasRun
+        ? (async () => {
+            const offset = ((cursors.himalayas || 0) % 100);
+            const res = await safePublicFetch(
+              `https://himalayas.app/jobs/api?limit=25&offset=${offset}`,
+              { timeoutMs: 3600 }
+            );
+            if (!res.ok) throw new Error(`Himalayas HTTP ${res.status}`);
+            const data = (await res.json()) as {
+              jobs?: {
+                title?: string;
+                companyName?: string;
+                applicationLink?: string;
+                guid?: string;
+                description?: string;
+                excerpt?: string;
+                locationRestrictions?: string[];
+                categories?: string[];
+                pubDate?: number;
+                expiryDate?: number;
+              }[];
+            };
+            const list = data.jobs || [];
+            nextCursors.himalayas = list.length >= 20 ? (offset + 25) % 100 : 0;
+            const out: DiscoveredJobCandidate[] = [];
+            for (const j of list) {
+              const link = j.applicationLink || j.guid || "";
+              if (!j.title || !j.companyName || !link) continue;
+              if (!TECH_JOB_FILTER.test(`${j.title} ${(j.categories || []).join(" ")}`)) continue;
+              const plain = stripHtml(j.description || j.excerpt || "");
+              const loc = (j.locationRestrictions || []).join(", ") || "Remote Worldwide";
+              const contacts = extractPublicContactsFromHtmlOrText({
+                content: j.description || plain,
+                sourceUrl: link,
+                method: "job_description",
+              });
+              out.push({
+                role: j.title.trim(),
+                company: j.companyName.trim(),
+                companyDomain: "",
+                location: loc,
+                workMode: "remote",
+                stipend: "As listed",
+                opportunityType: detectOpportunityType(j.title, plain),
+                source: "Startup Career",
+                feedSourceKey: "himalayas",
+                sourceUrl: canonicalizeJobUrl(link),
+                applyUrl: link,
+                atsProvider: "",
+                atsJobId: "",
+                techStack: Array.from(
+                  new Set([...(j.categories || []).slice(0, 4), ...extractTechStackFromText(plain)])
+                ).slice(0, 8),
+                jdSummary: (j.excerpt || plain).slice(0, 500),
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.pubDate ? new Date(j.pubDate * 1000).toISOString() : "",
+                expiresAt: j.expiryDate ? new Date(j.expiryDate * 1000).toISOString() : undefined,
+                sourceConfidence: 76,
+                discoveredContacts: contacts,
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
+
+      unstopRun
+        ? (async () => {
+            const terms = ["software", "developer", "backend", "machine learning", "frontend"];
+            const termIdx = (cursors.unstop_term || 0) % terms.length;
+            const searchTerm = terms[termIdx];
+            const page = ((cursors.unstop_page || 0) % 3) + 1;
+            const res = await safePublicFetch(
+              `https://unstop.com/api/public/opportunity/search-result?opportunity=internships&per_page=30&page=${page}&oppstatus=open&searchTerm=${encodeURIComponent(searchTerm)}`,
+              { timeoutMs: 4200 }
+            );
+            if (!res.ok) throw new Error(`Unstop HTTP ${res.status}`);
+            const data = (await res.json()) as {
+              data?: {
+                data?: {
+                  id?: number;
+                  title?: string;
+                  public_url?: string;
+                  seo_url?: string;
+                  end_date?: string;
+                  start_date?: string;
+                  updated_at?: string;
+                  region?: string;
+                  jobDetail?: { locations?: string[]; type?: string; salary_details?: { min_salary?: number; max_salary?: number } };
+                  organisation?: { name?: string };
+                  filters?: { name?: string }[];
+                  details?: string;
+                }[];
+              };
+            };
+            const rows = data.data?.data || [];
+            nextCursors.unstop_term = (termIdx + 1) % terms.length;
+            nextCursors.unstop_page = termIdx + 1 >= terms.length ? page % 3 : (cursors.unstop_page || 0);
+            const out: DiscoveredJobCandidate[] = [];
+            for (const j of rows) {
+              const title = (j.title || "").trim();
+              const company = (j.organisation?.name || "").trim();
+              const relUrl = j.public_url || j.seo_url || (j.id ? `internships/${j.id}` : "");
+              if (!title || !company || !relUrl) continue;
+              const fullUrl = relUrl.startsWith("http")
+                ? relUrl
+                : `https://unstop.com/${relUrl.replace(/^\/+/, "")}`;
+              const filterNames = (j.filters || []).map((f) => f.name || "").join(" ");
+              if (!TECH_JOB_FILTER.test(`${title} ${filterNames}`)) continue;
+              const plain = stripHtml(j.details || `${title} ${filterNames}`);
+              const locs = (j.jobDetail?.locations || []).filter(Boolean).join(", ");
+              const rawLocStr = locs || (j.region ? String(j.region) : "India");
+              const locationStr = /^online$/i.test(rawLocStr.trim())
+                ? "Remote India"
+                : rawLocStr;
+              if (
+                !/\b(remote|wfh|online|india)\b/i.test(locationStr) &&
+                !isIndiaFriendlyPortalQuery(locationStr, plain)
+              ) {
+                continue;
+              }
+              const minSal = j.jobDetail?.salary_details?.min_salary;
+              const maxSal = j.jobDetail?.salary_details?.max_salary;
+              const stipendStr =
+                minSal || maxSal
+                  ? `₹${minSal || maxSal}${maxSal && minSal && maxSal !== minSal ? `-₹${maxSal}` : ""}/mo`
+                  : "As listed on Unstop";
+              out.push({
+                role: title,
+                company,
+                companyDomain: "",
+                location: locationStr,
+                workMode: /remote|wfh|work from home|online/i.test(`${locationStr} ${rawLocStr} ${plain}`)
+                  ? "remote"
+                  : "any",
+                stipend: stipendStr,
+                opportunityType: "internship",
+                source: "Unstop",
+                feedSourceKey: "unstop",
+                sourceUrl: canonicalizeJobUrl(fullUrl),
+                applyUrl: fullUrl,
+                atsProvider: "",
+                atsJobId: String(j.id || ""),
+                techStack: extractTechStackFromText(`${title} ${filterNames} ${plain}`),
+                jdSummary: plain.slice(0, 500) || `${title} internship at ${company} (${locationStr})`,
+                jdRawText: plain.slice(0, 4000),
+                publishedAt: j.start_date || j.updated_at || "",
+                expiresAt: j.end_date || undefined,
+                sourceConfidence: 82,
+                discoveredContacts: [],
+              });
+            }
+            return out;
+          })()
+        : Promise.resolve<DiscoveredJobCandidate[]>([]),
+    ]);
+
+  const feedResults: [string, PromiseSettledResult<DiscoveredJobCandidate[]>, boolean][] = [
+    ["remotive", remotiveRes, remotiveRun],
+    ["arbeitnow", arbeitnowRes, arbeitnowRun],
+    ["remoteok", remoteOkRes, remoteOkRun],
+    ["jobicy", jobicyRes, jobicyRun],
+    ["himalayas", himalayasRes, himalayasRun],
+    ["unstop", unstopRes, unstopRun],
+  ];
+
+  for (const [key, res, didRun] of feedResults) {
+    if (!didRun) {
+      sourceMetrics[key] = { found: 0, status: "skipped_throttled" };
+      continue;
+    }
+    if (res.status === "fulfilled") {
+      jobs.push(...res.value);
+      sourceMetrics[key] = { found: res.value.length, status: "checked" };
+    } else {
+      const msg = res.reason instanceof Error ? res.reason.message : "unavailable";
+      errors.push(`${key}: ${msg}`);
+      sourceMetrics[key] = { found: 0, status: "failed", error: msg };
+    }
+  }
+
+  // Official public JSON API: Hacker News "Ask HN: Who is hiring?" (multi-thread cursor pagination 0..360)
+  let hnCount = 0;
   try {
     const hnSearchRes = await safePublicFetch(
-      "https://hn.algolia.com/api/v1/search?query=Who%20is%20hiring&tags=ask_hn&hitsPerPage=3",
+      "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=6",
       { timeoutMs: 3600 }
     );
     if (hnSearchRes.ok) {
       const searchJson = (await hnSearchRes.json()) as {
         hits?: { objectID?: string; title?: string; created_at?: string }[];
       };
-      const threadHit = (searchJson.hits || []).find(
+      const hiringThreads = (searchJson.hits || []).filter(
         (h) => h.objectID && /who\s+is\s+hiring/i.test(h.title || "")
       );
+      const threadIdx = (cursors.hn_thread || 0) % Math.max(1, Math.min(hiringThreads.length, 2));
+      const threadHit = hiringThreads[threadIdx] || hiringThreads[0];
       if (threadHit?.objectID) {
         const itemRes = await safePublicFetch(
           `https://hn.algolia.com/api/v1/items/${threadHit.objectID}`,
@@ -220,19 +555,53 @@ export async function fetchPermittedJobFeeds(): Promise<{
           const itemJson = (await itemRes.json()) as {
             children?: { id?: number; text?: string; created_at?: string }[];
           };
-          const comments = (itemJson.children || []).slice(0, 65);
-          for (const ch of comments) {
+          // Put newest comments first so fresh replies within 30d are prioritized before older thread entries
+          const allComments = [...(itemJson.children || [])].reverse();
+          const cappedLen = Math.min(allComments.length, 360);
+          const hnCursor = (cursors.hn_offset || 0) % Math.max(1, cappedLen);
+          const pickedComments = [
+            ...allComments.slice(0, 12),
+            ...allComments.slice(hnCursor, hnCursor + 70),
+          ];
+          const nextHnOffset = cappedLen > 0 ? hnCursor + 70 : 0;
+          if (nextHnOffset >= cappedLen) {
+            nextCursors.hn_offset = 0;
+            nextCursors.hn_thread = (threadIdx + 1) % Math.max(1, Math.min(hiringThreads.length, 3));
+          } else {
+            nextCursors.hn_offset = nextHnOffset;
+            nextCursors.hn_thread = threadIdx;
+          }
+
+          const seenCommentId = new Set<number>();
+          for (const ch of pickedComments) {
+            if (ch.id && seenCommentId.has(ch.id)) continue;
+            if (ch.id) seenCommentId.add(ch.id);
             const rawHtml = ch.text || "";
             const plain = stripHtml(decodeHtmlEntities(rawHtml));
             if (!plain || !TECH_JOB_FILTER.test(plain)) continue;
+            if (/\b(seeking\s+work|who\s+wants\s+to\s+be\s+hired|available\s+for\s+hire|for\s+hire)\b/i.test(plain.slice(0, 220))) {
+              continue;
+            }
             const firstLine = plain.split(/\n|\r/)[0]?.trim() || "";
             const parts = firstLine.split("|").map((p) => p.trim()).filter(Boolean);
             const company = (parts[0] || "").slice(0, 60).trim();
-            if (!company || company.length < 2 || company.split(/\s+/).length > 6) continue;
-            const rawRolePart = parts.find((p) => TECH_JOB_FILTER.test(p)) || parts[1] || "Software Engineer / Intern";
-            const cleanedRolePart = rawRolePart.replace(/https?:\/\/\S+/gi, "").replace(/^[:\-|\s]+/, "").trim() || "Software / Full-Stack Engineer";
-            const locPart = parts.find((p) => /remote|india|worldwide|bangalore|bengaluru|delhi|noida|hyderabad|pune/i.test(p)) || (/\bremote\b/i.test(plain) ? "Remote" : "Global");
-            if (!/\b(remote|india|worldwide|anywhere|apac)\b/i.test(`${locPart} ${plain.slice(0, 300)}`)) continue;
+            if (!company || company.length < 2 || company.split(/\s+/).length > 6 || /^seeking\s+work$/i.test(company)) continue;
+            const rawRolePart =
+              parts.find((p) => TECH_JOB_FILTER.test(p)) ||
+              parts[1] ||
+              "Software Engineer / Intern";
+            const cleanedRolePart =
+              rawRolePart
+                .replace(/https?:\/\/\S+/gi, "")
+                .replace(/^[:\-|\s]+/, "")
+                .trim() || "Software / Full-Stack Engineer";
+            const locPart =
+              parts.find((p) =>
+                /remote|india|worldwide|bangalore|bengaluru|delhi|noida|hyderabad|pune/i.test(p)
+              ) || (/\bremote\b/i.test(plain) ? "Remote" : "Global");
+            if (!/\b(remote|india|worldwide|anywhere|apac)\b/i.test(`${locPart} ${plain.slice(0, 400)}`)) {
+              continue;
+            }
             const threadUrl = `https://news.ycombinator.com/item?id=${ch.id || threadHit.objectID}`;
             const contacts = extractPublicContactsFromHtmlOrText({
               content: rawHtml.includes("@") ? rawHtml : plain,
@@ -240,11 +609,12 @@ export async function fetchPermittedJobFeeds(): Promise<{
               method: "job_description",
             });
             const urlMatch = plain.match(/https?:\/\/[^\s<>"')]+/i);
-            const inferredDomain = urlMatch?.[0] && !isJobPortalOrAtsDomain(normalizeDomain(urlMatch[0]))
-              ? normalizeDomain(urlMatch[0])
-              : contacts[0]?.email
-                ? normalizeDomain(contacts[0].email.split("@")[1] || "")
-                : "";
+            const inferredDomain =
+              urlMatch?.[0] && !isJobPortalOrAtsDomain(normalizeDomain(urlMatch[0]))
+                ? normalizeDomain(urlMatch[0])
+                : contacts[0]?.email
+                  ? normalizeDomain(contacts[0].email.split("@")[1] || "")
+                  : "";
             jobs.push({
               role: cleanedRolePart.slice(0, 90),
               company,
@@ -254,6 +624,7 @@ export async function fetchPermittedJobFeeds(): Promise<{
               stipend: "As listed",
               opportunityType: detectOpportunityType(cleanedRolePart, plain),
               source: "Startup Career",
+              feedSourceKey: "hn_hiring",
               sourceUrl: canonicalizeJobUrl(threadUrl),
               applyUrl: urlMatch?.[0] || threadUrl,
               atsProvider: "",
@@ -261,7 +632,7 @@ export async function fetchPermittedJobFeeds(): Promise<{
               techStack: extractTechStackFromText(plain),
               jdSummary: plain.slice(0, 500),
               jdRawText: plain.slice(0, 4000),
-              publishedAt: ch.created_at || "",
+              publishedAt: ch.created_at || threadHit.created_at || "",
               sourceConfidence: 80,
               discoveredContacts: contacts.map((c) => ({
                 ...c,
@@ -270,15 +641,19 @@ export async function fetchPermittedJobFeeds(): Promise<{
                 ),
               })),
             });
+            hnCount += 1;
           }
         }
       }
     }
+    sourceMetrics.hn_hiring = { found: hnCount, status: "checked" };
   } catch (err) {
-    errors.push(`HN Hiring: ${err instanceof Error ? err.message : "unavailable"}`);
+    const msg = err instanceof Error ? err.message : "unavailable";
+    errors.push(`HN Hiring: ${msg}`);
+    sourceMetrics.hn_hiring = { found: 0, status: "failed", error: msg };
   }
 
-  return { jobs, errors };
+  return { jobs, errors, nextCursors, sourceMetrics };
 }
 
 const PORTAL_OR_ATS_DOMAINS = new Set([
@@ -448,13 +823,18 @@ export async function searchSerperAtsBoards(
   const seen = new Set<string>();
 
   const primaryRole = roleNames[roundIndex % roleNames.length] || "Software Engineer Intern";
+  const matchedPack = ROLE_QUERY_PACKS.find((p) => p.match.test(primaryRole));
+  const roleHint = matchedPack
+    ? matchedPack.queries[roundIndex % matchedPack.queries.length]
+    : `"${primaryRole}"`;
+
   const queries = [
-    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com) "${primaryRole}"`,
-    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:apply.workable.com) ("${primaryRole}" OR "Intern") India`,
+    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com) ${roleHint}`,
+    `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:apply.workable.com OR site:jobs.smartrecruiters.com) ("${primaryRole}" OR "Intern") India`,
   ];
   const selectedQuery = queries[roundIndex % queries.length];
 
-  const results = await queryPublicWebSearch(selectedQuery, 10);
+  const results = await queryPublicWebSearch(selectedQuery, 12);
   for (const item of results) {
     const link = item.url || "";
     const detected = detectAtsFromHtml(`${link} ${item.snippet}`, link);
@@ -473,46 +853,189 @@ export async function searchSerperAtsBoards(
   return targets;
 }
 
-export async function fetchPublicStartupAtsTargets(
+/**
+ * Searches public search indexes across role-specific India internship portals,
+ * startup boards, and recruiter hiring announcements (without bypassing logins/CAPTCHAs).
+ */
+export async function searchRolePortalJobs(
+  roleNames: string[],
   roundIndex = 0
-): Promise<DiscoveredAtsTarget[]> {
+): Promise<{
+  jobs: DiscoveredJobCandidate[];
+  queriesExecuted: string[];
+}> {
+  if (roleNames.length === 0) return { jobs: [], queriesExecuted: [] };
+  const primaryRole = roleNames[roundIndex % roleNames.length] || "Software Engineer Intern";
+  const matchedPack = ROLE_QUERY_PACKS.find((p) => p.match.test(primaryRole));
+  const roleQuery = matchedPack
+    ? matchedPack.queries[roundIndex % matchedPack.queries.length]
+    : `"${primaryRole}" internship India`;
+
+  const portalQueries = [
+    roleQuery,
+    `(site:internshala.com/internship OR site:unstop.com/internships OR site:wellfound.com/jobs OR site:cutshort.io/job OR site:internship.aicte-india.org) "${primaryRole}"`,
+    `(site:linkedin.com/posts OR site:workatastartup.com) "hiring" ("intern" OR "fresher") "${primaryRole}" ("@" OR India)`,
+  ];
+
+  // Run at most 2 lightweight search queries per cycle to keep discovery fast (<8s total)
+  const selectedQueries = [
+    portalQueries[roundIndex % portalQueries.length],
+    portalQueries[(roundIndex + 1) % portalQueries.length],
+  ];
+
+  const jobs: DiscoveredJobCandidate[] = [];
+  const seenUrl = new Set<string>();
+  const searchResults = await Promise.allSettled(
+    selectedQueries.map((q) => queryPublicWebSearch(q, 8))
+  );
+
+  for (const res of searchResults) {
+    if (res.status !== "fulfilled") continue;
+    for (const hit of res.value) {
+      const canon = canonicalizeJobUrl(hit.url);
+      if (!canon || seenUrl.has(canon)) continue;
+      seenUrl.add(canon);
+
+      const titleText = (hit.title || "").trim();
+      const snippetText = (hit.snippet || "").trim();
+      const combined = `${titleText} ${snippetText}`;
+      if (!TECH_JOB_FILTER.test(combined)) continue;
+
+      const host = normalizeDomain(hit.url);
+      const isPortal = isJobPortalOrAtsDomain(host);
+      // Try parsing "<Role> at <Company>" or "<Company> hiring <Role>"
+      let company = "";
+      let role = titleText.split(" - ")[0]?.split(" | ")[0]?.trim() || primaryRole;
+      const atMatch = titleText.match(/^(.{3,70}?)\s+(?:at|@|-)\s+([A-Z][A-Za-z0-9&.\s]{1,50}?)(?:\s*[|\-–]|$)/i);
+      if (atMatch) {
+        role = atMatch[1].trim();
+        company = atMatch[2].trim();
+      } else if (!isPortal && host) {
+        const root = host.split(".")[0] || "";
+        company = root ? root.charAt(0).toUpperCase() + root.slice(1) : "";
+      } else {
+        const hiringMatch = combined.match(/\b([A-Z][A-Za-z0-9&.]{2,30})\s+is\s+hiring\b/);
+        if (hiringMatch) company = hiringMatch[1].trim();
+      }
+      if (!company || company.length < 2) continue;
+
+      const contacts = extractPublicContactsFromHtmlOrText({
+        content: combined,
+        sourceUrl: hit.url,
+        companyDomain: !isPortal ? host : undefined,
+        method: /linkedin\.com|news\.ycombinator\.com/i.test(host)
+          ? "job_description"
+          : "official_careers",
+      });
+
+      const locMatch = combined.match(
+        /\b(Remote India|India Remote|Work from Home|Remote|Noida|Greater Noida|Delhi NCR|Gurgaon|Gurugram|Bengaluru|Bangalore|Hyderabad|Pune|Mumbai|India)\b/i
+      );
+
+      jobs.push({
+        role: role.slice(0, 95),
+        company: company.slice(0, 65),
+        companyDomain: !isPortal ? host : "",
+        location: locMatch?.[1] || "India / Remote",
+        workMode: /\bremote|work from home|wfh\b/i.test(combined) ? "remote" : "any",
+        stipend: "As listed",
+        opportunityType: detectOpportunityType(role, combined),
+        source: /linkedin\.com/i.test(host)
+          ? "LinkedIn"
+          : /unstop\.com/i.test(host)
+            ? "Unstop"
+            : /wellfound\.com/i.test(host)
+              ? "Wellfound"
+              : /internshala|cutshort|aicte/i.test(host)
+                ? "Startup Career"
+                : "Official Site",
+        feedSourceKey: "portal_search",
+        sourceUrl: canon,
+        applyUrl: hit.url,
+        atsProvider: "",
+        atsJobId: "",
+        techStack: extractTechStackFromText(combined),
+        jdSummary: snippetText.slice(0, 480) || titleText,
+        jdRawText: `${titleText}\n${snippetText}`.slice(0, 4000),
+        publishedAt: "",
+        sourceConfidence: contacts.length > 0 ? 82 : 70,
+        discoveredContacts: contacts,
+      });
+    }
+  }
+
+  return { jobs, queriesExecuted: selectedQueries };
+}
+
+export async function fetchPublicStartupDiscovery(
+  roundIndex = 0,
+  cursorOffset = 0
+): Promise<{
+  targets: DiscoveredAtsTarget[];
+  directJobs: DiscoveredJobCandidate[];
+  nextCursor: number;
+  startupsScanned: number;
+}> {
   const targets: DiscoveredAtsTarget[] = [];
+  const directJobs: DiscoveredJobCandidate[] = [];
+  let nextCursor = cursorOffset;
+  let startupsScanned = 0;
   try {
     const res = await safePublicFetch(
       "https://yc-oss.github.io/api/companies/hiring.json",
       { timeoutMs: 3600 }
     );
-    if (!res.ok) return targets;
+    if (!res.ok) return { targets, directJobs, nextCursor, startupsScanned };
     const rows = (await res.json()) as {
       name?: string;
       website?: string;
+      one_liner?: string;
       isHiring?: boolean;
       tags?: string[];
       regions?: string[];
     }[];
-    if (!Array.isArray(rows) || rows.length === 0) return targets;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { targets, directJobs, nextCursor, startupsScanned };
+    }
 
-    // Pick a rotating slice of tech/AI/developer-tools YC hiring startups
     const techRows = rows.filter((r) => {
       if (!r.name || !r.website) return false;
-      const hay = `${(r.tags || []).join(" ")} ${(r.regions || []).join(" ")}`.toLowerCase();
-      return /ai|saas|developer|b2b|fintech|cloud|data|remote|india/i.test(hay) || true;
+      const hay = `${(r.tags || []).join(" ")} ${(r.regions || []).join(" ")} ${r.one_liner || ""}`.toLowerCase();
+      return /ai|saas|developer|b2b|fintech|cloud|data|remote|india|api|software/i.test(hay) || true;
     });
-    const sliceSize = 6;
-    const start = (roundIndex * sliceSize) % Math.max(1, Math.min(techRows.length, 120));
+    const maxPool = Math.max(1, Math.min(techRows.length, 400));
+    const sliceSize = 8;
+    const base = cursorOffset > 0 ? cursorOffset : roundIndex * sliceSize;
+    const start = base % maxPool;
     const slice = techRows.slice(start, start + sliceSize);
+    nextCursor = (start + sliceSize) % maxPool;
+    startupsScanned = slice.length;
 
     await Promise.allSettled(
       slice.map(async (c) => {
         const domain = normalizeDomain(c.website || "");
         if (!domain || isJobPortalOrAtsDomain(domain)) return;
-        for (const p of [`https://${domain}/careers`, `https://${domain}/jobs`]) {
+        const pageContacts: ExtractedPublicContact[] = [];
+        let foundCareersUrl = "";
+        let foundAts = false;
+        let combinedPlain = c.one_liner || "";
+
+        for (const p of [
+          `https://${domain}/careers`,
+          `https://${domain}/jobs`,
+          `https://${domain}/contact`,
+        ]) {
           try {
             const r = await safePublicFetch(p, { timeoutMs: 2400 });
             if (!r.ok) continue;
+            if (!foundCareersUrl && (p.endsWith("/careers") || p.endsWith("/jobs"))) {
+              foundCareersUrl = r.url || p;
+            }
             const html = await r.text();
+            combinedPlain += ` ${stripHtml(html).slice(0, 1200)}`;
             const detected = detectAtsFromHtml(html, p);
             for (const d of detected) {
+              foundAts = true;
               targets.push({
                 ...d,
                 companyName: c.name || d.companyName,
@@ -520,17 +1043,62 @@ export async function fetchPublicStartupAtsTargets(
                 careersUrl: p,
               });
             }
-            if (detected.length > 0) break;
+            pageContacts.push(
+              ...extractPublicContactsFromHtmlOrText({
+                content: html,
+                sourceUrl: r.url || p,
+                companyDomain: domain,
+                method: p.endsWith("/contact") ? "official_contact" : "official_careers",
+              })
+            );
+            if (foundAts && pageContacts.some((ct) => ct.isOfficialDomain)) break;
           } catch {
             // Skip unreachable startup page
           }
+        }
+
+        // If startup published explicit hiring/careers/intern text + official email without external ATS board, emit direct Startup Career candidate
+        const eligibleRemoteIndia =
+          /\b(remote|india|worldwide|apac|global|intern|engineer|developer)\b/i.test(
+            `${(c.regions || []).join(" ")} ${combinedPlain}`
+          );
+        if (!foundAts && pageContacts.length > 0 && eligibleRemoteIndia && TECH_JOB_FILTER.test(combinedPlain)) {
+          const url = foundCareersUrl || `https://${domain}/careers`;
+          directJobs.push({
+            role: `${c.name} Software / AI Engineering Intern`,
+            company: c.name || domain,
+            companyDomain: domain,
+            location: (c.regions || []).join(", ") || "Remote",
+            workMode: "remote",
+            stipend: "Startup Competitive",
+            opportunityType: /intern/i.test(combinedPlain) ? "internship" : "fulltime",
+            source: "Startup Career",
+            feedSourceKey: "yc_startups",
+            sourceUrl: canonicalizeJobUrl(url),
+            applyUrl: url,
+            atsProvider: "",
+            atsJobId: "",
+            techStack: extractTechStackFromText(combinedPlain),
+            jdSummary: `${c.one_liner || ""} ${combinedPlain}`.replace(/\s+/g, " ").trim().slice(0, 480),
+            jdRawText: combinedPlain.slice(0, 3500),
+            publishedAt: "",
+            sourceConfidence: 80,
+            discoveredContacts: pageContacts,
+          });
         }
       })
     );
   } catch {
     // Graceful degrade if startup directory unavailable
   }
-  return targets;
+  return { targets, directJobs, nextCursor, startupsScanned };
+}
+
+export async function fetchPublicStartupAtsTargets(
+  roundIndex = 0
+): Promise<DiscoveredAtsTarget[]> {
+  const res = await fetchPublicStartupDiscovery(roundIndex, roundIndex * 8);
+  return res.targets;
 }
 
 function doesDomainMatchCompany(companyName: string, domain: string): boolean {
@@ -588,6 +1156,7 @@ export async function enrichCompanyWebsiteAndHrContacts(params: {
   industry: string;
   contacts: ExtractedPublicContact[];
   pagesChecked: number;
+  checkedAt: string;
 }> {
   let officialDomain = normalizeDomain(params.companyDomain || "");
   if (!officialDomain || isJobPortalOrAtsDomain(officialDomain)) {
@@ -634,9 +1203,10 @@ export async function enrichCompanyWebsiteAndHrContacts(params: {
       method: ExtractedPublicContact["discoveryMethod"];
     }[] = [
       { url: `${origin}/careers`, method: "official_careers" },
+      { url: `${origin}/jobs`, method: "official_careers" },
+      { url: `${origin}/join-us`, method: "official_careers" },
       { url: `${origin}/contact`, method: "official_contact" },
       { url: `${origin}/about`, method: "official_about_team" },
-      { url: `${origin}/jobs`, method: "official_careers" },
       { url: `${origin}/`, method: "official_about_team" },
     ];
 
@@ -708,6 +1278,7 @@ export async function enrichCompanyWebsiteAndHrContacts(params: {
     industry,
     contacts: dedupedContacts,
     pagesChecked,
+    checkedAt: new Date().toISOString(),
   };
 }
 

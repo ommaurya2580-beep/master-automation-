@@ -11,6 +11,7 @@ import {
   verifyContactEmail,
   isRiskyOutreachAddress,
 } from "./contact-verifier.js";
+import { cleanAtomicSkills } from "./matching-engine.js";
 import { normalizeCompanyName, normalizeDomain } from "./dedup.js";
 import { enrichCompanyWebsiteAndHrContacts } from "./search-discovery.js";
 import {
@@ -1037,9 +1038,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const skillInput = Array.isArray(req.body?.requiredSkills)
       ? req.body.requiredSkills
       : req.body?.keywords;
-    const keywords = Array.isArray(skillInput) && skillInput.length > 0
-      ? skillInput
-      : ["Internship", "Software"];
+    const cleanedSkills = Array.isArray(skillInput) ? cleanAtomicSkills(skillInput) : [];
+    const keywords = cleanedSkills.length > 0 ? cleanedSkills : ["Internship", "Software"];
 
     let existingResume = null;
     if (req.body?.resumeId) {
@@ -1241,6 +1241,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const skillInput = Array.isArray(req.body?.requiredSkills)
       ? req.body.requiredSkills
       : req.body?.keywords;
+    const cleanedSkills = Array.isArray(skillInput) ? cleanAtomicSkills(skillInput) : undefined;
     const updated = await repo.updateRole(userId, req.params.id, {
       ...(typeof req.body?.roleName === "string" && req.body.roleName.trim()
         ? { roleName: req.body.roleName.trim() }
@@ -1248,7 +1249,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       ...(typeof req.body?.enabled === "boolean"
         ? { enabled: req.body.enabled }
         : {}),
-      ...(Array.isArray(skillInput) ? { keywords: skillInput, requiredSkills: skillInput } : {}),
+      ...(cleanedSkills && cleanedSkills.length > 0
+        ? { keywords: cleanedSkills, requiredSkills: cleanedSkills }
+        : {}),
       ...(req.body?.opportunityType === "internship" ||
       req.body?.opportunityType === "fulltime" ||
       req.body?.opportunityType === "both"
@@ -1318,10 +1321,14 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       throw new Error("Add at least one Target Role + PDF Resume before crawling internships.");
     }
 
-    const [existingOpps, suppressions] = await Promise.all([
-      repo.listOpportunities(userId),
-      repo.listSuppressions(userId),
-    ]);
+    const [existingOpps, suppressions, cursorRows, knownCompanies, mailHistory] =
+      await Promise.all([
+        repo.listOpportunities(userId),
+        repo.listSuppressions(userId),
+        repo.getSourceCursors(userId),
+        repo.listCompanies(),
+        repo.listMailRuns(userId),
+      ]);
     const existingHashes = new Set(
       existingOpps.map((o) => o.jobHash || "").filter(Boolean)
     );
@@ -1329,6 +1336,48 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
     const suppressedDomains = new Set(
       suppressions.map((s) => s.domain.toLowerCase()).filter(Boolean)
     );
+
+    const sourceCursors: Record<string, number> = {};
+    const throttledSources: string[] = [];
+    const cursorMap = new Map(cursorRows.map((c) => [c.sourceKey, c]));
+    for (const c of cursorRows) {
+      const numVal = Number(c.cursorValue || "0");
+      sourceCursors[c.sourceKey] = Number.isFinite(numVal) ? numVal : 0;
+      if (c.consecutiveEmptyRuns >= 3) {
+        throttledSources.push(c.sourceKey);
+      }
+    }
+
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    const recentlyCheckedCompanyDomains = new Set(
+      knownCompanies
+        .filter((co) => {
+          const ts = Date.parse(co.lastCheckedAt || "");
+          return Number.isFinite(ts) && Date.now() - ts < sevenDaysMs;
+        })
+        .map((co) => co.normalizedDomain)
+        .filter(Boolean)
+    );
+
+    const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+    const recentOutreachCompanies = new Set<string>();
+    for (const mr of mailHistory) {
+      const ts = Date.parse(mr.createdAt || "");
+      if (
+        mr.status === "sent" &&
+        Number.isFinite(ts) &&
+        Date.now() - ts < fourteenDaysMs
+      ) {
+        const key = normalizeCompanyName(mr.company);
+        if (key) recentOutreachCompanies.add(key);
+      }
+    }
+    for (const o of existingOpps) {
+      if (o.mailStatus === "queued" || o.mailStatus === "sent") {
+        const key = normalizeCompanyName(o.company);
+        if (key) recentOutreachCompanies.add(key);
+      }
+    }
 
     const pipelineOut = await runAutonomousDiscoveryPipeline({
       roles,
@@ -1338,6 +1387,10 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       suppressedDomains,
       extraAtsTargets: atsTargets,
       roundIndex,
+      sourceCursors,
+      throttledSources,
+      recentlyCheckedCompanyDomains,
+      recentOutreachCompanies,
     });
 
     const companyIdByDomain = new Map<string, string>();
@@ -1457,6 +1510,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
           publishedAt: raw.publishedAt,
           applyUrl: raw.applyUrl,
           contactSourceUrl: raw.contactSourceUrl,
+          contactCheckedAt: raw.contactCheckedAt,
+          contactEvidenceSnippet: raw.contactEvidenceSnippet,
+          freshnessDays: raw.freshnessDays,
           sourceConfidence: raw.sourceConfidence,
           eligibilityNotes: raw.matchBreakdown.eligibilityReason,
           tailoredResume: {
@@ -1484,6 +1540,49 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
           ? "partial"
           : "completed",
     });
+
+    // Persist cursor offsets & per-source match yield to paginate forward across runs
+    const runCheckedAt = new Date().toISOString();
+    const persistedKeys = new Set<string>();
+    for (const sEntry of pipelineOut.telemetry.sourceBreakdown || []) {
+      const prev = cursorMap.get(sEntry.source);
+      const nextCursorVal =
+        typeof sEntry.nextCursor === "number"
+          ? sEntry.nextCursor
+          : pipelineOut.telemetry.nextCursors?.[sEntry.source] ??
+            (Number(prev?.cursorValue || "0") || 0);
+      const consecutiveEmpty =
+        sEntry.status === "skipped_throttled" || sEntry.throttled
+          ? prev?.consecutiveEmptyRuns ?? 0
+          : sEntry.relevantMatches > 0
+            ? 0
+            : (prev?.consecutiveEmptyRuns ?? 0) + 1;
+      persistedKeys.add(sEntry.source);
+      await repo.upsertSourceCursor({
+        userId,
+        sourceKey: sEntry.source,
+        cursorValue: String(nextCursorVal),
+        lastScannedAt: runCheckedAt,
+        lastListings: sEntry.listingsFound,
+        lastMatches: sEntry.relevantMatches,
+        lastVerifiedEmails: sEntry.verifiedContacts,
+        consecutiveEmptyRuns: consecutiveEmpty,
+      });
+    }
+    for (const [ckKey, ckVal] of Object.entries(pipelineOut.telemetry.nextCursors || {})) {
+      if (persistedKeys.has(ckKey)) continue;
+      const prev = cursorMap.get(ckKey);
+      await repo.upsertSourceCursor({
+        userId,
+        sourceKey: ckKey,
+        cursorValue: String(ckVal),
+        lastScannedAt: runCheckedAt,
+        lastListings: prev?.lastListings ?? 0,
+        lastMatches: prev?.lastMatches ?? 0,
+        lastVerifiedEmails: prev?.lastVerifiedEmails ?? 0,
+        consecutiveEmptyRuns: prev?.consecutiveEmptyRuns ?? 0,
+      });
+    }
 
     await repo.insertAuditLog({
       id: `aud-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
@@ -1731,12 +1830,12 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
       }
       if (
         sendOpts?.strictVerifiedOnly &&
-        opp.verificationStatus !== "verified_public" &&
-        opp.verificationStatus !== "mx_verified" &&
-        opp.verificationStatus !== "verified"
+        ((opp.verificationStatus !== "verified_public" &&
+          opp.verificationStatus !== "verified") ||
+          !opp.contactSourceUrl)
       ) {
         throw new Error(
-          `Blocked autonomous sending to ${opp.recipientEmail}: verification status is "${opp.verificationStatus || "unverified"}".`
+          `Blocked autonomous sending to ${opp.recipientEmail}: requires verified_public status and public source URL (status="${opp.verificationStatus || "unverified"}").`
         );
       }
 
@@ -2033,7 +2132,7 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         suppressedDomains,
       });
 
-      if (verified.status !== "verified_public" && verified.status !== "mx_verified") {
+      if (verified.status !== "verified_public") {
         return {
           found: false,
           candidateEmail: verified.email,
@@ -2074,6 +2173,8 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
         contactName: topContact.recruiterName,
         verificationStatus: verified.status,
         contactSourceUrl: topContact.sourceUrl,
+        contactCheckedAt: enriched.checkedAt,
+        contactEvidenceSnippet: topContact.evidenceSnippet,
         mailStatus: opp.mailStatus === "sent" ? "sent" : "queued",
         emailDraft: draft,
       });
@@ -2266,9 +2367,9 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
                 o.mailStatus !== "sent" &&
                 o.mailStatus !== "skipped" &&
                 Boolean(o.recipientEmail && o.recipientEmail.includes("@")) &&
+                Boolean(o.contactSourceUrl) &&
                 !isRiskyOutreachAddress(o.recipientEmail) &&
                 (o.verificationStatus === "verified_public" ||
-                  o.verificationStatus === "mx_verified" ||
                   o.verificationStatus === "verified")
             );
             for (const opp of candidates) {
@@ -2321,13 +2422,15 @@ export function buildJobsMailerApp(dataDir?: string): FastifyInstance {
                   isPublishedPublicly: true,
                   isOfficialDomain: top.isOfficialDomain,
                 });
-                if (verified.status === "verified_public" || verified.status === "mx_verified") {
+                if (verified.status === "verified_public") {
                   verifiedLeadsFound += 1;
                   await repo.updateOpportunity(userId, opp.id, {
                     recipientEmail: verified.email,
                     contactName: top.recruiterName,
                     verificationStatus: verified.status,
                     contactSourceUrl: top.sourceUrl,
+                    contactCheckedAt: enriched.checkedAt,
+                    contactEvidenceSnippet: top.evidenceSnippet,
                     mailStatus: "queued",
                   });
                   pushLog(`Enriched HR contact for ${opp.company}: ${verified.email} (${verified.status})`);

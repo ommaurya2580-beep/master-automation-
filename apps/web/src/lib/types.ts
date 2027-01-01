@@ -198,6 +198,21 @@ export interface MatchBreakdown {
   tier: "Excellent Match" | "Good Match" | "Review Required" | "Reject";
   eligible: boolean;
   eligibilityReason: string;
+  freshnessBucket?: "fresh_7d" | "recent_30d" | "unknown_date" | "expired_old";
+  freshnessDays?: number | null;
+}
+
+export interface SourceBreakdownEntry {
+  source: string;
+  status?: "checked" | "failed" | "skipped_throttled";
+  throttled?: boolean;
+  listingsFound: number;
+  freshListings: number;
+  expiredSkipped?: number;
+  relevantMatches: number;
+  duplicatesSkipped: number;
+  verifiedContacts: number;
+  nextCursor?: number;
 }
 
 export interface EmailCampaignStatusResponse {
@@ -231,10 +246,14 @@ export interface DiscoveryRunSummary {
   companiesDiscovered: number;
   careerPagesChecked: number;
   listingsFound: number;
+  freshListings?: number;
+  expiredSkipped?: number;
   activeInternships: number;
   relevantMatches: number;
   duplicatesRemoved: number;
+  websitesChecked?: number;
   verifiedContacts: number;
+  sourceBreakdown?: SourceBreakdownEntry[];
   status: string;
   errors: string[];
   createdAt: string;
@@ -291,6 +310,9 @@ export interface InternshipOpportunity {
   atsProvider?: string;
   applyUrl?: string;
   contactSourceUrl?: string;
+  contactCheckedAt?: string;
+  contactEvidenceSnippet?: string;
+  freshnessDays?: number | null;
   sourceConfidence?: number;
   eligibilityNotes?: string;
   workMode?: WorkMode;

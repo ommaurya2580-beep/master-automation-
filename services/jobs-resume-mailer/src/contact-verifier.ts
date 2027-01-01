@@ -60,8 +60,11 @@ const RISKY_LOCAL_PREFIXES = [
   "billing",
   "sales",
   "marketing",
+  "pr",
   "press",
   "media",
+  "publicrelations",
+  "partnerships",
   "feedback",
   "trust",
   "safety",
@@ -108,7 +111,19 @@ const RISKY_LOCAL_SUBSTRINGS = [
 const NON_RECRUITING_CONTEXT_RE =
   /\b(accommodations?|disabilit(?:y|ies)|reasonable accommodation|equal opportunity|eeo|accessibility|privacy policy|privacy notice|data subject|gdpr|ccpa|opt[- ]?out|unsubscribe|bug bounty|security vulnerability|customer support)\b/i;
 
-export function isRiskyOutreachAddress(email: string, contextText = ""): boolean {
+const GENERIC_NON_HIRING_PREFIXES = [
+  "info",
+  "hello",
+  "contact",
+  "enquiries",
+  "inquiry",
+  "office",
+  "admin",
+];
+const RECRUITING_INTENT_RE =
+  /\b(career|careers|job|jobs|hiring|intern|internship|recruit|recruiting|talent|resume|cv|apply|application|fellowship|openings|positions|join our team)\b/i;
+
+export function isRiskyOutreachAddress(email: string, contextText = "", method?: string): boolean {
   const clean = email.trim().toLowerCase();
   if (!clean || !clean.includes("@")) return true;
   const [localPart, domainPart] = clean.split("@");
@@ -116,6 +131,14 @@ export function isRiskyOutreachAddress(email: string, contextText = ""): boolean
   if (RISKY_LOCAL_PREFIXES.some((p) => localPart.startsWith(p))) return true;
   if (RISKY_LOCAL_SUBSTRINGS.some((sub) => localPart.includes(sub))) return true;
   if (contextText && NON_RECRUITING_CONTEXT_RE.test(contextText)) return true;
+  if (
+    GENERIC_NON_HIRING_PREFIXES.some((p) => localPart === p || localPart.startsWith(`${p}.`)) &&
+    method !== "job_description" &&
+    method !== "official_careers" &&
+    !RECRUITING_INTENT_RE.test(contextText)
+  ) {
+    return true;
+  }
   return false;
 }
 const DISPOSABLE_OR_PLACEHOLDER_DOMAINS = new Set([
@@ -193,7 +216,7 @@ export function extractPublicContactsFromHtmlOrText(params: {
     }
     EMAIL_RE.lastIndex = 0;
     const anchorText = (m[2] || "").replace(/\s+/g, " ").trim();
-    if (isRiskyOutreachAddress(email, anchorText)) continue;
+    if (isRiskyOutreachAddress(email, anchorText, method)) continue;
     const emailDomain = normalizeDomain(email.split("@")[1] || "");
     const { recruiterName, designation } = inferRoleMetadataFromSnippet(anchorText);
     if (!found.has(email)) {
@@ -224,7 +247,7 @@ export function extractPublicContactsFromHtmlOrText(params: {
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
-      if (isRiskyOutreachAddress(email, context)) continue;
+      if (isRiskyOutreachAddress(email, context, method)) continue;
       const emailDomain = normalizeDomain(domainPart);
       const { recruiterName, designation } = inferRoleMetadataFromSnippet(context);
       if (!found.has(email)) {
@@ -426,6 +449,22 @@ export async function verifyContactEmail(params: {
     };
   }
 
+  if (!params.isPublishedPublicly) {
+    return {
+      email,
+      status: "domain_valid",
+      details: {
+        syntaxValid: true,
+        domainValid: true,
+        mxRecordValid: true,
+        mxHosts,
+        mailboxStatus: "unknown",
+        reason:
+          "MX record valid, but not backed by an explicit public hiring source page (MX-only sends disabled).",
+      },
+    };
+  }
+
   if (params.isPublishedPublicly && params.isOfficialDomain) {
     return {
       email,
@@ -438,6 +477,22 @@ export async function verifyContactEmail(params: {
         mailboxStatus: "unknown",
         reason:
           "Published on official company/career source + DNS MX verified (individual mailbox existence not probed).",
+      },
+    };
+  }
+
+  if (params.isPublishedPublicly) {
+    return {
+      email,
+      status: "verified_public",
+      details: {
+        syntaxValid: true,
+        domainValid: true,
+        mxRecordValid: true,
+        mxHosts,
+        mailboxStatus: "unknown",
+        reason:
+          "Explicitly published on a verified public hiring post + DNS MX verified.",
       },
     };
   }

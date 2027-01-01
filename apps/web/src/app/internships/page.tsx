@@ -38,12 +38,13 @@ import {
 } from "@/lib/types";
 
 const CRAWLER_SOURCES = [
-  "Greenhouse ATS",
-  "Lever ATS",
-  "Ashby ATS",
-  "Remotive API",
-  "Arbeitnow API",
-  "RemoteOK Feed",
+  "Unstop Internships",
+  "HN Who's Hiring",
+  "YC Startups /careers",
+  "Greenhouse / Lever / Ashby",
+  "Jobicy & Himalayas",
+  "Remotive & Arbeitnow",
+  "India Portal Search",
   "Official /careers",
 ];
 
@@ -1630,43 +1631,106 @@ export default function InternshipsStudioPage() {
         </form>
 
         {discoveryTelemetry && (
-          <div className="grid grid-cols-2 gap-2 border-t border-line pt-2.5 sm:grid-cols-6">
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Companies</div>
-              <div className="font-mono text-[13px] font-semibold text-ink">
-                {discoveryTelemetry.companiesDiscovered}
+          <div className="space-y-2.5 border-t border-line pt-2.5">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-7">
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Listings Scanned</div>
+                <div className="font-mono text-[13px] font-semibold text-ink">
+                  {discoveryTelemetry.listingsFound}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Fresh (≤30d)</div>
+                <div className="font-mono text-[13px] font-semibold text-sky-600 dark:text-sky-400">
+                  {discoveryTelemetry.freshListings ?? discoveryTelemetry.activeInternships}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Expired Skipped</div>
+                <div className="font-mono text-[13px] font-semibold text-muted">
+                  {discoveryTelemetry.expiredSkipped ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Matched (≥60%)</div>
+                <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                  {discoveryTelemetry.relevantMatches}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Duplicates Blocked</div>
+                <div className="font-mono text-[13px] font-semibold text-ink">
+                  {discoveryTelemetry.duplicatesRemoved}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Sites Checked (1x)</div>
+                <div className="font-mono text-[13px] font-semibold text-ink">
+                  {discoveryTelemetry.websitesChecked ?? discoveryTelemetry.careerPagesChecked}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="text-[10px] text-muted">Verified HR Emails</div>
+                <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                  {discoveryTelemetry.verifiedContacts}
+                </div>
               </div>
             </div>
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Boards / Pages</div>
-              <div className="font-mono text-[13px] font-semibold text-ink">
-                {discoveryTelemetry.careerPagesChecked}
-              </div>
-            </div>
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Listings Scanned</div>
-              <div className="font-mono text-[13px] font-semibold text-ink">
-                {discoveryTelemetry.listingsFound}
-              </div>
-            </div>
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Matched (≥55%)</div>
-              <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
-                {discoveryTelemetry.relevantMatches}
-              </div>
-            </div>
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Duplicates Blocked</div>
-              <div className="font-mono text-[13px] font-semibold text-ink">
-                {discoveryTelemetry.duplicatesRemoved}
-              </div>
-            </div>
-            <div className="rounded border border-line bg-canvas px-2.5 py-1.5">
-              <div className="text-[10px] text-muted">Verified Contacts</div>
-              <div className="font-mono text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
-                {discoveryTelemetry.verifiedContacts}
-              </div>
-            </div>
+
+            {Array.isArray(discoveryTelemetry.sourceBreakdown) &&
+              discoveryTelemetry.sourceBreakdown.length > 0 && (
+                <details className="rounded border border-line bg-canvas px-3 py-2">
+                  <summary className="cursor-pointer font-mono text-[11px] font-medium text-ink">
+                    Per-Source Scan Breakdown ({discoveryTelemetry.sourceBreakdown.length} sources · {formatRunTimestamp(discoveryTelemetry.createdAt)})
+                  </summary>
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="w-full text-left font-mono text-[11px]">
+                      <thead>
+                        <tr className="border-b border-line text-[10px] text-muted">
+                          <th className="py-1 pr-3">Source</th>
+                          <th className="py-1 pr-3">Status</th>
+                          <th className="py-1 pr-3 text-right">Listings</th>
+                          <th className="py-1 pr-3 text-right">Fresh</th>
+                          <th className="py-1 pr-3 text-right">Matched</th>
+                          <th className="py-1 pr-3 text-right">Dups</th>
+                          <th className="py-1 pr-3 text-right">Verified HR</th>
+                          <th className="py-1 text-right">Cursor</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line/60">
+                        {discoveryTelemetry.sourceBreakdown.map((sb) => (
+                          <tr key={sb.source}>
+                            <td className="py-1 pr-3 font-medium text-ink">{sb.source}</td>
+                            <td className="py-1 pr-3">
+                              <span
+                                className={
+                                  (sb.status || "checked") === "checked" && !sb.throttled
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : sb.throttled || sb.status === "skipped_throttled"
+                                      ? "text-amber-600 dark:text-amber-400"
+                                      : "text-rose-500"
+                                }
+                              >
+                                {sb.throttled ? "skipped_throttled" : sb.status || "checked"}
+                              </span>
+                            </td>
+                            <td className="py-1 pr-3 text-right tabular-nums">{sb.listingsFound}</td>
+                            <td className="py-1 pr-3 text-right tabular-nums">{sb.freshListings}</td>
+                            <td className="py-1 pr-3 text-right tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {sb.relevantMatches}
+                            </td>
+                            <td className="py-1 pr-3 text-right tabular-nums">{sb.duplicatesSkipped}</td>
+                            <td className="py-1 pr-3 text-right tabular-nums">{sb.verifiedContacts}</td>
+                            <td className="py-1 text-right tabular-nums text-muted">
+                              {typeof sb.nextCursor === "number" ? sb.nextCursor : "-"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              )}
           </div>
         )}
       </Panel>
@@ -1880,7 +1944,10 @@ export default function InternshipsStudioPage() {
                       </span>
                     </div>
                     <span className="font-mono text-muted">
-                      {job.stipend} · {job.postedAgo}
+                      {job.stipend} ·{" "}
+                      {typeof (job.freshnessDays ?? job.matchBreakdown?.freshnessDays) === "number"
+                        ? `${job.freshnessDays ?? job.matchBreakdown?.freshnessDays}d ago`
+                        : job.postedAgo}
                     </span>
                   </div>
                 </div>
@@ -2044,8 +2111,28 @@ export default function InternshipsStudioPage() {
                       className="mt-1 w-full rounded-md border border-line bg-canvas px-3 py-1.5 font-mono text-[12px] text-muted"
                     />
                     {activeJob.contactSourceUrl && (
-                      <div className="truncate font-mono text-[10px] text-muted">
-                        Contact Evidence: {activeJob.contactSourceUrl}
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted">
+                        <span className="truncate">
+                          Source:{" "}
+                          <a
+                            href={activeJob.contactSourceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="underline hover:text-ink"
+                          >
+                            {activeJob.contactSourceUrl}
+                          </a>
+                        </span>
+                        {activeJob.contactCheckedAt && (
+                          <span className="shrink-0">
+                            · Checked {formatRunTimestamp(activeJob.contactCheckedAt)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {activeJob.contactEvidenceSnippet && (
+                      <div className="truncate font-mono text-[10px] text-muted/80">
+                        Evidence: {activeJob.contactEvidenceSnippet}
                       </div>
                     )}
                   </div>
